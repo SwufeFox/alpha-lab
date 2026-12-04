@@ -1,0 +1,30 @@
+---
+title: "Local Dashboard"
+---
+
+Run the dashboard on your machine with a local simulation lake that already contains the master calendar, TOP3000 membership, and `pv1` features for the requested dates.
+
+```bash
+uv run alab serve --port 8888
+```
+
+Open `http://127.0.0.1:8888`. The server uses `LOCAL_STORAGE_PATH`. Pass `--root PATH` to use a different storage root, or `--help` for the complete command options.
+
+## Write and evaluate an expression
+
+Enter a DSL expression, select a universe and dates, and press **Run** or Ctrl+Enter. For example, build a short-term reversal signal and neutralize it within sectors.
+
+```text
+reversal = rank(-ts_delta(close, 5));
+group_neutralize(reversal, sector)
+```
+
+The workspace shows cumulative dollar PnL, a performance summary, and year-by-year metrics. Use the chart's session slider to inspect daily PnL. The intermediate-value selector samples up to eight securities for each of the first eight wide-table assignments and the final expression output. The simulator applies a one-session input delay.
+
+Use `ts_decay_linear(signal, n)` to control decay. To cap gross position weights, wrap the final expression with `truncate(signal, 0.05)`. The wrapper is local dashboard syntax for the simulator's portfolio cap. Set truncation separately if you copy the signal into BRAIN.
+
+## Save and compare versions
+
+Fill in the alpha's name and optional category and tags. Use **Save version** to record the expression, universe, and dates, then select a saved version to inspect or rerun it. Use **New alpha** to start a separate research idea.
+
+**Submit locally** records a version in the local correlation journal. The dashboard checks correlation against locally submitted versions on overlapping trading dates and shows which versions block admission. The journal lives at `alphas/alphas.db` under your storage root.

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>AlphaLab Dashboard</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#expression">Skip to expression</a>
+  <header class="app-header">
+    <div class="toolbar page-width">
+      <h1 class="wordmark">AlphaLab</h1>
+      <div class="library-controls">
+        <label class="sr-only" for="alpha-select">Saved alphas</label>
+        <select id="alpha-select" disabled>
+          <option value="" disabled selected>Saved alphas</option>
+        </select>
+        <button id="new-alpha" type="button" disabled>New alpha</button>
+      </div>
+      <div class="run-controls">
+        <span id="status" class="status" role="status">Loading workspace…</span>
+        <button id="save-version" type="button" disabled>Save version</button>
+        <button id="run" class="primary" type="button" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>
+          Run <kbd id="shortcut" aria-hidden="true">Ctrl+Enter</kbd>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-width">
+    <noscript><p class="notice">Enable JavaScript to use the AlphaLab dashboard.</p></noscript>
+    <p id="error" class="notice" role="alert" hidden></p>
+    <button id="retry" class="retry" type="button" hidden>Retry loading workspace</button>
+
+    <div class="workspace">
+      <div class="author-column">
+        <section class="editor-bay" aria-labelledby="editor-title">
+          <div class="editor-header">
+            <div>
+              <h2 id="editor-title">Expression</h2>
+              <p id="active-alpha" class="active-alpha">Untitled draft</p>
+            </div>
+            <p id="editor-state" class="editor-state">Draft</p>
+          </div>
+          <label for="expression" class="sr-only">Alpha expression</label>
+          <div class="code-wrap">
+            <pre id="highlight" class="code" aria-hidden="true"></pre>
+            <textarea id="expression" class="code" placeholder="Enter an alpha expression" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" aria-required="true" disabled></textarea>
+          </div>
+        </section>
+
+        <section class="author-surface" aria-labelledby="settings-title">
+          <div class="section-heading">
+            <h2 id="settings-title">Run settings</h2>
+          </div>
+          <fieldset id="run-settings" class="settings-grid" disabled>
+            <legend class="sr-only">Run settings</legend>
+            <label class="field">Universe <select id="universe" required></select></label>
+            <label class="field">Start date <input id="start-date" type="date" required></label>
+            <label class="field">End date <input id="end-date" type="date" required></label>
+          </fieldset>
+        </section>
+
+        <section class="author-surface" aria-labelledby="properties-title">
+          <div class="section-heading">
+            <h2 id="properties-title">Alpha details</h2>
+          </div>
+          <fieldset id="metadata" class="metadata-grid" disabled>
+            <legend class="sr-only">Alpha details</legend>
+            <label class="field">Name <input id="alpha-name" type="text" autocomplete="off"></label>
+            <label class="field">Category <input id="category" type="text" autocomplete="off"></label>
+            <label class="field full-width">Tags <input id="tags" type="text" autocomplete="off" placeholder="Separate tags with commas"></label>
+          </fieldset>
+          <div class="detail-actions">
+            <button id="save-details" type="button" disabled>Save details</button>
+            <button id="delete-alpha" class="danger" type="button" disabled>Delete alpha</button>
+          </div>
+          <div class="version-section">
+            <label class="field" for="version-select">Saved version</label>
+            <div class="version-controls">
+              <select id="version-select" disabled>
+                <option value="" disabled selected>No versions saved</option>
+              </select>
+              <time id="version-date" hidden></time>
+            </div>
+            <div class="detail-actions">
+              <button id="submit-alpha" type="button" disabled>Submit locally</button>
+              <span id="submission-status" class="submission-status" hidden></span>
+            </div>
+          </div>
+        </section>
+
+        <section class="author-surface" aria-labelledby="preview-title">
+          <div class="section-heading">
+            <h2 id="preview-title">Intermediate values</h2>
+          </div>
+          <p id="preview-empty" class="empty-message">Run an expression to inspect its intermediate values.</p>
+          <div id="preview" hidden>
+            <div class="preview-controls">
+              <label class="field">Expression step <select id="preview-select"></select></label>
+              <time id="preview-date"></time>
+            </div>
+            <div class="table-scroll sample-scroll" tabindex="0" role="region" aria-label="Intermediate values by instrument">
+              <table>
+                <thead><tr><th scope="col">Instrument</th><th scope="col">Value</th></tr></thead>
+                <tbody id="preview-rows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="results-column" aria-label="Backtest results">
+        <p id="stale-results" class="stale-results" hidden>These results are from the previous run. Run again to apply your edits.</p>
+        <figure class="pnl-panel" aria-labelledby="pnl-title" aria-describedby="pnl-summary pnl-total">
+          <figcaption class="pnl-heading">
+            <div>
+              <h2 id="pnl-title">Cumulative PnL</h2>
+              <p id="pnl-summary">Run an expression to chart its cumulative dollar PnL.</p>
+            </div>
+            <p id="pnl-total" class="pnl-total" hidden></p>
+          </figcaption>
+          <div class="chart-area" id="chart-area">
+            <canvas id="pnl-chart" aria-hidden="true" hidden></canvas>
+            <p id="chart-empty" class="chart-empty">No run yet</p>
+          </div>
+          <div id="point-controls" class="point-controls" hidden>
+            <label class="sr-only" for="pnl-point">Select a trading session</label>
+            <input id="pnl-point" type="range" min="0" max="0" value="0">
+            <div class="point-readout">
+              <time id="point-date"></time>
+              <span>Cumulative <strong id="point-cumulative"></strong></span>
+              <span>Daily <strong id="point-daily"></strong></span>
+            </div>
+          </div>
+        </figure>
+
+        <section class="result-surface" aria-labelledby="metrics-title">
+          <div class="section-heading">
+            <h2 id="metrics-title">Performance</h2>
+          </div>
+          <p id="metrics-empty" class="empty-message">Metrics appear after a run.</p>
+          <div id="metrics" hidden>
+            <dl id="overview-metrics" class="summary-metrics"></dl>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Yearly performance metrics">
+              <table>
+                <caption>Yearly breakdown</caption>
+                <thead><tr>
+                  <th scope="col">Year</th><th scope="col">Sharpe</th><th scope="col">Turnover</th>
+                  <th scope="col">Fitness</th><th scope="col">Returns</th><th scope="col">Drawdown</th><th scope="col">Margin</th>
+                </tr></thead>
+                <tbody id="yearly-rows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section class="result-surface" aria-labelledby="correlation-title">
+          <div class="section-heading">
+            <h2 id="correlation-title">Alpha correlation</h2>
+          </div>
+          <p id="correlation-context" class="correlation-context" hidden></p>
+          <p id="correlation-empty" class="empty-message">Run an expression to check correlation with saved alphas.</p>
+          <div id="correlations" class="table-scroll" tabindex="0" role="region" aria-label="Correlation with saved alphas" hidden>
+            <table>
+              <thead><tr><th scope="col">Alpha</th><th scope="col">Correlation</th><th scope="col">Check</th></tr></thead>
+              <tbody id="correlation-rows"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

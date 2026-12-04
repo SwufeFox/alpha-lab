@@ -87,6 +87,6 @@ For a field outside the bundled mappings, pass its BRAIN identifier in `field_ma
 
 ## Available Functions
 
-All 68 operators are available directly in expressions. See the [Operator Reference](operators.qmd) for the full list.
+See the [Operator Reference](operators.qmd) for the full list.
 
 Built-in functions also available: `abs`, `min`, `max`, `log`, `sqrt`, `sign`.

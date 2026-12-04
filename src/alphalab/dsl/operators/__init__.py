@@ -24,6 +24,7 @@ from alphalab.dsl.operators.arithmetic import (
     signed_power as _signed_power,
     sqrt as _sqrt,
     subtract as _subtract,
+    to_nan as _to_nan,
 )
 from alphalab.dsl.operators.cross_sectional import (
     bucket as _bucket,
@@ -31,12 +32,17 @@ from alphalab.dsl.operators.cross_sectional import (
     quantile as _quantile,
     rank as _rank,
     scale as _scale,
+    scale_down as _scale_down,
+    vector_neut as _vector_neut,
     winsorize as _winsorize,
     zscore as _zscore,
 )
 from alphalab.dsl.operators.group import (
     group_backfill as _group_backfill,
+    group_cartesian_product as _group_cartesian_product,
+    group_max as _group_max,
     group_mean as _group_mean,
+    group_min as _group_min,
     group_neutralize as _group_neutralize,
     group_rank as _group_rank,
     group_scale as _group_scale,
@@ -84,7 +90,15 @@ from alphalab.dsl.operators.time_series import (
     ts_zscore as _ts_zscore,
 )
 from alphalab.dsl.operators.transformational import trade_when as _trade_when
-from alphalab.dsl.operators.vector import vec_avg as _vec_avg, vec_sum as _vec_sum
+from alphalab.dsl.operators.vector import (
+    vec_avg as _vec_avg,
+    vec_count as _vec_count,
+    vec_max as _vec_max,
+    vec_min as _vec_min,
+    vec_range as _vec_range,
+    vec_stddev as _vec_stddev,
+    vec_sum as _vec_sum,
+)
 
 # Wrap all operators with profiler
 # Arithmetic
@@ -103,6 +117,7 @@ sign = profiled(_sign)
 signed_power = profiled(_signed_power)
 sqrt = profiled(_sqrt)
 subtract = profiled(_subtract)
+to_nan = profiled(_to_nan)
 
 # Cross-sectional
 bucket = profiled(_bucket)
@@ -110,12 +125,17 @@ normalize = profiled(_normalize)
 quantile = profiled(_quantile)
 rank = profiled(_rank)
 scale = profiled(_scale)
+scale_down = profiled(_scale_down)
+vector_neut = profiled(_vector_neut)
 winsorize = profiled(_winsorize)
 zscore = profiled(_zscore)
 
 # Group
 group_backfill = profiled(_group_backfill)
+group_cartesian_product = profiled(_group_cartesian_product)
+group_max = profiled(_group_max)
 group_mean = profiled(_group_mean)
+group_min = profiled(_group_min)
 group_neutralize = profiled(_group_neutralize)
 group_rank = profiled(_group_rank)
 group_scale = profiled(_group_scale)
@@ -167,6 +187,11 @@ trade_when = profiled(_trade_when)
 
 # Vector
 vec_avg = profiled(_vec_avg)
+vec_count = profiled(_vec_count)
+vec_max = profiled(_vec_max)
+vec_min = profiled(_vec_min)
+vec_range = profiled(_vec_range)
+vec_stddev = profiled(_vec_stddev)
 vec_sum = profiled(_vec_sum)
 
 __all__ = [
@@ -208,6 +233,8 @@ __all__ = [
     "zscore",
     "normalize",
     "scale",
+    "scale_down",
+    "vector_neut",
     "quantile",
     "winsorize",
     # Group operators
@@ -217,8 +244,16 @@ __all__ = [
     "group_neutralize",
     "group_mean",
     "group_backfill",
+    "group_cartesian_product",
+    "group_max",
+    "group_min",
     # Vector operators
     "vec_avg",
+    "vec_count",
+    "vec_max",
+    "vec_min",
+    "vec_range",
+    "vec_stddev",
     "vec_sum",
     # Arithmetic operators
     "abs",
@@ -236,6 +271,7 @@ __all__ = [
     "sign",
     "reverse",
     "densify",
+    "to_nan",
     # Logical operators
     "and_",
     "or_",

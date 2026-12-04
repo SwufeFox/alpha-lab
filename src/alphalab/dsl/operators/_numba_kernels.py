@@ -1510,6 +1510,31 @@ def group_scale_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     return result
 
 
+@njit(cache=True)
+def group_extreme_rows(values: np.ndarray, groups: np.ndarray, minimum: bool) -> np.ndarray:
+    """Broadcast each group's finite minimum or maximum to its members."""
+    n_rows, n_cols = values.shape
+    result = np.full_like(values, np.nan)
+    if not groups.size:
+        return result
+    default = np.inf if minimum else -np.inf
+    extreme = np.full(groups.max() + 1, default, dtype=np.float64)
+    for i in range(n_rows):
+        for j in range(n_cols):
+            group, value = groups[i, j], values[i, j]
+            if group >= 0 and (value < extreme[group] if minimum else value > extreme[group]):
+                extreme[group] = value
+        for j in range(n_cols):
+            group = groups[i, j]
+            if group >= 0 and extreme[group] != default:
+                result[i, j] = extreme[group]
+        for j in range(n_cols):
+            group = groups[i, j]
+            if group >= 0:
+                extreme[group] = default
+    return result
+
+
 @njit(cache=True, parallel=True)
 def group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     """Rank within groups normalized to [0, 1], row by row.

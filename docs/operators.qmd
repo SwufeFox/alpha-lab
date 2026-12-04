@@ -2,7 +2,7 @@
 title: "Operators"
 ---
 
-68 operators aligned with [WorldQuant BRAIN conventions](https://platform.worldquantbrain.com/learn/operators).
+79 operators for local alpha expressions. The simulator also accepts the BRAIN spellings `ts_std_dev`, `and`, `or`, `not`, `less`, `less_equal`, `greater`, `greater_equal`, `equal` and `not_equal`.
 
 All operators work on wide DataFrames where the first column is the date and remaining columns are security values. Parameters named `x`, `y` are `pl.DataFrame` unless noted otherwise.
 
@@ -116,7 +116,7 @@ Rolling OLS regression of `y` on `x` over a complete window of `d` paired observ
 
 ---
 
-## Cross-Sectional (7)
+## Cross-Sectional (9)
 
 Row-wise operations applied across all symbols at each date.
 
@@ -151,9 +151,17 @@ Clip values to `[mean - std*SD, mean + std*SD]` within each row.
 Assign values to discrete buckets. Each value maps to its bucket's lower bound.
 - **range_spec** (`str`): Comma-separated `"start,end,step"` (e.g., `"0,1,0.25"` creates quartile buckets).
 
+### `scale_down(x, constant=0)`
+
+Map each trading session's finite minimum and maximum to 0 and 1, then subtract `constant`. Missing values and rows with a zero range remain missing.
+
+### `vector_neut(x, y)`
+
+Remove the projection of `x` onto `y` independently on each date. Use securities with both values present. A zero direction leaves the matching values unchanged.
+
 ---
 
-## Group (6)
+## Group (9)
 
 Operations applied within groups defined by a separate group DataFrame. The `group` parameter is a wide DataFrame of the same shape containing group assignment IDs.
 
@@ -178,9 +186,17 @@ Fill nulls with winsorized group mean over `d` lookback days.
 - **d** (`int`): Number of days to look back for group values.
 - **std** (`float`): Standard deviations for winsorization of fill values (default: 4.0).
 
+### `group_min(x, group)` and `group_max(x, group)`
+
+Broadcast the minimum or maximum finite value to every member of each group on a date.
+
+### `group_cartesian_product(g1, g2)`
+
+Create a group from the pair of labels in `g1` and `g2`. A missing label in either input makes the result missing.
+
 ---
 
-## Arithmetic (15)
+## Arithmetic (16)
 
 Element-wise math operations. `abs`, `min`, `max`, `sign` also accept scalars and fall back to Python built-ins when no DataFrame is passed.
 
@@ -231,6 +247,10 @@ Negation: `-x`.
 
 ### `densify(x)`
 Remap unique values to consecutive integers `0..n-1` per row using dense ranking.
+
+### `to_nan(x, value=0, reverse=False)`
+
+Replace occurrences of `value` with NaN. With `reverse=True`, fill nulls and NaNs with `value`.
 
 ---
 
@@ -290,7 +310,7 @@ Per row per symbol: if exit fires, result = NaN. Else if trade fires, result = a
 
 ---
 
-## Vector (2)
+## Vector (7)
 
 Operators for list-typed columns (e.g., intraday bar vectors stored as Polars list fields).
 
@@ -299,3 +319,15 @@ Mean of each list element across the vector field.
 
 ### `vec_sum(x)`
 Sum of each list element across the vector field.
+
+### `vec_min(x)`, `vec_max(x)` and `vec_range(x)`
+
+Return the minimum, maximum or difference between the maximum and minimum of each vector's non-null elements.
+
+### `vec_stddev(x)`
+
+Compute the population standard deviation of each vector's non-null elements.
+
+### `vec_count(x)`
+
+Count array elements, including null elements. An empty vector has zero elements. An absent vector stays null.

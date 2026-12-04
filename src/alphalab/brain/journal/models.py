@@ -33,6 +33,9 @@ class Version:
     drawdown: float | None = None
     pnl_data: list[dict] | None = None
     created_at: datetime | None = None
+    universe: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
 
 
 @dataclass

@@ -1,0 +1,224 @@
+"""Local FastAPI endpoint for editing, simulating and recording alpha versions."""
+
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import replace
+from importlib.resources import files
+from pathlib import Path
+from uuid import uuid4
+
+import polars as pl
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from alphalab.brain.journal.correlation import check_correlation
+from alphalab.brain.journal.models import Alpha, Correlation, Version
+from alphalab.brain.journal.repository import AlphaRepository
+from alphalab.dashboard.models import (
+    AlphaCreate,
+    AlphaPatch,
+    AlphaResponse,
+    CorrelationResponse,
+    DashboardConfig,
+    EvaluationRequest,
+    EvaluationResponse,
+    SubmissionResponse,
+    VersionResponse,
+)
+from alphalab.dashboard.simulation import DashboardDataError, DashboardSimulation, api_metrics
+from alphalab.dsl import AlphaError, AlphaParseError
+from alphalab.sim.engine import SimResult
+from alphalab.sim.metrics import Metrics, metrics
+from alphalab.sim.settings import Conventions
+
+
+def _correlations(
+    repo: AlphaRepository, result: SimResult, overall: Metrics, *, alpha_id: str | None = None,
+) -> tuple[list[Correlation], list[CorrelationResponse]]:
+    submitted = [version for version in repo.get_submitted() if version.alpha_id != alpha_id]
+    check = check_correlation(result.pnl["pnl"], overall.sharpe, submitted, dates=result.dates)
+    by_version = {version.id: version.alpha_id for version in submitted}
+    names = {alpha.id: alpha.name for alpha in repo.list_alphas()} if check.details else {}
+    response = [
+        CorrelationResponse(
+            id=c.exist_alpha_id, name=names.get(by_version[c.exist_alpha_id], by_version[c.exist_alpha_id]),
+            correlation=c.corr, blocking=not c.passed,
+        )
+        for c in sorted(check.details, key=lambda item: item.corr, reverse=True)
+    ]
+    return check.details, response
+
+
+def _saved_query(version: Version) -> EvaluationRequest:
+    if version.universe is None or version.start_date is None or version.end_date is None:
+        raise HTTPException(409, "Save this expression as a new version with a universe and date range first.")
+    return EvaluationRequest(
+        expression=version.expression, universe=version.universe, startDate=version.start_date, endDate=version.end_date,
+    )
+
+
+def create_app(storage_root: Path | str, *, conventions: Conventions | None = None) -> FastAPI:
+    root = Path(storage_root).expanduser().resolve()
+    simulation = DashboardSimulation(root, conventions)
+    db_path = root / "alphas" / "alphas.db"
+    if not db_path.resolve().is_relative_to(root):
+        raise ValueError("the alpha journal must be inside LOCAL_STORAGE_PATH")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(AlphaRepository(db_path)):
+        pass
+
+    app = FastAPI(title="AlphaLab Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
+    assets = files("alphalab.dashboard").joinpath("static")
+    asset_routes = {
+        "/": ("index.html", "text/html"),
+        "/app.js": ("app.js", "text/javascript"),
+        "/styles.css": ("styles.css", "text/css"),
+    }
+
+    @app.middleware("http")
+    async def protect_local_data(request: Request, call_next):
+        origin = request.headers.get("origin")
+        foreign_api = request.url.path.startswith("/api/") and request.headers.get("sec-fetch-site") in {
+            "cross-site", "same-site",
+        }
+        if foreign_api or (
+            origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}"
+        ):
+            return JSONResponse({"detail": "Cross-origin access to the local dashboard is forbidden."}, status_code=403)
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        return response
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        details = [{"loc": error["loc"], "msg": error["msg"]} for error in exc.errors()]
+        return JSONResponse({"detail": details}, status_code=422)
+
+    def validate_window(query: EvaluationRequest) -> None:
+        try:
+            simulation.validate_window(query)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    def run(query: EvaluationRequest, *, preview: bool = False):
+        try:
+            result, samples = simulation.run(query, preview=preview)
+            return result, metrics(result), samples
+        except (OSError, pl.exceptions.PolarsError) as exc:
+            raise HTTPException(503, f"Could not read or process the local market data: {exc}") from exc
+        except (AlphaError, AlphaParseError, DashboardDataError, ArithmeticError, KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    def serve_asset(request: Request) -> Response:
+        filename, media_type = asset_routes[request.url.path]
+        asset = assets.joinpath(filename)
+        if not asset.is_file():
+            raise HTTPException(503, f"The AlphaLab dashboard package is missing {filename}.")
+        return Response(asset.read_bytes(), media_type=media_type)
+
+    for route in asset_routes:
+        app.add_api_route(route, serve_asset, methods=["GET"], include_in_schema=False)
+
+    @app.get("/api/config")
+    def config() -> DashboardConfig:
+        return simulation.config
+
+    @app.post("/api/evaluate", response_model=EvaluationResponse)
+    def evaluate(query: EvaluationRequest) -> dict:
+        result, overall, preview = run(query, preview=True)
+        with closing(AlphaRepository(db_path)) as repo:
+            _, correlations = _correlations(repo, result, overall)
+        return {**api_metrics(overall, result), "preview": preview, "correlations": correlations}
+
+    @app.get("/api/alphas", response_model=list[AlphaResponse])
+    def list_alphas() -> list[Alpha]:
+        with closing(AlphaRepository(db_path)) as repo:
+            return repo.list_alphas()
+
+    @app.post("/api/alphas", status_code=201, response_model=AlphaResponse)
+    def create_alpha(body: AlphaCreate) -> Alpha:
+        alpha = Alpha(id=uuid4().hex, **body.model_dump())
+        with closing(AlphaRepository(db_path)) as repo:
+            repo.create_alpha(alpha)
+        return alpha
+
+    @app.patch("/api/alphas/{alpha_id}", response_model=AlphaResponse)
+    def edit_alpha(alpha_id: str, body: AlphaPatch) -> Alpha:
+        with closing(AlphaRepository(db_path)) as repo:
+            alpha = repo.update_metadata(alpha_id, body.model_dump(exclude_unset=True))
+        if alpha is None:
+            raise HTTPException(404, "Alpha not found.")
+        return alpha
+
+    @app.delete("/api/alphas/{alpha_id}", status_code=204)
+    def delete_alpha(alpha_id: str) -> Response:
+        with closing(AlphaRepository(db_path)) as repo:
+            if not repo.delete_alpha(alpha_id):
+                raise HTTPException(404, "Alpha not found.")
+        return Response(status_code=204)
+
+    @app.get("/api/alphas/{alpha_id}/versions", response_model=list[VersionResponse])
+    def list_versions(alpha_id: str) -> list[Version]:
+        with closing(AlphaRepository(db_path)) as repo:
+            if repo.get_alpha(alpha_id) is None:
+                raise HTTPException(404, "Alpha not found.")
+            return repo.list_versions(alpha_id)
+
+    @app.post("/api/alphas/{alpha_id}/versions", status_code=201, response_model=VersionResponse)
+    def create_version(alpha_id: str, query: EvaluationRequest) -> Version:
+        validate_window(query)
+        with closing(AlphaRepository(db_path)) as repo:
+            version = repo.append_version(
+                alpha_id, query.expression, query.universe, query.startDate.isoformat(), query.endDate.isoformat(),
+            )
+        if version is None:
+            raise HTTPException(404, "Alpha not found.")
+        return version
+
+    @app.get("/api/alphas/{alpha_id}/correlations")
+    def correlations(alpha_id: str) -> list[CorrelationResponse]:
+        with closing(AlphaRepository(db_path)) as repo:
+            if repo.get_alpha(alpha_id) is None:
+                raise HTTPException(404, "Alpha not found.")
+            version = repo.latest_version(alpha_id)
+            if version is None:
+                return []
+            result, overall, _ = run(_saved_query(version))
+            return _correlations(repo, result, overall, alpha_id=alpha_id)[1]
+
+    @app.post("/api/alphas/{alpha_id}/submit")
+    def submit(alpha_id: str) -> SubmissionResponse:
+        with closing(AlphaRepository(db_path)) as repo:
+            if repo.get_alpha(alpha_id) is None:
+                raise HTTPException(404, "Alpha not found.")
+            version = repo.latest_version(alpha_id)
+            if version is None:
+                raise HTTPException(409, "Save a version before submitting.")
+            result, overall, _ = run(_saved_query(version))
+            with repo.writing():
+                latest = repo.latest_version(alpha_id)
+                if latest is None or latest.id != version.id:
+                    raise HTTPException(409, "The latest saved version changed during evaluation. Submit again to use it.")
+                checks, response = _correlations(repo, result, overall, alpha_id=alpha_id)
+                if any(item.blocking for item in response):
+                    raise HTTPException(409, {
+                        "message": "The latest version failed the local self-correlation check.",
+                        "correlations": [item.model_dump() for item in response],
+                    })
+                evaluated = replace(
+                    version, sharpe=overall.sharpe, turnover=overall.turnover, fitness=overall.fitness,
+                    returns=overall.returns, drawdown=overall.drawdown,
+                    pnl_data=[{"date": day.isoformat(), "ret": pnl} for day, pnl in result.pnl.iter_rows()],
+                )
+                repo.record_submission(evaluated, [replace(item, new_alpha_id=version.id) for item in checks])
+        return SubmissionResponse(passed=True, correlations=response)
+
+    return app

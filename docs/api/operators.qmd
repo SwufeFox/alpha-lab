@@ -2,7 +2,7 @@
 title: "Operators Reference"
 ---
 
-AlphaLab provides 68 operators aligned with WorldQuant BRAIN.
+AlphaLab provides 79 operators for local expression evaluation.
 
 See the [full operator reference](../operators.qmd) for complete documentation.
 

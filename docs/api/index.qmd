@@ -13,7 +13,7 @@ AlphaLab provides two main entry points for alpha research:
 
 | Module | Description |
 |--------|-------------|
-| [Operators](operators.qmd) | 68 operators: time-series, cross-sectional, group, logical |
+| [Operators](operators.qmd) | 79 operators including time-series, group, and vector transforms |
 
 ## Quick Comparison
 

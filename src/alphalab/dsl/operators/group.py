@@ -4,14 +4,17 @@ All operators work on groups defined by a separate group DataFrame:
 - First column (date) is unchanged
 - Operations applied within groups across symbols at each date
 
-Uses numba-optimized row-wise operations for performance.
+Uses numba-optimized row-wise operations for performance. Non-finite inputs (+-inf) in values and weights are
+missing, like null/NaN: excluded from the group statistics and NaN where a missing input gives NaN.
 """
 
 import numpy as np
 import polars as pl
 
+from alphalab.dsl.operators.cross_sectional import finite_values
 from alphalab.dsl.operators._numba_kernels import (
     group_backfill_kernel,
+    group_extreme_rows,
     group_mean_rows,
     group_neutralize_rows,
     group_rank_rows,
@@ -25,58 +28,38 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
     return df.columns[1:]
 
 
+def _dense_codes(group: pl.DataFrame) -> np.ndarray:
+    """Group ids as dense int32 codes 0..K-1 (null/NaN -> -1).
+
+    The kernels size their per-row buffers by the largest code, so raw ids (8-digit GICS codes) are factorized
+    first: allocation then scales with the number of distinct groups, not the code values.
+    """
+    if any(dt in (pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum) for dt in group.dtypes):
+        raw = group.select(pl.all().cast(pl.Utf8)).to_numpy().astype(object)
+        valid = np.not_equal(raw, None)
+    else:
+        raw = group.select(pl.all().cast(pl.Float64)).to_numpy()
+        valid = np.isfinite(raw)  # null/NaN and +-inf codes: no group
+    codes = np.full(raw.shape, -1, dtype=np.int32)
+    if valid.any():
+        codes[valid] = np.unique(raw[valid], return_inverse=True)[1]
+    return codes
+
+
 def _align_and_extract(
     x: pl.DataFrame,
     group: pl.DataFrame,
 ) -> tuple[np.ndarray, np.ndarray, str, list[str]]:
-    """Align x and group DataFrames, extract numpy arrays with integer group IDs."""
+    """Align ``group`` to ``x``'s columns (absent -> null) and return values plus dense integer group codes."""
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
-    group_cols = _get_value_cols(group)
-
-    # Extract values as numpy
-    values = x.select(value_cols).to_numpy().astype(np.float64)
-
-    # Check first column dtype
-    first_col_dtype = group[group_cols[0]].dtype
-    is_string = first_col_dtype == pl.Utf8 or first_col_dtype == pl.Categorical
-
-    if is_string:
-        # Build global enum from all unique values for consistent encoding
-        all_vals: set[str] = set()
-        for c in group_cols:
-            all_vals.update(group[c].drop_nulls().unique().to_list())
-        enum_type = pl.Enum(sorted(all_vals))
-
-        # Encode all columns with global enum
-        encoded = group.select([
-            group.columns[0],
-            *[pl.col(c).cast(enum_type).to_physical().cast(pl.Int32).fill_null(-1)
-              for c in group_cols]
-        ])
-    else:
-        # Numeric - convert NaN to -1
-        encoded = group.select([
-            group.columns[0],
-            *[pl.col(c).fill_null(-1).cast(pl.Int32) for c in group_cols]
-        ])
-
-    # Fast path: columns match exactly
-    if value_cols == group_cols:
-        groups = encoded.select(value_cols).to_numpy().astype(np.int32)
-        return values, groups, date_col, value_cols
-
-    # Slow path: align columns
-    common_cols = set(value_cols) & set(group_cols)
-    groups = np.full((group.height, len(value_cols)), -1, dtype=np.int32)
-    encoded_arr = encoded.select(group_cols).to_numpy()
-    group_col_to_idx = {col: i for i, col in enumerate(group_cols)}
-
-    for j, col in enumerate(value_cols):
-        if col in common_cols:
-            groups[:, j] = encoded_arr[:, group_col_to_idx[col]]
-
-    return values, groups, date_col, value_cols
+    values = finite_values(x, value_cols)
+    have = set(_get_value_cols(group))
+    key = group.columns[0]  # selected so the frame keeps group.height even when every column is a null literal
+    aligned = group.select(
+        pl.col(key), *[pl.col(c) if c in have else pl.lit(None).alias(c) for c in value_cols]
+    ).drop(key)
+    return values, _dense_codes(aligned), date_col, value_cols
 
 
 def _rebuild_dataframe(
@@ -90,6 +73,37 @@ def _rebuild_dataframe(
         date_col: x[date_col],
         **{col: result[:, j] for j, col in enumerate(value_cols)}
     })
+
+
+def group_min(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
+    """Return the row's minimum finite value for each group member."""
+    values, groups, date_col, cols = _align_and_extract(x, group)
+    return _rebuild_dataframe(group_extreme_rows(values, groups, True), x, date_col, cols)
+
+
+def group_max(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
+    """Return the row's maximum finite value for each group member."""
+    values, groups, date_col, cols = _align_and_extract(x, group)
+    return _rebuild_dataframe(group_extreme_rows(values, groups, False), x, date_col, cols)
+
+
+def group_cartesian_product(g1: pl.DataFrame, g2: pl.DataFrame) -> pl.DataFrame:
+    """Encode the pair of group labels at each instrument and date."""
+    if not g1.to_series(0).equals(g2.to_series(0)):
+        raise ValueError("group_cartesian_product requires matching dates")
+    cols = _get_value_cols(g1)
+    if not cols:
+        return g1
+    have = set(_get_value_cols(g2))
+    second = g2.with_columns([pl.lit(None).alias(c) for c in cols if c not in have]).select(cols)
+    a, b = _dense_codes(g1.select(cols)), _dense_codes(second)
+    product = a.astype(np.int64) * (int(b.max(initial=-1)) + 1) + b
+    product[(a < 0) | (b < 0)] = -1
+    return (
+        pl.DataFrame(product, schema=cols, orient="row")
+        .with_columns(pl.when(pl.all() >= 0).then(pl.all()).otherwise(None))
+        .insert_column(0, g1.to_series(0))
+    )
 
 
 def group_neutralize(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
@@ -175,8 +189,8 @@ def group_mean(
     value_cols = _get_value_cols(x)
 
     # Extract aligned arrays
-    values = x.select(value_cols).to_numpy().astype(np.float64)
-    weights = weight.select(value_cols).to_numpy().astype(np.float64)
+    values = finite_values(x, value_cols)
+    weights = finite_values(weight, value_cols)
 
     # Get group IDs (reuse alignment logic)
     _, groups, _, _ = _align_and_extract(x, group)

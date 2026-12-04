@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS alphas (
     tags TEXT,
     status TEXT DEFAULT 'draft',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    submitted_version_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS versions (
@@ -25,6 +26,9 @@ CREATE TABLE IF NOT EXISTS versions (
     drawdown REAL,
     pnl_data TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    universe TEXT,
+    start_date TEXT,
+    end_date TEXT,
     UNIQUE(alpha_id, version_num)
 );
 
@@ -59,5 +63,20 @@ def init_db(db_path: Path | str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
-    conn.commit()
+    extensions = {
+        "alphas": ("submitted_version_id",),
+        "versions": ("universe", "start_date", "end_date"),
+    }
+    if any(not set(names).issubset(_columns(conn, table)) for table, names in extensions.items()):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for table, names in extensions.items():
+                present = _columns(conn, table)
+                for name in names:
+                    if name not in present:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
     return conn
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}

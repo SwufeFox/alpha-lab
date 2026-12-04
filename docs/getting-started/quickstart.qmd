@@ -27,4 +27,4 @@ print(alpha.head())
 
 - [Tutorials](../tutorials/01_quickstart.qmd) — Step-by-step guides
 - [API Reference](../api/client.qmd) — Full API documentation
-- [Operators](../operators.qmd) — All 68 operators
+- [Operators](../operators.qmd) — Operator signatures and behavior

@@ -15,7 +15,7 @@ website:
         href: api/index.qmd
       - text: "Reference"
         menu:
-          - text: "Operators (68)"
+          - text: "Operators (79)"
             href: operators.qmd
           - text: "Data Fields (68)"
             href: fields.qmd
@@ -51,6 +51,7 @@ website:
         - cli.qmd
         - reference/storage.qmd
         - reference/backtest.qmd
+        - reference/dashboard.qmd
 
 format:
   html:

@@ -8,12 +8,22 @@ Commands:
     alab --top-3000             Download top 3000 universe only
     alab --features             Build feature wide tables only
     alab --translate EXPR       Translate an expression into BRAIN FASTEXPR
+    alab lake verify            Check raw data pulls in the lake (exit 1 on FAIL)
+    alab build master           Build alphalab master from lake + CRSP, upload to alphalab/master/
+    alab build equity-daily     Build equity_daily panel (CRSP CIZ + TAQ vwap), upload to alphalab/panel/
+    alab build universe         Build TOPN universes from equity_daily, upload to alphalab/universe/
+    alab build features         Build BRAIN pv1 wide features (--dataset pv1 [--years 2009-2026]), upload to alphalab/features/
+    alab pool add|today|show|record  Private factor pool: evaluate and admit, daily BRAIN-UI export, inspect, record feedback
+    alab sim calibrate         Grid-search simulator conventions against BRAIN ([--grid-size smoke] [--dry-run] [--resume]); exit 1 on FAIL
+    alab sim alpha101           Simulate the 101 Formulaic Alphas, write/upload alphalab/reports/alpha101_baseline_<date>.parquet ([--smoke]); exit 1 unless all run and trade
+    alab serve                 Run the local alpha dashboard on loopback
 """
 
 import argparse
 import datetime as dt
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -131,7 +141,231 @@ def _download(args, logger) -> None:
         app.close()
 
 
+def _cmd_lake_verify(args) -> int:
+    from alphalab.lake import verify
+
+    return verify.cli_verify()
+
+
+def _cmd_build_master(args) -> int:
+    import logging
+
+    import polars as pl
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    from alphalab.build.master import build_master
+    from alphalab.lake.client import LakeClient
+
+    client = LakeClient.from_env()
+    paths = build_master(client)
+    for name, path in paths.items():
+        print(f"{name}: {pl.scan_parquet(path).select(pl.len()).collect().item():,} rows")
+    return 0
+
+
+def _cmd_build_equity_daily(args) -> int:
+    import logging
+
+    import polars as pl
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    from alphalab.build.equity_daily import build_equity_daily
+    from alphalab.lake.client import LakeClient
+
+    client = LakeClient.from_env()
+    for path in build_equity_daily(client):
+        print(f"{path.name}: {pl.scan_parquet(path).select(pl.len()).collect().item():,} rows")
+    return 0
+
+
+def _cmd_build_universe(args) -> int:
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    from alphalab.build.universe import build_universe, rule_meta
+    from alphalab.lake.client import LakeClient
+    from alphalab.sim.settings import Conventions
+
+    rule = Conventions.load().universe_rule  # the calibrated rule the simulator checks universe files against
+    print(f"universe rule (configs/sim_conventions.yaml): {rule_meta(rule)}")
+    client = LakeClient.from_env()
+    universes, paths = build_universe(client, rule=rule)
+    for n, df in universes.items():
+        print(f"top{n}: {df.height:,} rows, {df['date'].n_unique():,} sessions")
+    print(f"{len(paths)} files written")
+    return 0
+
+
+def _parse_years(text: str) -> range:
+    lo, _, hi = text.partition("-")
+    return range(int(lo), int(hi or lo) + 1)
+
+
+def _configure_build_features(parser) -> None:
+    parser.add_argument("--dataset", required=True, choices=["pv1"], help="Feature dataset to build")
+    parser.add_argument("--years", default="2009-2026", help="Year or inclusive range, e.g. 2009-2026")
+    parser.add_argument("--fields", help="Comma-separated subset of fields to rebuild (default: all)")
+
+
+def _cmd_build_features(args) -> int:
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    from alphalab.build.features_pv1 import build_features_pv1
+    from alphalab.lake.client import LakeClient
+
+    names = build_features_pv1(LakeClient.from_env(), _parse_years(args.years), set(args.fields.split(",")) if args.fields else None)
+    print(f"{len(names)} fields written: {', '.join(names)}")
+    return 0
+
+
+def _configure_sim_calibrate(parser) -> None:
+    parser.add_argument("--grid-size", choices=["full", "smoke"], default="full",
+                        help="full: 64 combinations; smoke: pnl_lag x price_adjustment (4)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Do not write configs/sim_conventions.yaml (the report is still written)")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="Worker processes (default: as many as fit min(20 GB, available memory) at ~6.5 GB each)")
+    parser.add_argument("--resume", action="store_true",
+                        help="Continue the latest run file, skipping (conventions, alpha) pairs already finished")
+
+
+def _cmd_sim_calibrate(args) -> int:
+    from alphalab.sim.calibrate import run
+
+    return run(grid_size=args.grid_size, dry_run=args.dry_run, workers=args.workers, resume=args.resume)
+
+
+def _configure_sim_alpha101(parser) -> None:
+    parser.add_argument("--smoke", action="store_true",
+                        help="Only A001, A012, A101 over 2019; writes alpha101_baseline_<date>_smoke.parquet, no upload")
+
+
+def _cmd_sim_alpha101(args) -> int:
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    from alphalab.sim.alpha101 import run
+
+    return run(smoke=args.smoke)
+
+
+def _pool_cli():
+    from alphalab.brain.pool import cli as pool_cli
+
+    return pool_cli
+
+
+def _configure_pool_add(parser) -> None:
+    _pool_cli().configure_add(parser)
+
+
+def _configure_pool_today(parser) -> None:
+    _pool_cli().configure_today(parser)
+
+
+def _configure_pool_show(parser) -> None:
+    _pool_cli().configure_show(parser)
+
+
+def _configure_pool_record(parser) -> None:
+    _pool_cli().configure_record(parser)
+
+
+def _cmd_pool_add(args) -> int:
+    return _pool_cli().cmd_add(args)
+
+
+def _cmd_pool_today(args) -> int:
+    return _pool_cli().cmd_today(args)
+
+
+def _cmd_pool_show(args) -> int:
+    return _pool_cli().cmd_show(args)
+
+
+def _cmd_pool_record(args) -> int:
+    return _pool_cli().cmd_record(args)
+
+
+def _configure_serve(parser) -> None:
+    parser.add_argument("--port", type=int, default=8888, help="Loopback port (default: 8888)")
+    parser.add_argument("--root", type=Path, help="Override LOCAL_STORAGE_PATH for data and the alpha journal")
+
+
+def _cmd_serve(args) -> int:
+    import sqlite3
+
+    import polars as pl
+    import uvicorn
+
+    from alphalab.dashboard.app import create_app
+
+    if not 1 <= args.port <= 65535:
+        print("alab serve: --port must be between 1 and 65535", file=sys.stderr)
+        return 2
+    try:
+        app = create_app(args.root or _get_local_storage_path())
+    except (OSError, ValueError, sqlite3.Error, pl.exceptions.PolarsError) as exc:
+        print(f"alab serve: {exc}", file=sys.stderr)
+        return 1
+    uvicorn.run(app, host="127.0.0.1", port=args.port, proxy_headers=False, access_log=False)
+    return 0
+
+
+# Subcommand groups. To add `alab <group> <name>`: add a handler above and one entry here:
+# {group: {name: (help, handler(args) -> int | None)}} or (help, handler, configure(parser)) to add arguments.
+SUBCOMMANDS = {
+    "lake": {"verify": ("Check raw data pulls in the lake", _cmd_lake_verify)},
+    "build": {
+        "master": ("Build alphalab security master + calendar", _cmd_build_master),
+        "equity-daily": ("Build equity_daily panel (CRSP CIZ + TAQ vwap)", _cmd_build_equity_daily),
+        "universe": ("Build TOP3000/2000/1000/500/200 universes", _cmd_build_universe),
+        "features": ("Build BRAIN pv1 wide features", _cmd_build_features, _configure_build_features),
+    },
+    "sim": {
+        "calibrate": ("Grid-search simulator conventions against BRAIN", _cmd_sim_calibrate, _configure_sim_calibrate),
+        "alpha101": ("Baseline simulation of the 101 Formulaic Alphas", _cmd_sim_alpha101, _configure_sim_alpha101),
+    },
+    "pool": {
+        "add": ("Evaluate an expression BRAIN-style and admit it to the factor pool", _cmd_pool_add,
+                _configure_pool_add),
+        "today": ("Print today's top pooled alphas for the BRAIN UI; mark them handed_off", _cmd_pool_today,
+                  _configure_pool_today),
+        "show": ("Show one pool entry", _cmd_pool_show, _configure_pool_show),
+        "record": ("Record BRAIN feedback and move the entry's status", _cmd_pool_record, _configure_pool_record),
+    },
+}
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="alab", description="AlphaLab CLI")
+    groups = parser.add_subparsers(dest="group", required=True)
+    serve = groups.add_parser("serve", help="Run the local alpha dashboard")
+    _configure_serve(serve)
+    serve.set_defaults(handler=_cmd_serve)
+    for group, commands in SUBCOMMANDS.items():
+        if not commands:
+            continue
+        gp = groups.add_parser(group)
+        cmds = gp.add_subparsers(dest="command", required=True)
+        for name, (help_text, handler, *configure) in commands.items():
+            cp = cmds.add_parser(name, help=help_text)
+            cp.set_defaults(handler=handler)
+            for fn in configure:
+                fn(cp)
+    return parser
+
+
+def _run_subcommand(argv: list[str]) -> int:
+    args = _build_parser().parse_args(argv)
+    return args.handler(args) or 0
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in (*SUBCOMMANDS, "serve"):
+        return _run_subcommand(sys.argv[1:])
+
     parser = argparse.ArgumentParser(
         description="AlphaLab CLI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -206,4 +440,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

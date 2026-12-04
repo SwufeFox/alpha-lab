@@ -31,7 +31,7 @@ See the [API reference](docs/api/index.qmd) and the [expression guide](docs/guid
 
 ## Features
 
-- **68 operators** across time-series, cross-sectional, group, arithmetic, logical, and transformational categories. See the [operator reference](docs/operators.qmd).
+- **79 operators** across time-series, cross-sectional, group, vector, arithmetic, logical, and transformational categories. See the [operator reference](docs/operators.qmd).
 - **68 data fields** including price and volume, fundamentals, derived ratios, and GICS classifications, stored as wide tables (date × security ID). See the [field reference](docs/fields.qmd).
 - **Zero latency** — data lives on disk, not across a wire. Expression evaluation runs in-process on Arrow columnar memory.
 - **Zero cost** — no API metering, no compute credits, no data transfer fees. All sources are free ([Alpaca](https://alpaca.markets/), [SEC EDGAR](https://www.sec.gov/edgar)).
@@ -91,6 +91,8 @@ result = dsl.compute("rank(x - y)", x=my_close_df, y=my_vwap_df)
 
 To translate a local expression before pasting it into BRAIN, run `uv run alab --translate 'rank(revenue / assets)'`.
 
+Run `uv run alab serve` to edit expressions, inspect intermediate values, chart backtest results, and save versions locally. See the [dashboard guide](docs/reference/dashboard.qmd) for the required lake data.
+
 ## Documentation
 
 - [API Reference](docs/api/index.qmd)
@@ -100,7 +102,8 @@ To translate a local expression before pasting it into BRAIN, run `uv run alab -
 - [Expression Guide](docs/guide.qmd)
 - [CLI Reference](docs/cli.qmd)
 - [Storage Layout](docs/reference/storage.qmd)
-- [Backtest Criteria](docs/reference/backtest.qmd)
+- [Backtest and Alpha101](docs/reference/backtest.qmd)
+- [Local Dashboard](docs/reference/dashboard.qmd)
 - [Testing](tests/README.md) — Test structure, markers, and fixtures
 
 ## Roadmap
@@ -108,11 +111,11 @@ To translate a local expression before pasting it into BRAIN, run `uv run alab -
 This project is under active development toward a full local WorldQuant BRAIN experience.
 
 - [x] **Data engine** — 68 fields from Alpaca, SEC EDGAR and the security master
-- [x] **Alpha engine** — 68 operators with expression parsing and field auto-loading
-- [ ] **Backtest engine** — Simulator in [PR #53](https://github.com/dafu-zhu/alpha-lab/pull/53) pending [market-data acceptance](https://github.com/dafu-zhu/alpha-lab/issues/54)
+- [x] **Alpha engine** — 79 operators, FASTEXPR parsing, and field auto-loading
+- [ ] **Backtest engine** — Local simulator and dashboard implemented. [PR #53 acceptance](https://github.com/dafu-zhu/alpha-lab/issues/54) tracks calibration and market-data verification.
 - [x] **WQ field translation** — Translate mapped fields and supply account-specific identifiers when needed
-- [ ] **More operators** — Expand operator coverage toward full WQ BRAIN parity
-- [ ] **More data fields** — Short interest, analyst estimates, ETF holdings, options-derived
+- [ ] **More operators** — Jump decay and the two turnover-targeted operators need reference results for their calibration.
+- [ ] **More data fields** — The [M3 data plan](docs/superpowers/plans/2026-12-04-alphalab-m3.md) covers point-in-time fundamentals, analyst estimates and risk. Short interest, ETF holdings and option-derived fields require their own source validation.
 
 ## Development
 

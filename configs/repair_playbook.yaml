@@ -1,0 +1,148 @@
+version: 0
+max_repair_trials_per_card: 3
+fitness_turnover_split: 0.30
+sources:
+  issue: https://github.com/dafu-zhu/alpha-lab/issues/55
+  design: https://github.com/dafu-zhu/alpha-lab/blob/420e7fa/docs/superpowers/specs/2026-12-01-alphalab-reboot-design.md#64-search-loop-step-3
+  brain_practice: https://github.com/Lovevaishnav0820/brain-mcp-docs/blob/main/consultant-dos-and-donts.md#recommended-practices-for-alpha-research
+  brain_checks: https://github.com/Lovevaishnav0820/brain-mcp-docs/blob/main/consultant-submission-tests.md
+  improving_alphas: https://github.com/alexisdpc/WorldQuant-alpha-trading/blob/main/ImprovingAlphas.md
+  community: https://github.com/QuantML-Research/wq-alpha-research/blob/main/SKILL.md#6-问题诊断与修复
+reject_on: UNSTABLE_IS_YEARS
+forbidden_moves:
+  - Add noise to lower correlation.
+  - Flip the signal sign without a hypothesis.
+  - Add or fish for parameters or factors solely to pass a check.
+  - Improve in-sample results by exploiting a known simulator mismatch.
+  - Use an automated repair as a source of new hypotheses.
+
+# File order is proposal priority. These are unmeasured rules.
+rules:
+  - id: increase_decay
+    checks: [HIGH_TURNOVER, HIGH_DRAWDOWN]
+    action: increase_decay
+    rationale: Smooth rapid changes in the target weights. Use the next approved decay step (4 or 8).
+    sources: [improving_alphas, community, design]
+  - id: decrease_decay
+    checks: [LOW_TURNOVER]
+    action: decrease_decay
+    rationale: Restore responsiveness by taking one step down the approved decay ladder.
+    sources: [issue, community, design]
+  - id: linear_decay
+    checks: [HIGH_TURNOVER]
+    action: linear_decay
+    rationale: Apply one five-session smoothing operation to a signal without existing smoothing.
+    sources: [improving_alphas, community, brain_checks]
+  # trade_when, hump, ts_backfill, group_backfill and the residualizers require an account operator snapshot.
+  - id: trade_on_event
+    checks: [HIGH_TURNOVER]
+    action: trade_when
+    rationale: Hold between updates when the hypothesis specifies an entry event and exit condition.
+    sources: [improving_alphas, brain_practice]
+  - id: suppress_small_updates
+    checks: [HIGH_TURNOVER]
+    action: hump
+    rationale: Suppress small changes with the documented default hump of 0.01.
+    sources: [improving_alphas]
+  - id: longer_horizon
+    checks: [HIGH_TURNOVER, LOW_SHARPE]
+    action: longer_window
+    rationale: Move a supported output window to the next approved horizon when the card allows it.
+    sources: [issue, community, brain_practice, design]
+  - id: shorter_horizon
+    checks: [LOW_TURNOVER]
+    action: shorter_window
+    rationale: Move a supported output window to the previous approved horizon when the card allows it.
+    sources: [community, brain_practice, design]
+  - id: floor_price_range
+    checks: [CONCENTRATED_WEIGHT]
+    action: floor_range
+    rationale: Put a positive floor under a nonnegative high-minus-low divisor to limit near-zero price range effects.
+    sources: [issue, brain_practice]
+  - id: normalize_price_level
+    checks: [CONCENTRATED_WEIGHT]
+    action: relative_price
+    rationale: Express a raw price level or spread relative to close when the card calls for relative prices.
+    sources: [issue, brain_practice, improving_alphas]
+  - id: rank_weights
+    checks: [CONCENTRATED_WEIGHT]
+    action: rank
+    rationale: Rank raw signal values to remove the influence of outlier magnitudes.
+    sources: [improving_alphas, community]
+  - id: standardize_weights
+    checks: [CONCENTRATED_WEIGHT]
+    action: zscore
+    rationale: Test cross-sectional standardization when the output has no existing normalization.
+    sources: [issue, improving_alphas]
+  - id: lower_truncation
+    checks: [CONCENTRATED_WEIGHT, HIGH_DRAWDOWN]
+    action: lower_truncation
+    rationale: Lower an active weight cap above 5% to 5% when position coverage has passed.
+    sources: [improving_alphas, community]
+  - id: temporal_backfill
+    checks: [CONCENTRATED_WEIGHT, LOW_COVERAGE]
+    action: ts_backfill
+    rationale: Use a short trailing backfill when the signal is known to be sparse.
+    sources: [brain_practice, community]
+  - id: peer_backfill
+    checks: [LOW_COVERAGE]
+    action: group_backfill
+    rationale: Backfill a sparse signal from trailing industry peers when the card permits peer substitution.
+    sources: [brain_practice]
+  # nanHandling=ON has no current local implementation, even with account support.
+  - id: nan_handling
+    checks: [LOW_COVERAGE]
+    action: nan_handling
+    rationale: Consider the NaN handling setting only for a known sparse signal when the execution target supports it.
+    sources: [issue, community]
+  - id: industry_neutralization
+    checks: [LOW_SHARPE]
+    action: industry_setting
+    rationale: Test industry neutralization when the current exposure control is broader.
+    sources: [improving_alphas, community]
+  - id: subindustry_neutralization
+    checks: [LOW_SHARPE, LOW_SUB_UNIVERSE_SHARPE]
+    action: subindustry_setting
+    rationale: Test finer peer groups to reduce industry exposures and size dependence.
+    sources: [issue, community]
+  - id: industry_relative_rank
+    checks: [LOW_SHARPE]
+    action: group_rank
+    rationale: Compare among industry peers when the hypothesis supports it.
+    sources: [community, brain_practice]
+  - id: remove_size_overlay
+    checks: [LOW_SUB_UNIVERSE_SHARPE]
+    action: remove_size_overlay
+    rationale: Remove a recognizable multiplicative size overlay when size is incidental to the hypothesis.
+    sources: [issue, community]
+  - id: decay_by_liquidity
+    checks: [LOW_SUB_UNIVERSE_SHARPE]
+    action: liquidity_decay
+    rationale: Apply the issue's five- and ten-session blend when the card supports slower updates in less liquid names.
+    sources: [issue]
+  - id: replace_card_field
+    checks: [LOW_SHARPE, LOW_TURNOVER, SELF_CORRELATION, POOL_CORRELATION]
+    action: replace_field
+    rationale: Substitute a caller-identified field supported by the same card to change responsiveness or signal exposure.
+    sources: [improving_alphas, community, brain_practice]
+  - id: remove_industry_exposure
+    checks: [SELF_CORRELATION, POOL_CORRELATION]
+    action: group_neutralize
+    rationale: Remove industry exposure when the shared exposure is relevant to the correlation failure.
+    sources: [issue, improving_alphas]
+  # The two residualizers have no current local DSL implementation.
+  - id: vector_residualization
+    checks: [SELF_CORRELATION, POOL_CORRELATION]
+    action: vector_neut
+    rationale: Consider orthogonalization against the supplied correlated signal once the operator is supported.
+    sources: [issue, improving_alphas]
+  - id: regression_residualization
+    checks: [SELF_CORRELATION, POOL_CORRELATION]
+    action: regression_neut
+    rationale: Consider regression residualization against the supplied correlated signal once the operator is supported.
+    sources: [issue, improving_alphas]
+  - id: blend_low_volatility
+    checks: [HIGH_DRAWDOWN]
+    action: blend_low_volatility
+    rationale: Blend equal ranks of the signal and an explicitly supplied same-card low-volatility signal.
+    sources: [issue, community, brain_practice]

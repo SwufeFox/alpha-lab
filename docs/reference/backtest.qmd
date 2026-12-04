@@ -1,8 +1,8 @@
 ---
-title: "Backtest Engine (Planned)"
+title: "Backtest and Alpha101"
 ---
 
-The backtest engine will simulate and evaluate alphas locally against the same criteria used by [WorldQuant BRAIN](https://platform.worldquantbrain.com/) for alpha submission.
+The local simulator evaluates signals against dollar PnL, turnover, and WorldQuant BRAIN-style metrics. Use the [local dashboard](dashboard.qmd) to run one expression or the Alpha101 runner to compare a library of expressions under fixed conventions.
 
 ## WQ BRAIN Submission Criteria
 
@@ -35,6 +35,14 @@ This ensures the alpha generalizes across market segments rather than being driv
 - [How to improve Sharpe](https://support.worldquantbrain.com/hc/en-us/articles/20251383456663-How-to-improve-Sharpe)
 - [Sub-universe Sharpe cutoff](https://support.worldquantbrain.com/hc/en-us/articles/6568644868375-How-do-I-resolve-this-error-Sub-universe-Sharpe-NaN-is-not-above-cutoff)
 
-## Planned Implementation
+## Alpha101 library
 
-The local backtest engine will compute these metrics from alpha output and feature data, allowing you to validate alphas before submitting to WQ BRAIN.
+AlphaLab includes FASTEXPR translations of [101 Formulaic Alphas](https://arxiv.org/abs/1601.00991) in `configs/alpha101_brain.yaml`. Each expression has an identifier between `A001` and `A101`. Set `LOCAL_STORAGE_PATH` to a storage root with a local lake mirror and build the master, universes, and `pv1` features for your window before running the library.
+
+```bash
+uv run alab sim alpha101 --smoke
+```
+
+The smoke run evaluates `A001`, `A012`, and `A101` for 2019 and keeps the report in the local mirror. The full run evaluates all 101 and uploads the report to the configured private lake. Reports include success or failure, elapsed time, metrics, and a daily PnL hash for each expression.
+
+The release acceptance thresholds and required checks are tracked in [issue #54](https://github.com/dafu-zhu/alpha-lab/issues/54).

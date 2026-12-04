@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from alphalab.brain.journal.db import init_db
@@ -25,6 +27,13 @@ class AlphaRepository:
     def close(self):
         """Close database connection."""
         self._conn.close()
+
+    @contextmanager
+    def writing(self):
+        """Serialize an operation that reads and then writes the journal."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
 
     def create_alpha(self, alpha: Alpha) -> None:
         """Insert new alpha."""
@@ -52,6 +61,10 @@ class AlphaRepository:
         if row is None:
             return None
 
+        return self._alpha_from_row(row)
+
+    @staticmethod
+    def _alpha_from_row(row: sqlite3.Row) -> Alpha:
         return Alpha(
             id=row["id"],
             name=row["name"],
@@ -60,13 +73,31 @@ class AlphaRepository:
             status=row["status"],
         )
 
+    def list_alphas(self) -> list[Alpha]:
+        rows = self._conn.execute("SELECT * FROM alphas ORDER BY lower(name), id")
+        return [self._alpha_from_row(row) for row in rows]
+
+    def update_metadata(self, alpha_id: str, changes: dict) -> Alpha | None:
+        fields = [name for name in ("name", "category", "tags") if name in changes]
+        if not fields:
+            return self.get_alpha(alpha_id)
+        values = [json.dumps(changes[name]) if name == "tags" else changes[name] for name in fields]
+        setters = ", ".join(f"{name} = ?" for name in fields)
+        with self._conn:
+            row = self._conn.execute(
+                f"UPDATE alphas SET {setters}, updated_at = CURRENT_TIMESTAMP WHERE id = ? RETURNING *",
+                (*values, alpha_id),
+            ).fetchone()
+        return None if row is None else self._alpha_from_row(row)
+
     def create_version(self, version: Version) -> None:
         """Insert new version."""
         self._conn.execute(
             """
             INSERT INTO versions (id, alpha_id, version_num, expression,
-                                  sharpe, turnover, fitness, returns, drawdown, pnl_data)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  sharpe, turnover, fitness, returns, drawdown, pnl_data,
+                                  universe, start_date, end_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 version.id,
@@ -79,9 +110,39 @@ class AlphaRepository:
                 version.returns,
                 version.drawdown,
                 json.dumps(version.pnl_data) if version.pnl_data else None,
+                version.universe,
+                version.start_date,
+                version.end_date,
             ),
         )
         self._conn.commit()
+
+    def append_version(
+        self, alpha_id: str, expression: str, universe: str, start_date: str, end_date: str,
+    ) -> Version | None:
+        """Assign the next number and insert under the same database write lock."""
+        with self.writing():
+            if self.get_alpha(alpha_id) is None:
+                return None
+            number = self._conn.execute(
+                "SELECT COALESCE(MAX(version_num), 0) + 1 FROM versions WHERE alpha_id = ?", (alpha_id,),
+            ).fetchone()[0]
+            row = self._conn.execute(
+                """INSERT INTO versions (id, alpha_id, version_num, expression, universe, start_date, end_date)
+                   VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+                (f"{alpha_id}-v{number}", alpha_id, number, expression, universe, start_date, end_date),
+            ).fetchone()
+            return self._version_from_row(row)
+
+    def list_versions(self, alpha_id: str) -> list[Version]:
+        rows = self._conn.execute("SELECT * FROM versions WHERE alpha_id = ? ORDER BY version_num DESC", (alpha_id,))
+        return [self._version_from_row(row) for row in rows]
+
+    def latest_version(self, alpha_id: str) -> Version | None:
+        row = self._conn.execute(
+            "SELECT * FROM versions WHERE alpha_id = ? ORDER BY version_num DESC LIMIT 1", (alpha_id,),
+        ).fetchone()
+        return None if row is None else self._version_from_row(row)
 
     def get_version(self, version_id: str) -> Version | None:
         """Get version by id."""
@@ -92,6 +153,10 @@ class AlphaRepository:
         if row is None:
             return None
 
+        return self._version_from_row(row)
+
+    @staticmethod
+    def _version_from_row(row: sqlite3.Row) -> Version:
         return Version(
             id=row["id"],
             alpha_id=row["alpha_id"],
@@ -103,30 +168,41 @@ class AlphaRepository:
             returns=row["returns"],
             drawdown=row["drawdown"],
             pnl_data=json.loads(row["pnl_data"]) if row["pnl_data"] else None,
+            created_at=datetime.fromisoformat(row["created_at"]) if row["created_at"] else None,
+            universe=row["universe"],
+            start_date=row["start_date"],
+            end_date=row["end_date"],
         )
 
     def get_submitted(self) -> list[Version]:
-        """Get all versions of submitted alphas."""
+        """Get the designated submitted versions, including submissions from earlier journals."""
         rows = self._conn.execute(
             """
             SELECT v.* FROM versions v
             JOIN alphas a ON v.alpha_id = a.id
             WHERE a.status = 'submitted'
+              AND (a.submitted_version_id IS NULL OR v.id = a.submitted_version_id)
             ORDER BY v.created_at DESC
             """
         ).fetchall()
 
-        return [
-            Version(
-                id=r["id"],
-                alpha_id=r["alpha_id"],
-                version_num=r["version_num"],
-                expression=r["expression"],
-                sharpe=r["sharpe"],
-                pnl_data=json.loads(r["pnl_data"]) if r["pnl_data"] else None,
-            )
-            for r in rows
-        ]
+        return [self._version_from_row(row) for row in rows]
+
+    def record_submission(self, version: Version, correlations: list[Correlation]) -> None:
+        """Store the evaluated version, correlation checks and submission status in a write transaction."""
+        self._conn.execute(
+            """UPDATE versions SET sharpe = ?, turnover = ?, fitness = ?, returns = ?, drawdown = ?, pnl_data = ?
+               WHERE id = ?""",
+            (version.sharpe, version.turnover, version.fitness, version.returns, version.drawdown,
+             json.dumps(version.pnl_data, allow_nan=False), version.id),
+        )
+        self._conn.execute("DELETE FROM correlations WHERE new_alpha_id = ?", (version.id,))
+        self._write_correlations(correlations)
+        self._conn.execute(
+            """UPDATE alphas SET status = 'submitted', submitted_version_id = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (version.id, version.alpha_id),
+        )
 
     def submit_alpha(self, alpha_id: str, correlations: list[Correlation]) -> None:
         """Mark alpha as submitted and insert correlations."""
@@ -139,6 +215,10 @@ class AlphaRepository:
 
     def insert_correlations(self, correlations: list[Correlation]) -> None:
         """Insert correlation records."""
+        self._write_correlations(correlations)
+        self._conn.commit()
+
+    def _write_correlations(self, correlations: list[Correlation]) -> None:
         for c in correlations:
             self._conn.execute(
                 """
@@ -156,7 +236,6 @@ class AlphaRepository:
                     1 if c.passed else 0,
                 ),
             )
-        self._conn.commit()
 
     def get_correlations(self, version_id: str) -> list[Correlation]:
         """Get all correlations involving this version."""
@@ -181,27 +260,14 @@ class AlphaRepository:
             for r in rows
         ]
 
-    def delete_alpha(self, alpha_id: str) -> None:
-        """Delete alpha and cascade to versions and correlations."""
-        # Get version ids
-        version_ids = [
-            r[0]
-            for r in self._conn.execute(
-                "SELECT id FROM versions WHERE alpha_id = ?", (alpha_id,)
-            ).fetchall()
-        ]
-
-        # Delete correlations referencing any version
-        for vid in version_ids:
+    def delete_alpha(self, alpha_id: str) -> bool:
+        """Delete alpha, versions and correlations as one operation."""
+        with self.writing():
             self._conn.execute(
-                "DELETE FROM correlations WHERE new_alpha_id = ? OR exist_alpha_id = ?",
-                (vid, vid),
+                """DELETE FROM correlations
+                   WHERE new_alpha_id IN (SELECT id FROM versions WHERE alpha_id = ?)
+                      OR exist_alpha_id IN (SELECT id FROM versions WHERE alpha_id = ?)""",
+                (alpha_id, alpha_id),
             )
-
-        # Delete versions
-        self._conn.execute("DELETE FROM versions WHERE alpha_id = ?", (alpha_id,))
-
-        # Delete alpha
-        self._conn.execute("DELETE FROM alphas WHERE id = ?", (alpha_id,))
-
-        self._conn.commit()
+            self._conn.execute("DELETE FROM versions WHERE alpha_id = ?", (alpha_id,))
+            return self._conn.execute("DELETE FROM alphas WHERE id = ?", (alpha_id,)).rowcount != 0

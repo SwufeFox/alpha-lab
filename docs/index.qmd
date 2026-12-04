@@ -22,7 +22,7 @@ trade_when(regime, 2*fundamental + timing, -1)
 
 ## Features
 
-- **68 operators** — time-series, cross-sectional, group operations
+- **79 operators** — time-series, cross-sectional, group, and vector operations
 - **68 data fields** — price/volume, fundamentals, GICS classifications
 - **Zero latency** — data lives on disk, expressions run in-process
 - **Zero cost** — free data sources (Alpaca, SEC EDGAR)

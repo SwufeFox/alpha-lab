@@ -572,22 +572,19 @@ class TestOperatorCoverage:
     """Verify all operators are covered."""
 
     def test_all_operators_covered(self) -> None:
-        """Verify we test all 68 operators in __all__."""
+        """Every exported operator has a smoke or functional case."""
         from alphalab.dsl.operators import __all__ as all_operators
-
-        # Count expected: 68 operators
-        assert len(all_operators) == 68, f"Expected 68 operators, got {len(all_operators)}"
 
         # Map test class to operators
         tested_operators = {
-            # Arithmetic (15)
+            # Arithmetic
             "abs", "add", "subtract", "multiply", "divide", "inverse", "log",
-            "max", "min", "power", "signed_power", "sqrt", "sign", "reverse", "densify",
-            # Cross-sectional (7)
-            "bucket", "rank", "zscore", "normalize", "scale", "quantile", "winsorize",
-            # Group (6)
+            "max", "min", "power", "signed_power", "sqrt", "sign", "reverse", "densify", "to_nan",
+            # Cross-sectional
+            "bucket", "rank", "zscore", "normalize", "scale", "quantile", "winsorize", "scale_down", "vector_neut",
+            # Group
             "group_rank", "group_zscore", "group_scale", "group_neutralize",
-            "group_mean", "group_backfill",
+            "group_mean", "group_backfill", "group_cartesian_product", "group_max", "group_min",
             # Logical (11)
             "and_", "or_", "not_", "if_else", "is_nan", "lt", "le", "gt", "ge", "eq", "ne",
             # Time-series basic (7)
@@ -604,8 +601,8 @@ class TestOperatorCoverage:
             "ts_corr", "ts_covariance", "ts_quantile", "ts_regression",
             # Transformational (1)
             "trade_when",
-            # Vector (2)
-            "vec_avg", "vec_sum",
+            # Vector
+            "vec_avg", "vec_sum", "vec_count", "vec_max", "vec_min", "vec_range", "vec_stddev",
         }
 
         # Check coverage

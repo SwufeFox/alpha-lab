@@ -20,6 +20,7 @@ from typing import Any
 import polars as pl
 
 from alphalab.dsl.core import Alpha, _get_value_cols
+from alphalab.dsl.operators.arithmetic import extreme
 from alphalab.dsl.types import AlphaLike
 
 
@@ -88,51 +89,25 @@ def _apply_unary(x: AlphaLike, op: str) -> Alpha:
 
 
 def _elem_minmax(func_name: str, use_less_than: bool, args: tuple[AlphaLike, ...]) -> Alpha:
-    """Element-wise min/max across arguments.
+    """Element-wise min/max across arguments (``operators.arithmetic.extreme``).
 
     Args:
         func_name: Function name for error messages ('min' or 'max')
-        use_less_than: If True, use < comparison (min); if False, use > (max)
-        args: Values to compare
+        use_less_than: If True, min; if False, max
+        args: Values to compare; the first must be an Alpha/DataFrame, the others may also be scalars
 
     Returns:
-        Alpha with element-wise min/max result
+        Alpha with element-wise min/max result; null where any argument is null or NaN
     """
     if len(args) < 2:
         raise ValueError(f"{func_name} requires at least 2 arguments")
-
-    first = args[0]
-    if isinstance(first, Alpha):
-        base_df = first.data
-    elif isinstance(first, pl.DataFrame):
-        base_df = first
-    else:
-        raise TypeError(f"Cannot apply {func_name} to {type(first)}")
-
-    date_col = base_df.columns[0]
-    value_cols = _get_value_cols(base_df)
-    exprs = {c: pl.col(c) for c in value_cols}
-
-    for arg in args[1:]:
-        if isinstance(arg, Alpha):
-            other_df = arg.data
-        elif isinstance(arg, pl.DataFrame):
-            other_df = arg
-        elif isinstance(arg, (int, float)):
-            for c in value_cols:
-                cond = exprs[c] < arg if use_less_than else exprs[c] > arg
-                exprs[c] = pl.when(cond).then(exprs[c]).otherwise(arg)
-            continue
-        else:
-            raise TypeError(f"Cannot apply {func_name} to {type(arg)}")
-
-        for c in value_cols:
-            other_col = other_df[c]
-            cond = exprs[c] < other_col if use_less_than else exprs[c] > other_col
-            exprs[c] = pl.when(cond).then(exprs[c]).otherwise(other_col)
-
-    result = base_df.select(pl.col(date_col), *[exprs[c].alias(c) for c in value_cols])
-    return Alpha(result)
+    vals = [a.data if isinstance(a, Alpha) else a for a in args]
+    if not isinstance(vals[0], pl.DataFrame):
+        raise TypeError(f"Cannot apply {func_name} to {type(args[0])}")
+    for a in vals[1:]:
+        if not isinstance(a, (pl.DataFrame, int, float)):
+            raise TypeError(f"Cannot apply {func_name} to {type(a)}")
+    return Alpha(extreme(tuple(vals), largest=not use_less_than))
 
 
 def _elem_min(*args: AlphaLike) -> Alpha:
@@ -160,6 +135,8 @@ class SafeEvaluator(ast.NodeVisitor):
         self,
         variables: dict[str, AlphaLike],
         ops: Any | None = None,
+        *,
+        inspect_assignment: Callable[[str, Any], None] | None = None,
     ) -> None:
         """Initialize evaluator.
 
@@ -169,6 +146,7 @@ class SafeEvaluator(ast.NodeVisitor):
         """
         self.variables = variables
         self.ops = ops
+        self._inspect_assignment = inspect_assignment
         # Track which functions are operator functions (for Alpha unwrapping)
         self._op_funcs: set[int] = set()
         if ops is not None:
@@ -189,7 +167,10 @@ class SafeEvaluator(ast.NodeVisitor):
         """Handle variable assignment: x = expr."""
         value = self.visit(node.value)
         if isinstance(node.targets[0], ast.Name):
-            self.variables[node.targets[0].id] = value
+            name = node.targets[0].id
+            self.variables[name] = value
+            if self._inspect_assignment is not None:
+                self._inspect_assignment(name, value)
         return value
 
     def visit_Expr(self, node: ast.Expr) -> Any:
@@ -371,6 +352,8 @@ def _evaluate(
     expr: str,
     variables: dict[str, AlphaLike],
     ops: Any | None = None,
+    *,
+    inspect_assignment: Callable[[str, Any], None] | None = None,
 ) -> Alpha:
     """Internal: evaluate expression (single or multi-line).
 
@@ -401,7 +384,7 @@ def _evaluate(
     if ops is not None:
         eval_vars["ops"] = ops
 
-    evaluator = SafeEvaluator(eval_vars, ops)
+    evaluator = SafeEvaluator(eval_vars, ops, inspect_assignment=inspect_assignment)
     result = evaluator.visit(tree)
 
     if isinstance(result, Alpha):
