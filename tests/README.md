@@ -171,10 +171,7 @@ def test_api_call(mock_get):
 
 ## Continuous Integration
 
-Tests run automatically on:
-- Every push to main branch
-- Every pull request
-- Scheduled nightly runs (for integration tests)
+GitHub Actions runs `tests/unit` on every push and pull request.
 
 ## Test Coverage Goals
 

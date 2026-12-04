@@ -1,7 +1,6 @@
 # AlphaLab
 
 [![Tests](https://github.com/dafu-zhu/alpha-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/dafu-zhu/alpha-lab/actions/workflows/tests.yml)
-[![Coverage](https://codecov.io/gh/dafu-zhu/alpha-lab/branch/main/graph/badge.svg)](https://codecov.io/gh/dafu-zhu/alpha-lab)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 
 A local-first alpha research platform that brings [WorldQuant BRAIN](https://platform.worldquantbrain.com/)-style development to your own machine — same expression syntax, same operators, no latency, no transfer costs, no platform limits.
@@ -122,7 +121,7 @@ This project is under active development toward a full local WorldQuant BRAIN ex
 
 ```bash
 uv run pytest                    # All tests
-uv run pytest -m unit            # Unit tests only (~14s)
+uv run pytest tests/unit         # Unit tests only
 uv run pytest --cov=src/alphalab  # With coverage
 ```
 
