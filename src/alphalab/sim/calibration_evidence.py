@@ -12,7 +12,7 @@ from pathlib import Path
 from alphalab.sim.settings import Conventions
 
 _RECEIPT = "acceptance.json"
-_VERSION = 1
+_VERSION = 2  # Earlier reports measured turnover without the initial in-window build.
 _REPORT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.md")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 

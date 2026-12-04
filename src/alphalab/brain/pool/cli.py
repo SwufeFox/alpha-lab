@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from alphalab.brain.pool.registry import Pool, PoolStateError
 
@@ -51,6 +52,7 @@ def configure_record(p) -> None:
     p.add_argument("--fitness", type=float)
     p.add_argument("--turnover", type=float)
     p.add_argument("--prod-corr", choices=["pass", "fail"])
+    p.add_argument("--checks-json", type=Path, help="Private JSON mapping comparable BRAIN check names to booleans")
     p.add_argument("--status", required=True, choices=_STATUSES)
 
 
@@ -131,16 +133,29 @@ def _path(cur: str, target: str) -> list[str] | None:
 def cmd_record(args) -> int:
     pool = _pool(args)
     try:
-        cur = pool.get(args.pool_id).status
+        entry = pool.get(args.pool_id)
     except KeyError:
         _out(f"error: unknown pool_id {args.pool_id}")
         return 1
-    steps = _path(cur, args.status)
+    steps = _path(entry.status, args.status)
     if steps is None:
-        _out(f"error: {args.pool_id}: cannot move {cur} -> {args.status}")
+        _out(f"error: {args.pool_id}: cannot move {entry.status} -> {args.status}")
         return 1
     prod = None if args.prod_corr is None else args.prod_corr == "pass"
-    pool.record_feedback(args.pool_id, args.brain_alpha_id, args.sharpe, args.fitness, args.turnover, None, prod,
+    previous = entry.feedback or {}
+    brain_id = args.brain_alpha_id or previous.get("brain_alpha_id")
+    checks = previous.get("checks") if brain_id == previous.get("brain_alpha_id") else None
+    if args.checks_json is not None:
+        try:
+            checks = json.loads(args.checks_json.read_text(encoding="utf-8"))
+            if not isinstance(checks, dict) or not checks or any(type(val) is not bool for val in checks.values()):
+                raise ValueError("checks must map AlphaLab check names to true or false")
+            if not brain_id:
+                raise ValueError("--checks-json requires --brain-alpha-id")
+        except (OSError, ValueError) as exc:
+            _out(f"error: {exc}")
+            return 1
+    pool.record_feedback(args.pool_id, brain_id, args.sharpe, args.fitness, args.turnover, checks, prod,
                          "manual")
     try:
         for s in steps:

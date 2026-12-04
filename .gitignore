@@ -148,6 +148,9 @@ activemq-data/
 # Local data
 /data/
 **/lake/alphalab/search/trials/
+**/lake/alphalab/reports/repair/
+**/lake/alphalab/reports/calibration/
+**/lake/alphalab/reports/alpha101_baseline_*.parquet
 
 # SageMath parsed files
 *.sage.py

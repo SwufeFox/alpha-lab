@@ -141,8 +141,12 @@ def test_close_fallback_only_for_positive_bid_ask_midpoint():
 
 
 def test_delisting_pseudo_row_close_null_returns_kept():
-    out, _ = build(dsf(dlyclose=None, dlyprc=0.0, dlyprcflg="DA", dlyret=-0.4))
+    ids = idm((7, "permno", "10", D(2009, 1, 1), None), (7, "taq_symbol", "AB", D(2009, 1, 1), None))
+    t = taq((D(2015, 3, 2), "AB", None, 10.0, 11.0))
+    out, _ = build(dsf(dlyclose=None, dlyprc=0.0, dlyprcflg="DA", dlyret=-0.4), ids, t)
     assert out["close"][0] is None and out["returns"][0] == -0.4
+    assert out["vwap_rth"][0] is None and out["vwap_all"][0] is None
+    assert out["source"][0] == "crsp_ciz"
 
 
 def test_pseudo_row_never_beats_real_row_in_dedup():

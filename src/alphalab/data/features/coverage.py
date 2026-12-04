@@ -65,10 +65,10 @@ def _liquid_universe(features: Path, as_of: date | None) -> tuple[date, list[str
     return audit_date, [sid for sid, _ in ranked[:TOP]]
 
 
-def _count(path: Path, as_of: date, ids: list[str]) -> int | None:
+def _count(path: Path, field: str, as_of: date, ids: list[str]) -> int | None:
     if not path.is_file():
         return None
-    source = _scan(path)
+    source = pl.scan_parquet(path).rename({"date": "Date"}) if path.suffix == ".parquet" else _scan(path)
     available = set(source.collect_schema().names())
     selected = [sid for sid in ids if sid in available]
     if not selected:
@@ -78,7 +78,7 @@ def _count(path: Path, as_of: date, ids: list[str]) -> int | None:
         return 0
     if frame.height > 1:
         raise ValueError(f"Multiple rows for {as_of} in {path.name}")
-    if path.stem == "sector":
+    if field == "sector":
         return sum(value is not None and bool(str(value).strip()) for value in frame.row(0))
     return int(np.count_nonzero(np.isfinite(frame.cast(pl.Float64).to_numpy())))
 
@@ -93,7 +93,40 @@ def audit_coverage(data_path: Path, as_of: date | None = None) -> tuple[date, in
     features = data_path / "data" / "features"
     audit_date, ids = _liquid_universe(features, as_of)
     return audit_date, len(ids), {
-        field: _count(features / f"{field}.arrow", audit_date, ids) for field in FIELD_USES
+        field: _count(features / f"{field}.arrow", field, audit_date, ids) for field in FIELD_USES
+    }
+
+
+def audit_lake_coverage(lake_root: Path, as_of: date | None = None) -> tuple[date, int, dict[str, int | None]]:
+    """Rank common stocks from equity_daily and audit their wide Parquet feature coverage."""
+    panel = lake_root / "panel" / "equity_daily"
+    years = sorted(panel.glob("year=*.parquet"))
+    if not years:
+        raise FileNotFoundError(f"No equity_daily Parquet partitions under {panel}")
+    cutoff = as_of if as_of is not None else pl.scan_parquet(years[-1]).select(pl.col("date").max()).collect().item()
+    if cutoff is None:
+        raise ValueError("The latest equity_daily partition has no sessions")
+    calendar = pl.scan_parquet(lake_root / "master" / "calendar.parquet")
+    days = (calendar.select("date").filter(pl.col("date") <= cutoff).unique()
+            .sort("date", descending=True).head(WINDOW).collect()["date"])
+    if len(days) != WINDOW or days[0] != cutoff:
+        raise ValueError(f"Need {WINDOW} trading sessions through {cutoff}")
+    partitions = [panel / f"year={y}.parquet" for y in sorted({d.year for d in days})]
+    dollar_volume = pl.col("close") * pl.col("volume")
+    ranked = (
+        pl.scan_parquet(partitions)
+        .filter(pl.col("date").is_in(days.implode()), pl.col("security_subtype") == "COM",
+                pl.col("close") > 0, pl.col("volume") >= 0, dollar_volume.is_finite())
+        .group_by("sec_id").agg(pl.col("date").n_unique().alias("sessions"), pl.len().alias("rows"),
+                               dollar_volume.mean().alias("adv_dollars"))
+        .filter(pl.col("sessions") == WINDOW, pl.col("rows") == WINDOW, pl.col("adv_dollars") > 0)
+        .sort(["adv_dollars", "sec_id"], descending=[True, False]).limit(TOP)
+        .select("sec_id").collect()["sec_id"]
+    )
+    ids = ranked.cast(pl.String).to_list()
+    return cutoff, len(ids), {
+        field: _count(lake_root / "features" / field / f"year={cutoff.year}.parquet", field, cutoff, ids)
+        for field in FIELD_USES
     }
 
 
@@ -102,11 +135,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-path", type=Path, default=os.getenv("LOCAL_STORAGE_PATH"))
     parser.add_argument("--as-of", type=date.fromisoformat, help="Trading date (default is the latest close)")
+    parser.add_argument("--lake", action="store_true", help="Audit the Parquet mirror under lake/alphalab")
     args = parser.parse_args()
     if args.data_path is None:
         parser.error("set LOCAL_STORAGE_PATH or pass --data-path")
     try:
-        audit_date, size, counts = audit_coverage(args.data_path, args.as_of)
+        if args.lake:
+            audit_date, size, counts = audit_lake_coverage(args.data_path / "lake" / "alphalab", args.as_of)
+        else:
+            audit_date, size, counts = audit_coverage(args.data_path, args.as_of)
     except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
         parser.exit(1, f"Coverage audit unavailable: {exc}\n")
 

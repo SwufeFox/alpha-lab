@@ -151,6 +151,15 @@ def test_pnl_lag(make):
     assert lag1.traded.to_list() == approx([100.0] * 6)
 
 
+def test_turnover_charges_initial_build_after_warmup(make):
+    store = make({"sig": [[1, -1, N, N]] * 6, "returns": ALT_RET})
+    whole = simulate("sig", S(delay=1), store, CONV)
+    subset = simulate("sig", S(delay=1, startDate=D[2].isoformat()), store, CONV)
+    assert subset.weights.equals(whole.weights.tail(4))
+    assert subset.pnl.equals(whole.pnl.tail(4))
+    assert subset.traded.to_list() == approx([B, 0, 0, 0])
+
+
 def test_excluded_window_dropped(make):
     store = make({"sig": ALT, "returns": ALT_RET})
     res = simulate("sig", S(), store, replace(CONV, excluded_windows=(("2021-01-06", "2021-01-07"),)))

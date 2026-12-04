@@ -161,3 +161,12 @@ class RepairJournal:
                 params,
             )
             return {rule: (successes, trials) for rule, successes, trials in rows}
+
+    def successful_repairs(self, calibration_id: str, card_id: str) -> list[tuple[str, dict]]:
+        """Return successful child outcomes for comparison with later BRAIN feedback."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT rule_id, outcome FROM attempts WHERE card_id = ? AND calibration_id = ? AND success = 1
+                   ORDER BY attempt_id""", (card_id, calibration_id),
+            )
+            return [(rule, json.loads(outcome)) for rule, outcome in rows]

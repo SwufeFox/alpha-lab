@@ -12,6 +12,7 @@ import pytest
 from alphalab.dsl import compute, operators
 from alphalab.sim import alpha101
 from alphalab.sim.alpha101 import baseline_settings, load_library, run_baseline
+from alphalab.sim.calibration_evidence import write_calibration_receipt
 from alphalab.sim.engine import simulate
 from alphalab.sim.expr import prepare, referenced_fields, unsupported_operators
 from alphalab.sim.metrics import metrics
@@ -236,3 +237,30 @@ def test_cli_sim_alpha101_args():
     args = cli._build_parser().parse_args(["sim", "alpha101", "--smoke"])
     assert args.smoke is True and args.handler is cli.SUBCOMMANDS["sim"]["alpha101"][1]
     assert cli._build_parser().parse_args(["sim", "alpha101"]).smoke is False
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_repeat_acceptance_compares_both_saved_pnl_reports(store, tmp_path, monkeypatch, capsys, changed):
+    report = store.root / "reports" / "calibration" / "test.md"
+    report.parent.mkdir(parents=True)
+    report.write_bytes(b"Synthetic baseline evidence")
+    write_calibration_receipt(report, hashlib.sha256(report.read_bytes()).hexdigest(), CONV, accepted=True)
+    library = load_library()
+    monkeypatch.setattr(alpha101, "load_library", lambda: {"A101": library["A101"]})
+    lake = FakeLake(tmp_path)
+    original = alpha101.pnl_sha1
+    digests = []
+
+    def digest(result):
+        value = hashlib.sha1(b"different daily PnL").hexdigest() if changed and digests else original(result)
+        digests.append(value)
+        return value
+
+    monkeypatch.setattr(alpha101, "pnl_sha1", digest)
+    assert alpha101.verify_repeats(client=lake, store=store, conv=CONV) == int(changed)
+    reports = sorted((store.root / "reports").glob("alpha101_baseline_*_verify_*.parquet"))
+    assert len(reports) == 2
+    assert [pl.read_parquet(p)["pnl_sha1"].item() for p in reports] == digests
+    expected = "['A101']" if changed else "none"
+    assert f"mismatches {expected}" in capsys.readouterr().out
+    assert lake.puts == []

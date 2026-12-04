@@ -1,4 +1,4 @@
-"""brain_catalog: read-only export of the WorldQuant BRAIN data catalog (datasets + fields) for one region/delay/universe.
+"""Read-only export of the WorldQuant BRAIN account operator list or data catalog.
 
 User-approved 2026-12-01 ("do A"). Read-only: GET requests only after sign-in; never simulates or submits.
 Sign-in follows BRAIN's documented API (platform docs "BRAIN API": POST /authentication with basic auth; biometric
@@ -8,6 +8,7 @@ Credentials: ~/.brain_credentials, either BRAIN's documented JSON form (["email"
 (email=..., password=...) or two bare lines (email, then password). Never printed or logged.
 
   uv run python scripts/brain_catalog.py [--region USA] [--delay 1] [--universe TOP3000] [--out configs/brain_fields]
+  uv run python scripts/brain_catalog.py --operators-only [--settings-json PATH]
 
 Writes <out>/<region>_d<delay>_<universe>_datasets.csv, ..._fields.csv and the raw JSON pages to
 <out>/raw/<date>/ (provenance).
@@ -72,7 +73,7 @@ def sign_in(s: requests.Session, wait_s: int = 900) -> None:
     print("signed in", flush=True)
 
 
-def get(s: requests.Session, path: str, params: dict) -> dict:
+def get(s: requests.Session, path: str, params: dict) -> dict | list:
     for attempt in range(8):
         r = s.get(f"{API}{path}", params=params, timeout=60)
         if r.status_code == 429 or r.status_code >= 500:
@@ -124,21 +125,45 @@ def write_csv(path: Path, rows: list[dict]) -> None:
         w.writerows(rows)
 
 
+def export_operators(s: requests.Session, destination: Path, settings: dict) -> None:
+    rows = get(s, "/operators", {})
+    if not isinstance(rows, list) or not rows or any(
+        not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"] for row in rows
+    ):
+        raise ValueError("Unexpected account operator list returned by BRAIN")
+    names = sorted({row["name"] for row in rows if not row.get("scope") or "REGULAR" in row["scope"]})
+    if not names:
+        raise ValueError("The BRAIN account catalog has no regular alpha operators")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps({"operators": names, "settings": settings}, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote {len(names)} regular operator names to {destination}")
+    for name in ("hump", "trade_when", "ts_backfill", "group_backfill", "vector_neut", "regression_neut"):
+        print(f"{name} {'available' if name in names else 'unavailable'}")
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--region", default="USA")
     p.add_argument("--delay", type=int, default=1)
     p.add_argument("--universe", default="TOP3000")
     p.add_argument("--out", default="configs/brain_fields")
+    p.add_argument("--operators-only", action="store_true", help="Export only account operators for repair validation")
+    p.add_argument("--settings-json", type=Path, help="An optional private JSON map of verified settings choices")
     a = p.parse_args()
+    if a.settings_json and not a.operators_only:
+        p.error("--settings-json requires --operators-only")
+    settings = json.loads(a.settings_json.read_text(encoding="utf-8")) if a.settings_json else {}
     out = Path(a.out)
-    raw_dir = out / "raw" / dt.date.today().isoformat()
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    base = {"instrumentType": "EQUITY", "region": a.region, "delay": a.delay, "universe": a.universe}
     tag = f"{a.region.lower()}_d{a.delay}_{a.universe.lower()}"
 
     s = requests.Session()
     sign_in(s)
+    if a.operators_only:
+        export_operators(s, out / f"{tag}_repair_capabilities.json", settings)
+        return 0
+    raw_dir = out / "raw" / dt.date.today().isoformat()
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    base = {"instrumentType": "EQUITY", "region": a.region, "delay": a.delay, "universe": a.universe}
     datasets = paged(s, "/data-sets", base, raw_dir, f"{tag}_datasets")
     print(f"{len(datasets)} datasets", flush=True)
     fields: list[dict] = []

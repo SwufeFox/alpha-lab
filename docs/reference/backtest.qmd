@@ -46,3 +46,18 @@ uv run alab sim alpha101 --smoke
 The smoke run evaluates `A001`, `A012`, and `A101` for 2019 and keeps the report in the local mirror. The full run evaluates all 101 and uploads the report to the configured private lake. Reports include success or failure, elapsed time, metrics, and a daily PnL hash for each expression.
 
 The release acceptance thresholds and required checks are tracked in [issue #54](https://github.com/dafu-zhu/alpha-lab/issues/54).
+
+Run `uv run alab sim alpha101 --verify-repeats` after calibration passes. Both runs must cover all 101 alphas, trade, have matching daily PnL hashes, and finish within 30 seconds per alpha at the median. The command keeps both reports in the local mirror.
+
+## Alpha101 repair benchmark
+
+After simulator calibration passes, use the account's regular operator list and verified USA TOP3000 delay-1 settings. In a private JSON file, give each supported setting an array of allowed values, for example `{"decay": [0, 4, 8], "neutralization": ["MARKET", "INDUSTRY", "SUBINDUSTRY"]}`. The read-only export adds operator names to that snapshot.
+
+```bash
+uv run python scripts/brain_catalog.py --operators-only --settings-json local-settings.json
+uv run alab sim repair-benchmark --capabilities configs/brain_fields/usa_d1_top3000_repair_capabilities.json
+```
+
+The benchmark compares fixed playbook order with a seeded shuffle of the same eligible edits. Both arms allow three revisions and charge their adjacent-variant evaluations. It records rule success rates, Sharpe changes and evaluations per alpha that clears the in-sample checks and robustness gates. The no-repair arm supplies the original passing alphas. After all choices are fixed, the benchmark checks whether each selected alpha has positive Sharpe and nonzero turnover from 2024 onward. Reports stay in `lake/alphalab/reports/repair` and leave the workflow's learning history untouched.
+
+After a handoff evaluated in BRAIN with the same expression, settings and in-sample period, `alab pool record --brain-alpha-id ID --checks-json PATH --status brain_checked POOL_ID` can retain comparable pass or fail values. The JSON uses the check names from `alab pool show`, for example `{"fitness": true, "sharpe": false}`. `alab sim repair-report` counts disagreements on matching repaired alphas. The BRAIN feedback leaves the in-sample learning history unchanged.

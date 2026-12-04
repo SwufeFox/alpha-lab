@@ -28,6 +28,19 @@ $LOCAL_STORAGE_PATH/
 │       └── ...                            # 68 feature fields total
 ```
 
+## Top 800 field coverage
+
+```bash
+uv run python -m alphalab.data.features.coverage --as-of 2025-12-31
+uv run python -m alphalab.data.features.coverage --lake --as-of 2025-12-31
+```
+
+The lake audit ranks common stocks in `lake/alphalab/panel/equity_daily` by mean dollar volume over the last 20 sessions. It counts values in the corresponding yearly wide feature files under `lake/alphalab/features`. Both audits require 800 eligible stocks and more than 90% coverage for each required field. The output includes affected factors and distinguishes absent files from missing observations.
+
+## Systematic risk features
+
+`uv run alab build features --dataset model51 --benchmark spy_returns.parquet --years 2011-2025` uses adjusted SPY daily decimal returns in a local Parquet file with columns `date` (Date) and `returns` (numeric). It aligns stocks and SPY to the master calendar, requires a complete window of paired observations, and writes beta, correlation, systematic variance and residual variance for 30, 60, 90 and 360 sessions. The fields use daily sample variance and have local names such as `model51_beta_30d`. BRAIN field mappings require probe validation.
+
 ## Design Decisions
 
 **One file per security** for raw data — simple, no database needed, easy to inspect individual stocks.

@@ -12,10 +12,11 @@ Commands:
     alab build master           Build alphalab master from lake + CRSP, upload to alphalab/master/
     alab build equity-daily     Build equity_daily panel (CRSP CIZ + TAQ vwap), upload to alphalab/panel/
     alab build universe         Build TOPN universes from equity_daily, upload to alphalab/universe/
-    alab build features         Build BRAIN pv1 wide features (--dataset pv1 [--years 2009-2026]), upload to alphalab/features/
+    alab build features         Build pv1 or model51 wide features and upload to alphalab/features/
     alab pool add|today|show|record  Private factor pool: evaluate and admit, daily BRAIN-UI export, inspect, record feedback
     alab sim calibrate         Grid-search simulator conventions against BRAIN ([--grid-size smoke] [--dry-run] [--resume]); exit 1 on FAIL
     alab sim alpha101           Simulate the 101 Formulaic Alphas, write/upload alphalab/reports/alpha101_baseline_<date>.parquet ([--smoke]); exit 1 unless all run and trade
+    alab sim repair-benchmark  Compare fixed-priority, random and unrepaired Alpha101 results locally
     alab sim repair-report     Show local repair rule success rates for the accepted calibration
     alab serve                 Run the local alpha dashboard on loopback
 """
@@ -203,19 +204,31 @@ def _parse_years(text: str) -> range:
 
 
 def _configure_build_features(parser) -> None:
-    parser.add_argument("--dataset", required=True, choices=["pv1"], help="Feature dataset to build")
+    parser.add_argument("--dataset", required=True, choices=["pv1", "model51"], help="Feature dataset to build")
     parser.add_argument("--years", default="2009-2026", help="Year or inclusive range, e.g. 2009-2026")
     parser.add_argument("--fields", help="Comma-separated subset of fields to rebuild (default: all)")
+    parser.add_argument("--benchmark", type=Path, help="Adjusted SPY returns Parquet, required for model51")
 
 
 def _cmd_build_features(args) -> int:
     import logging
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    from alphalab.build.features_pv1 import build_features_pv1
     from alphalab.lake.client import LakeClient
 
-    names = build_features_pv1(LakeClient.from_env(), _parse_years(args.years), set(args.fields.split(",")) if args.fields else None)
+    years = _parse_years(args.years)
+    fields = {field.strip() for field in args.fields.split(",")} if args.fields else None
+    if args.dataset == "model51":
+        if args.benchmark is None:
+            print("error: model51 requires --benchmark with adjusted SPY returns", file=sys.stderr)
+            return 1
+        from alphalab.build.features_model51 import build_features_model51
+
+        names = build_features_model51(LakeClient.from_env(), args.benchmark, years, fields)
+    else:
+        from alphalab.build.features_pv1 import build_features_pv1
+
+        names = build_features_pv1(LakeClient.from_env(), years, fields)
     print(f"{len(names)} fields written: {', '.join(names)}")
     return 0
 
@@ -240,19 +253,59 @@ def _cmd_sim_calibrate(args) -> int:
 def _configure_sim_alpha101(parser) -> None:
     parser.add_argument("--smoke", action="store_true",
                         help="Only A001, A012, A101 over 2019; writes alpha101_baseline_<date>_smoke.parquet, no upload")
+    parser.add_argument("--verify-repeats", action="store_true",
+                        help="After calibration acceptance, run all 101 twice and compare PnL hashes and runtime")
 
 
 def _cmd_sim_alpha101(args) -> int:
     import logging
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    from alphalab.sim.alpha101 import run
+    from alphalab.sim.alpha101 import run, verify_repeats
 
+    if args.verify_repeats:
+        if args.smoke:
+            print("error: --verify-repeats requires the full Alpha101 library", file=sys.stderr)
+            return 1
+        try:
+            from alphalab.sim.store import FeatureStore
+
+            store = FeatureStore(_get_local_storage_path() / "lake" / "alphalab")
+            return verify_repeats(store=store)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     return run(smoke=args.smoke)
 
 
+def _configure_sim_repair_benchmark(parser) -> None:
+    parser.add_argument("--capabilities", required=True, type=Path,
+                        help="Private JSON with BRAIN operator names and supported settings")
+    parser.add_argument("--seed", default=0, type=int, help="Seed for the random policy's repair ordering")
+
+
+def _cmd_sim_repair_benchmark(args) -> int:
+    from alphalab.brain.repair.benchmark import load_capabilities, run_benchmark, write_report
+    from alphalab.sim.settings import Conventions
+    from alphalab.sim.store import FeatureStore
+
+    try:
+        root = _get_local_storage_path() / "lake" / "alphalab"
+        report = run_benchmark(FeatureStore(root), Conventions.load(), load_capabilities(args.capabilities),
+                               seed=args.seed)
+        path = write_report(root, report)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    verdict = "PASS" if report["acceptance"]["passed"] else "FAIL"
+    print(f"{verdict}. Private Alpha101 repair benchmark at {path}")
+    return int(verdict == "FAIL")
+
+
 def _cmd_sim_repair_report(args) -> int:
+    from alphalab.brain.pool.registry import Pool
     from alphalab.brain.repair.journal import RepairJournal
+    from alphalab.brain.repair.report import disagreements
     from alphalab.sim.calibration_evidence import require_accepted_calibration
     from alphalab.sim.settings import Conventions
 
@@ -262,14 +315,21 @@ def _cmd_sim_repair_report(args) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    counts = (RepairJournal(root).rule_counts(calibration_id)
-              if (root / RepairJournal.RELATIVE_PATH).is_file() else {})
+    if not (root / RepairJournal.RELATIVE_PATH).is_file():
+        print("No measured repairs for this calibration.")
+        return 0
+    journal = RepairJournal(root)
+    counts = journal.rule_counts(calibration_id)
     if not counts:
         print("No measured repairs for this calibration.")
         return 0
     print("Rule\tSuccesses\tTrials\tSuccess rate")
     for rule, (successes, trials) in sorted(counts.items()):
         print(f"{rule}\t{successes}\t{trials}\t{successes / trials:.1%}")
+    pool_root = root / "pool"
+    if (pool_root / "pool.db").is_file():
+        for rule, mismatched, compared in disagreements(journal, Pool(pool_root), calibration_id):
+            print(f"BRAIN check disagreement, {rule}\t{mismatched}/{compared}")
     return 0
 
 
@@ -344,11 +404,13 @@ SUBCOMMANDS = {
         "master": ("Build alphalab security master + calendar", _cmd_build_master),
         "equity-daily": ("Build equity_daily panel (CRSP CIZ + TAQ vwap)", _cmd_build_equity_daily),
         "universe": ("Build TOP3000/2000/1000/500/200 universes", _cmd_build_universe),
-        "features": ("Build BRAIN pv1 wide features", _cmd_build_features, _configure_build_features),
+        "features": ("Build pv1 or model51 wide features", _cmd_build_features, _configure_build_features),
     },
     "sim": {
         "calibrate": ("Grid-search simulator conventions against BRAIN", _cmd_sim_calibrate, _configure_sim_calibrate),
         "alpha101": ("Baseline simulation of the 101 Formulaic Alphas", _cmd_sim_alpha101, _configure_sim_alpha101),
+        "repair-benchmark": ("Compare repair policies on Alpha101 locally", _cmd_sim_repair_benchmark,
+                             _configure_sim_repair_benchmark),
         "repair-report": ("Show local repair success rates for the accepted calibration", _cmd_sim_repair_report),
     },
     "pool": {

@@ -175,6 +175,8 @@ def build_year(
     )
     if taq is not None:
         out = out.join(_taq_vwap(taq, id_map, listings), on=["sec_id", "date"], how="left")
+        # A TAQ match on a return-only row does not make it a trading observation.
+        out = out.with_columns(pl.when(pl.col("close").is_not_null()).then(pl.col(*NO_VWAP)))
     else:
         out = out.with_columns(**{k: pl.lit(None, dtype=v) for k, v in NO_VWAP.items()})
     out = out.with_columns(

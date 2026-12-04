@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from datetime import date, timedelta
 
@@ -9,6 +10,8 @@ import polars as pl
 from alphalab import cli
 from alphalab.brain.checks import CheckLine, CheckReport
 from alphalab.brain.pool.registry import Pool
+from alphalab.brain.repair.journal import RepairJournal
+from alphalab.brain.repair.report import disagreements
 from alphalab.sim.metrics import Metrics
 from alphalab.sim.settings import SimSettings
 
@@ -85,6 +88,32 @@ def test_record_feedback_cli(tmp_path, monkeypatch, capsys):
                "--status", "submitted") == 0
     assert pool.get(p2).status == "submitted" and pool.get(p2).feedback["prod_corr_passed"] is False
     capsys.readouterr()
+
+
+def test_repair_disagreement_matches_the_card_expression_and_settings(tmp_path, monkeypatch):
+    pool = Pool(tmp_path / "pool")
+    checks = CheckReport([CheckLine("sharpe", True, 2.0, 1.58, "ok")], True, "")
+    pid = pool.add_candidate("rank(close)", SimSettings(), "why", ["close"], "card", _pnl(1), _pnl(2), _m(),
+                             _m(), checks, 1)
+    pool.set_status(pid, "pooled")
+    pool.set_status(pid, "handed_off")
+    feedback = tmp_path / "checks.json"
+    feedback.write_text(json.dumps({"sharpe": False}), encoding="utf-8")
+    assert run(monkeypatch, "record", pid, "--pool-root", str(pool.root), "--brain-alpha-id", "abc123",
+               "--checks-json", str(feedback), "--status", "brain_checked") == 0
+    assert pool.get(pid).feedback["checks"] == {"sharpe": False}
+    assert run(monkeypatch, "record", pid, "--pool-root", str(pool.root), "--status", "submitted") == 0
+    assert pool.get(pid).feedback["checks"] == {"sharpe": False}
+    journal = RepairJournal(tmp_path)
+    for i, (expr, conv) in enumerate((("rank ( close );", "current"), ("rank(open)", "current"),
+                                      ("rank(close)", "old"))):
+        attempt = str(i)
+        journal.begin_repair("card", attempt, budget=3, max_repairs=3, calibration_id=conv,
+                             context_key="key", rule_id=attempt, details={})
+        child = {"expression": expr, "settings": SimSettings().to_brain(),
+                 "checks": {"lines": [{"name": "sharpe", "passed": True}]}}
+        journal.finish_repair("card", attempt, outcome={"child": child}, success=True)
+    assert disagreements(journal, pool, "current") == [("0", 1, 1)]
 
 
 def test_record_rejects_illegal_transition_without_writing(tmp_path, monkeypatch, capsys):

@@ -18,6 +18,9 @@ uv run alab [OPTIONS]
 | `--features` | Build feature wide tables from raw data |
 | `--translate EXPR` | Print a local expression in BRAIN FASTEXPR |
 | `sim repair-report` | Print private local repair success rates after full simulator calibration passes |
+| `sim alpha101 --verify-repeats` | Run the full Alpha101 library twice after calibration acceptance and compare PnL hashes and runtime |
+| `sim repair-benchmark --capabilities PATH` | Compare repair policies on Alpha101 and save the held-out results locally |
+| `build features --dataset model51 --benchmark PATH` | Build rolling systematic risk features from local SPY returns |
 
 ## Options
 

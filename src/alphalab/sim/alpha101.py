@@ -24,7 +24,7 @@ import hashlib
 import logging
 import time
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +32,7 @@ import polars as pl
 import yaml
 
 from alphalab.lake.client import clear_etag
+from alphalab.sim.calibration_evidence import CalibrationEvidenceError, require_accepted_calibration
 from alphalab.sim.engine import SimResult, simulate
 from alphalab.sim.metrics import metrics
 from alphalab.sim.settings import Conventions, SimSettings, bundled_config
@@ -74,6 +75,8 @@ def _row(aid: str, expr: str, settings: SimSettings, store: FeatureStore, conv: 
     t0 = time.perf_counter()
     try:
         res = simulate(expr, settings, store, conv)
+        if not res.pnl["pnl"].is_finite().any():
+            raise ValueError("Daily PnL has no finite observations")
         m = metrics(res)
         row.update(ok=True, pnl_sha1=pnl_sha1(res), **{k: getattr(m, k) for k in METRICS})
     except Exception as e:  # one failing alpha must not stop the baseline: it is reported in its row
@@ -91,16 +94,17 @@ def run_baseline(
     client=None,
     tag: str | None = None,
     upload: bool = True,
+    day: date | None = None,
 ) -> pl.DataFrame:
     """Simulate ``ids`` (default: the whole library, in order) and write/upload the table; see the module docstring.
 
-    ``client`` (default ``LakeClient.from_env()``) gives the mirror path and the upload; ``tag`` suffixes the file name.
+    Without a client, a local-only run writes under the store's reports directory. ``tag`` suffixes the filename.
     """
-    if client is None:
+    if client is None and upload:
         from alphalab.lake.client import LakeClient
 
         client = LakeClient.from_env()
-    key = report_key(date.today(), tag)
+    key = report_key(date.today() if day is None else day, tag)
     settings = baseline_settings(store) if settings is None else settings
     lib = load_library()
     rows = []
@@ -110,13 +114,17 @@ def run_baseline(
         log.info("%s %s %.1fs%s", aid, "ok" if r["ok"] else "ERROR", r["seconds"],
                  f" sharpe {r['sharpe']:.2f}" if r["ok"] else f" {r['error'].splitlines()[0]}")
     df = pl.DataFrame(rows, schema=SCHEMA)
-    path = Path(client.local_path(key))
+    path = _report_path(store, client, key)
     path.parent.mkdir(parents=True, exist_ok=True)
     clear_etag(path)
     df.write_parquet(path)
     if upload:
         client.put_file(path, key)
     return df
+
+
+def _report_path(store: FeatureStore, client, key: str) -> Path:
+    return store.root / "reports" / Path(key).name if client is None else Path(client.local_path(key))
 
 
 def run(smoke: bool = False, *, client=None, store: FeatureStore | None = None, conv: Conventions | None = None) -> int:
@@ -144,3 +152,37 @@ def run(smoke: bool = False, *, client=None, store: FeatureStore | None = None, 
         print(f"  {r['id']}: {r['error'].splitlines()[0]}")
     print(f"table {client.local_path(key)}" + (" (not uploaded)" if smoke else f" (uploaded to {key})"))
     return 0 if ok.height == df.height and not flat else 1
+
+
+def verify_repeats(*, client=None, store: FeatureStore | None = None, conv: Conventions | None = None) -> int:
+    """Check the two-run Alpha101 baseline acceptance and keep both reports in the mirror."""
+    if store is None and client is None:
+        from alphalab.lake.client import LakeClient
+
+        client = LakeClient.from_env()
+    store = FeatureStore(client.local_path("alphalab")) if store is None else store
+    conv = Conventions.load() if conv is None else conv
+    calibration_id = require_accepted_calibration(store.root, conv)
+    current = datetime.now(timezone.utc)
+    tag = current.strftime("verify_%H%M%S.%fZ")
+    settings = baseline_settings(store)
+    ids = tuple(load_library())
+    hashes = []
+    passed = True
+    for number, session_store in enumerate((store, FeatureStore(store.root)), start=1):
+        suffix = f"{tag}_{number}"
+        frame = run_baseline(session_store, conv, settings, ids, client=client, tag=suffix, upload=False,
+                             day=current.date())
+        if require_accepted_calibration(store.root, conv) != calibration_id:
+            raise CalibrationEvidenceError("Calibration changed during Alpha101 acceptance.")
+        invalid = frame.filter(~pl.col("ok") | ~pl.col("turnover").is_finite().fill_null(False)
+                               | (pl.col("turnover") <= 0) | pl.col("pnl_sha1").is_null())["id"].to_list()
+        median = frame["seconds"].median()
+        passed &= tuple(frame["id"]) == ids and not invalid and median is not None and median <= 30.0
+        hashes.append(dict(frame.select("id", "pnl_sha1").iter_rows()))
+        key = report_key(current.date(), suffix)
+        print(f"Run {number}, median {median} s, invalid alphas {invalid or 'none'}. {_report_path(store, client, key)}")
+    mismatched = [aid for aid in ids if hashes[0].get(aid) != hashes[1].get(aid)]
+    verdict = "PASS" if passed and not mismatched else "FAIL"
+    print(f"{verdict}. PnL hash mismatches {mismatched or 'none'}.")
+    return int(verdict == "FAIL")

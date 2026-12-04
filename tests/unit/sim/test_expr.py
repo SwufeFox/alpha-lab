@@ -81,6 +81,21 @@ def test_referenced_fields_ignores_locals_unknown_and_calls():
     assert referenced_fields("rank(foo) + ts_std_dev(cap, 5) * and(open, returns)", KNOWN) == {"cap", "open", "returns"}
 
 
+@pytest.mark.parametrize(("expr", "expected"), [
+    ("assets = close; rank(assets)", {"close"}),
+    ("assets = assets + close; rank(assets)", {"assets", "close"}),
+    ("rank(assets); assets = close; assets", {"assets", "close"}),
+    ("ts_std_dev = close; ts_std_dev + ts_std_dev(assets, 5)", {"close", "assets"}),
+])
+def test_referenced_fields_respects_assignment_order(expr, expected):
+    assert referenced_fields(expr, {"assets", "close", "ts_std_dev", "ts_std"}) == expected
+
+
+def test_referenced_fields_links_vwap_to_the_alternate_source():
+    assert referenced_fields("rank(vwap)", {"_vwap_all"}) == {"vwap"}
+    assert referenced_fields("vwap = close; vwap", {"close", "_vwap_all"}) == {"close"}
+
+
 def test_unsupported_operators():
     assert unsupported_operators("foo(close)", {"rank"}) == ["foo"]
     # BRAIN names count as supported when their local alias is; result is ordered and de-duplicated

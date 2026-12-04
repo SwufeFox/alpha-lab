@@ -79,11 +79,12 @@ class RepairWorkflow:
     """Measure existing cards on 2014–2023 and learn from the observed local check outcomes."""
 
     def __init__(self, store: FeatureStore, conventions: Conventions, *, pool: Pool | None = None,
-                 playbook: RepairPlaybook | None = None, rng: Random | None = None):
+                 playbook: RepairPlaybook | None = None, rng: Random | None = None,
+                 journal: RepairJournal | None = None):
         self.conventions = conventions
         self.calibration_id = require_accepted_calibration(store.root, conventions)
         self.store = store.as_of(date.fromisoformat(IS_END))
-        self.journal = RepairJournal(store.root)
+        self.journal = RepairJournal(store.root) if journal is None else journal
         self.playbook = load_playbook() if playbook is None else playbook
         self._rng = Random() if rng is None else rng
         self._config = load_config()
@@ -136,8 +137,8 @@ class RepairWorkflow:
                                          turnover_min=self._config["turnover"]["min"])
 
     def plan(self, parent: RepairEvaluation, context: RepairContext, validation_panel: dict[str, pl.DataFrame], *,
-             capabilities: RepairCapabilities, budget: int) -> tuple[RepairChoice, ...]:
-        """Order eligible one-edit revisions by contextual Thompson sampling."""
+             capabilities: RepairCapabilities, budget: int, use_posterior: bool = True) -> tuple[RepairChoice, ...]:
+        """Order eligible revisions by contextual Thompson sampling or by the playbook's fixed priority."""
         self._require_current_calibration()
         if parent.calibration_id != self.calibration_id:
             raise ValueError("Evaluate the parent with the current calibration before planning a revision.")
@@ -157,13 +158,15 @@ class RepairWorkflow:
                 "moderate" if turnover <= self.playbook.fitness_turnover_split else "elevated")
         key = json.dumps([self.playbook.version, sorted(context.failures), band,
                           sorted({_FIELD_TYPES.get(f, "other") for f in fields}), parent.settings.neutralization])
+        eligible = [p for p in plan.proposals if p.account_verified]
+        if not use_posterior:
+            return tuple(RepairChoice(parent, p, key) for p in eligible)
         counts = self.journal.rule_counts(self.calibration_id, context_key=key)
 
         def sample(proposal: RepairProposal) -> float:
             successes, trials = counts.get(proposal.rule_id, (0, 0))
             return self._rng.betavariate(1 + successes, 1 + trials - successes)
 
-        eligible = (p for p in plan.proposals if p.account_verified)
         return tuple(RepairChoice(parent, p, key) for p in sorted(eligible, key=sample, reverse=True))
 
     def _robustness(self, child: RepairEvaluation, evidence: RobustnessEvidence) -> dict[str, bool]:
@@ -179,7 +182,7 @@ class RepairWorkflow:
                 "neutralization_ladder_85": n.ladder_85_passed, "stable_years": child.stable_years}
 
     def revise(self, choice: RepairChoice, attempt_id: str, *, budget: int,
-               robustness: Callable[[RepairEvaluation], RobustnessEvidence]) -> RepairResult | None:
+               robustness: Callable[[RepairEvaluation], RobustnessEvidence | None]) -> RepairResult | None:
         """Run a planned revision once. Compute a reward only from its in-sample check vector and gates."""
         self._require_current_calibration()
         parent, proposal = choice.parent, choice.proposal
@@ -205,9 +208,10 @@ class RepairWorkflow:
             failed_after = {line.name for line in child.checks.lines if not line.passed}
             success = not (proposal.targets & after or after - before or failed_after - failed_before)
             if success:
-                gates = self._robustness(child, robustness(child))
+                evidence = robustness(child)
+                gates = None if evidence is None else self._robustness(child, evidence)
                 outcome["robustness"] = gates
-                success = all(gates.values())
+                success = gates is not None and all(gates.values())
             self._require_current_calibration()
         except Exception as exc:
             outcome["error"] = f"{type(exc).__name__}: {exc}"

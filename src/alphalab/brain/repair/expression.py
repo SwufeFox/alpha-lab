@@ -204,6 +204,30 @@ def _shift_window(output: ast.Call, longer: bool) -> None:
     output.args[1] = ast.Constant(next_window)
 
 
+def adjacent_window(expression: str) -> str | None:
+    """Move the first supported literal window to its next grid neighbor, or the previous one at the top."""
+    tree = parse_program(expression)
+    unary = _WINDOW_CALLS | {"ts_delay", "ts_decay_linear", "ts_arg_max", "ts_arg_min", "ts_product"}
+    for node in ast.walk(tree):
+        name = _call_name(node)
+        if name in unary:
+            arity = 2
+        elif name in {"ts_corr", "ts_covariance"}:
+            arity = 3
+        else:
+            continue
+        if len(node.args) != arity or node.keywords:
+            continue
+        window = node.args[-1]
+        if not isinstance(window, ast.Constant) or type(window.value) is not int or window.value <= 0:
+            continue
+        larger = next((step for step in _WINDOWS if step > window.value), None)
+        size = larger if larger is not None else max(step for step in _WINDOWS if step < window.value)
+        node.args[-1] = ast.Constant(size)
+        return render(tree)
+    return None
+
+
 def _price_spread(node: ast.expr) -> bool:
     return (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub)
             and _name(node.left) in _PRICE_LEVELS and _name(node.right) in _PRICE_LEVELS

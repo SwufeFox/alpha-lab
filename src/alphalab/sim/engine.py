@@ -27,7 +27,7 @@ Steps 4-12 run as numpy operations on the aligned sessions × sec_id matrix (the
     booksize until max|w| <= cap + 1e-9, at most 50 times; when the cap cannot be met (fewer than 1/truncation
     names) the row is left clipped (max|w| <= cap) with sum|w| < booksize. "clip_once" clips without rescaling.
 10. pnl_t = sum_i w_{t-pnl_lag,i} · returns_{t,i}, ``returns`` unshifted and unadjusted, null and +-inf returns -> 0.
-11. traded_t = sum|w_t - w_{t-1}|.
+11. traded_t = sum|w_t - w_{t-1}|, with the first in-window portfolio built from zero after warm-up.
 12. Trim to [startDate, endDate] and drop ``conv.excluded_windows`` (inclusive): rows removed, PnL not carried.
 13. ``pnl_extended`` = ``pnl`` plus the first calendar session after endDate (BRAIN's overall IS stats include
     it), unless that session is excluded or the calendar ends at endDate. Its PnL is the held weights times that
@@ -251,7 +251,8 @@ def simulate(
     i0 = int(np.searchsorted(cal, np.datetime64(start, "D")))
     if i0 >= len(cal):
         raise ValueError(f"no sessions in [{start}, {end}]")
-    sess = cal[max(0, i0 - WARMUP_SESSIONS):]  # warm-up rows, clipped at the first calendar session
+    warmup = min(i0, WARMUP_SESSIONS)
+    sess = cal[i0 - warmup:]
     lo, universe, lag = sess[0].item(), universe_override or settings.universe, conv.pnl_lag
     cols, w = _weights(expr, settings, store, conv, universe, lo, end, inspect_output)
 
@@ -262,7 +263,7 @@ def simulate(
     if lag < len(w):
         held[lag:] = w[: len(w) - lag]
     pnl = np.einsum("ij,ij->i", held, ret[: len(sess)])
-    traded = np.abs(np.diff(w, axis=0, prepend=0.0)).sum(axis=1)
+    traded = np.abs(np.diff(w[warmup:], axis=0, prepend=0.0)).sum(axis=1)
 
     keep = _kept(sess, start, conv.excluded_windows)
     ext_days, ext_pnl = sess[keep], pnl[keep]
@@ -279,7 +280,7 @@ def simulate(
         weights=pl.DataFrame(w, schema=cols, orient="row").insert_column(0, days),
         pnl=pl.DataFrame({"date": days, "pnl": pnl[keep]}),
         pnl_extended=pl.DataFrame({"date": pl.Series("date", ext_days), "pnl": ext_pnl}),
-        traded=pl.Series("traded", traded[keep]),
+        traded=pl.Series("traded", traded[keep[warmup:]]),
         long_count=pl.Series("long_count", (w > 0).sum(axis=1)),
         short_count=pl.Series("short_count", (w < 0).sum(axis=1)),
         settings=settings,

@@ -16,6 +16,7 @@ import polars as pl
 import pytest
 
 from alphalab.build.universe import UniverseRule
+from alphalab.dsl import AlphaParseError
 from alphalab.sim import calibrate
 from alphalab.sim.calibrate import (AlphaFit, accept, conv_key, evaluate, finish, grid, load_brain,
                                     load_checkpoint, rank)
@@ -130,19 +131,25 @@ def synth(tmp_path):
     write_calendar(root, DAYS)
     put_matrix(root, "sig", DAYS, rng.normal(size=(len(DAYS), len(SECS))).tolist(), SECS)
     put_matrix(root, "returns", DAYS, (0.02 * rng.normal(size=(len(DAYS), len(SECS)))).tolist(), SECS)
+    put_matrix(root, "cap", DAYS, rng.uniform(10, 20, size=(len(DAYS), len(SECS))).tolist(), SECS)
     put_field(root, "vwap", [(d, s, None) for d in DAYS for s in SECS])  # all null, like vwap before TAQ
     put_universe(root, "top3000", [(d, s) for d in DAYS for s in SECS])
     store = FeatureStore(root)
     res = simulate("sig", SETTINGS, store, CONV)
     m, y = metrics(res), yearly(res)
     cum = res.pnl.select("date", pnl=pl.col("pnl").cum_sum())
-    # A1: BRAIN = us. A2: BRAIN Sharpe +0.3, turnover x1.25, fitness -0.1, PnL and yearly signs flipped.
-    # A3: references the all-null vwap.
+    # A1: BRAIN = us, with a local that shadows a missing field. A2: perturbed benchmark.
+    # A3: all-null VWAP. A4–A8: fundamental inputs missing from this feed.
     brain = {
-        "A1": ("sig", m.sharpe, m.turnover, m.fitness, cum, y["sharpe"]),
+        "A1": ("assets = sig; assets", m.sharpe, m.turnover, m.fitness, cum, y["sharpe"]),
         "A2": ("sig", m.sharpe + 0.3, m.turnover * 1.25, m.fitness - 0.1, cum.with_columns(-pl.col("pnl")),
                -y["sharpe"]),
         "A3": ("rank(vwap - sig)", 1.0, 0.5, 0.5, cum, y["sharpe"]),
+        "A4": ("rank(assets)", 1.0, 0.5, 0.5, cum, y["sharpe"]),
+        "A5": ("rank(cashflow_op / equity)", 1.0, 0.5, 0.5, cum, y["sharpe"]),
+        "A6": ("income = income / cap; rank(income)", 1.0, 0.5, 0.5, cum, y["sharpe"]),
+        "A7": ("ts_std_dev(sales, 5)", 1.0, 0.5, 0.5, cum, y["sharpe"]),
+        "A8": ("rank(fnd6_drft)", 1.0, 0.5, 0.5, cum, y["sharpe"]),
     }
     (calib / "pnl").mkdir(parents=True)
     pl.DataFrame([{"id": k, "expression": v[0], "sharpe": v[1], "turnover_pct": 100 * v[2], "fitness": v[3],
@@ -159,7 +166,7 @@ def synth(tmp_path):
 def test_load_brain_synthetic(synth):
     root, calib, res = synth
     b = load_brain(calib)
-    assert list(b) == ["A1", "A2", "A3"] and b["A3"].expression == "rank(vwap - sig)"
+    assert list(b) == [f"A{i}" for i in range(1, 9)] and b["A3"].expression == "rank(vwap - sig)"
     assert b["A1"].settings == SETTINGS
     assert b["A1"].pnl["pnl"].to_list() == pytest.approx(res.pnl["pnl"].to_list())  # cumulative -> daily
     assert b["A1"].yearly_sharpe == dict(zip(*yearly(res).select("year", "sharpe")))
@@ -168,16 +175,78 @@ def test_load_brain_synthetic(synth):
 def test_evaluate_synthetic(synth):
     root, calib, res = synth
     fits = {f.id: f for f in evaluate(CONV, FeatureStore(root), calib)}
-    assert list(fits) == ["A1", "A2", "A3"]
-    a1, a2, a3 = fits["A1"], fits["A2"], fits["A3"]
+    assert list(fits) == [f"A{i}" for i in range(1, 9)]
+    a1, a2 = fits["A1"], fits["A2"]
     assert a1.missing == () and a1.pnl_corr == pytest.approx(1.0)
     assert (a1.sharpe_err, a1.turnover_rel_err, a1.fitness_err) == (pytest.approx(0, abs=1e-12),) * 3
     assert a1.yearly_sign_match == 2  # both years (2020, 2021)
     assert a2.pnl_corr == pytest.approx(-1.0) and a2.sharpe_err == pytest.approx(-0.3)  # ours - BRAIN
     assert a2.turnover_rel_err == pytest.approx(1 / 1.25 - 1) and a2.fitness_err == pytest.approx(0.1)
     assert a2.yearly_sign_match == 0
-    assert a3.missing == ("vwap",) and math.isnan(a3.pnl_corr) and a3.yearly_sign_match == 0
+    missing = {"A3": ("vwap",), "A4": ("assets",), "A5": ("cashflow_op", "equity"), "A6": ("income",),
+               "A7": ("sales",), "A8": ("fnd6_drft",)}
+    for aid, fields in missing.items():
+        fit = fits[aid]
+        assert fit.missing == fields and fit.yearly_sign_match == 0
+        assert all(math.isnan(x) for x in (fit.pnl_corr, fit.sharpe_err, fit.turnover_rel_err, fit.fitness_err))
+    ok, messages = accept(list(fits.values()), {aid: 1.0 for aid in fits})
+    assert not ok and any(line.startswith("A2: pnl_corr") for line in messages)
+    assert messages[:len(missing)] == [f"{aid}: not evaluable (missing data: {', '.join(fields)})"
+                                      for aid, fields in missing.items()]
     assert [f.id for f in evaluate(CONV, FeatureStore(root), calib, ids=["A2"])] == ["A2"]
+
+
+def test_evaluate_selects_the_configured_vwap_source(synth):
+    root, calib, _ = synth
+    vwap_all = replace(CONV, vwap_source="all")
+    put_matrix(root, "vwap", DAYS, [[20.0] * len(SECS)] * len(DAYS), SECS)
+    assert evaluate(vwap_all, FeatureStore(root), calib, ids=["A3"])[0].missing == ("vwap",)
+    put_matrix(root, "_vwap_all", DAYS, [[20.0] * len(SECS)] * len(DAYS), SECS)
+    for path in (root / "features" / "vwap").iterdir():
+        path.unlink()
+    (root / "features" / "vwap").rmdir()
+    rth = evaluate(CONV, FeatureStore(root), calib, ids=["A3"])[0]
+    alternate = evaluate(vwap_all, FeatureStore(root), calib, ids=["A3"])[0]
+    assert rth.missing == ("vwap",)
+    assert alternate.missing == () and math.isfinite(alternate.pnl_corr)
+
+
+@pytest.mark.parametrize(("expression", "error", "message"), [
+    ("rank(assets", AlphaParseError, "Invalid expression syntax"),
+    ("unknown_op(assets)", AlphaParseError, "Unknown variable: unknown_op"),
+    ("rank(assets + misspelled_field)", AlphaParseError, "Unknown variable: misspelled_field"),
+    ("assets[0]", AlphaParseError, "Unsupported syntax: Subscript"),
+    ("assets // sig", AlphaParseError, "Unsupported operator: FloorDiv"),
+    ("ts_std_dev(assets)", TypeError, "missing a required argument"),
+    ("add(assets)", ValueError, "add requires at least 2 inputs"),
+    ("rank = assets; rank(sig)", AlphaParseError, "Not callable: rank"),
+    ("assets; 1", AlphaParseError, "Expression did not return"),
+    ("rank(unknown_field)", AlphaParseError, "Unknown variable: unknown_field"),
+])
+def test_missing_fields_do_not_hide_invalid_expressions(synth, expression, error, message):
+    root, calib, _ = synth
+    alpha = replace(load_brain(calib)["A1"], expression=expression)
+    with pytest.raises(error, match=message):
+        calibrate._fit(alpha, CONV, FeatureStore(root))
+
+
+def test_missing_fields_do_not_hide_invalid_settings_or_feature_errors(synth):
+    root, calib, _ = synth
+    alpha = replace(load_brain(calib)["A1"], expression="rank(assets + sig)")
+    with pytest.raises(NotImplementedError, match="nanHandling"):
+        calibrate._fit(replace(alpha, settings=replace(alpha.settings, nanHandling="ON")), CONV, FeatureStore(root))
+
+    sig = next((root / "features" / "sig").glob("*.parquet"))
+    sig.write_bytes(b"corrupt")
+    with pytest.raises(pl.exceptions.ComputeError):
+        calibrate._fit(alpha, CONV, FeatureStore(root))
+
+
+def test_operator_runtime_error_is_not_reported_as_missing_data(synth):
+    root, calib, _ = synth
+    alpha = replace(load_brain(calib)["A1"], expression="add(sig)")
+    with pytest.raises(ValueError, match="add requires at least 2 inputs"):
+        calibrate._fit(alpha, CONV, FeatureStore(root))
 
 
 def test_worker_task_uses_rule_universe_file(synth, tmp_path):
@@ -268,6 +337,10 @@ def test_full_finish_receipt_tracks_report_and_actual_verdict(tmp_path):
 
     from_yaml = Conventions.load(options["conventions_path"])
     assert require_accepted_calibration(root, from_yaml) == identity
+    receipt.write_text(json.dumps({**data, "version": 1}), encoding="utf-8")
+    with pytest.raises(CalibrationEvidenceError, match="invalid"):
+        require_accepted_calibration(root, conv)
+    receipt.write_text(json.dumps(data), encoding="utf-8")
     for other in (replace(conv, pnl_lag=0), replace(conv, universe_rule=UniverseRule())):
         with pytest.raises(CalibrationEvidenceError, match="different simulation conventions"):
             require_accepted_calibration(root, other)
@@ -537,6 +610,30 @@ def test_fresh_run_rotates_todays_nonempty_run_file(tmp_path):
     today.write_text("")
     calibrate.open_run_file(tmp_path, "smoke", resume=False)  # an empty file is not rotated
     assert len(list(tmp_path.glob("*.jsonl"))) == 3
+
+
+@pytest.mark.parametrize("changed", ["brain_pnl", "lake_feature", "legacy"])
+def test_run_file_resume_only_reuses_fits_for_current_inputs(tmp_path, synth, changed):
+    root, calib, _ = synth
+    run_dir = tmp_path / "reports"
+    initial_key = calibrate._checkpoint_inputs(calib, root)
+    path = calibrate.open_run_file(run_dir, "smoke", resume=False,
+                                   input_key=None if changed == "legacy" else initial_key)
+    fit = F("A1")
+    calibrate._checkpoint(path, CONV, [fit])
+    if changed != "legacy":
+        assert calibrate.open_run_file(run_dir, "smoke", resume=True, input_key=initial_key) == path
+        assert load_checkpoint(path) == {(conv_key(CONV), "A1"): fit}
+    if changed == "brain_pnl":
+        pnl = calib / "pnl" / "A1.csv"
+        pl.read_csv(pnl).with_columns(pl.col("pnl") * 2).write_csv(pnl)
+    elif changed == "lake_feature":
+        put_matrix(root, "assets", DAYS, [[1.0] * len(SECS)] * len(DAYS), SECS)
+    revised_key = calibrate._checkpoint_inputs(calib, root)
+    assert calibrate.open_run_file(run_dir, "smoke", resume=True, input_key=revised_key) == path
+    assert load_checkpoint(path) == {}
+    (rotated,) = [p for p in run_dir.glob("*.jsonl") if p != path]
+    assert load_checkpoint(rotated) == {(conv_key(CONV), "A1"): fit}
 
 
 def test_process_pools_use_spawn():

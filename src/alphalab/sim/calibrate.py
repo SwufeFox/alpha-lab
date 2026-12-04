@@ -7,7 +7,7 @@ turnover_pct, fitness), ``yearly.csv`` (id, year, sharpe), ``matched.csv`` (id, 
 Per alpha and convention (``evaluate``): simulate under the alpha's BRAIN settings and compare with ``metrics`` and
 ``yearly``. Errors are ours minus BRAIN; turnover's is relative (ours / BRAIN - 1); ``pnl_corr`` is the Pearson
 correlation of daily PnL on the dates both series have; ``yearly_sign_match`` counts years whose Sharpe signs agree.
-An alpha referencing a field with no value in [startDate, endDate] (vwap until TAQ is aggregated) is not evaluable:
+An alpha referencing an unavailable field or one with no value in [startDate, endDate] is not evaluable:
 its numbers are nan, its ``missing`` names the fields, and acceptance ignores it.
 
 Grid (``grid``): pnl_lag × price_adjustment × vwap_source × truncation_mode × universe rebalance ×
@@ -26,8 +26,8 @@ built first in a short-lived process. Each worker keeps one FeatureStore (year c
 measured on the smoke run (2017-10 → 2024-01 window), ~5.0 GB peak RSS and ~6.2 GB peak commit per worker. The
 default worker count (``default_workers``) keeps the pool under 20 GB and under the memory available now;
 polars/numba threads per worker = cores // workers. Every finished (conventions, alpha) pair is appended to a local
-run file (``<date>-<grid>.jsonl`` next to the reports; ``--resume`` continues the latest one); a failed task is
-retried once in a fresh worker, a second failure stops the run.
+run file (``<date>-<grid>.jsonl`` next to the reports; ``--resume`` continues the latest one if its inputs match);
+a failed task is retried once in a fresh worker, a second failure stops the run.
 
 BRAIN's PnL omits 2020-03 (dropped, not accumulated): ``load_brain`` raises if a step after missing sessions exceeds
 5 x the alpha's daily std.
@@ -53,16 +53,19 @@ from typing import Literal
 import numpy as np
 import polars as pl
 
+from alphalab.build.features_pv1 import FIELDS as PV1_FIELDS
 from alphalab.build.universe import UniverseRule, build_universes
+from alphalab.data.features.registry import VALID_FIELD_NAMES
 from alphalab.lake.client import clear_etag
 from alphalab.sim.calibration_evidence import conventions_json, write_calibration_receipt
-from alphalab.sim.engine import WARMUP_SESSIONS, simulate
-from alphalab.sim.expr import referenced_fields
+from alphalab.sim.engine import WARMUP_SESSIONS, _validate, simulate
+from alphalab.sim.expr import _check_missing_expression, referenced_fields
 from alphalab.sim.metrics import metrics, yearly
 from alphalab.sim.settings import CONFIG_DIR, CONVENTIONS_PATH, Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
 
 CALIB_DIR = CONFIG_DIR / "brain_calibration"
+_CALIBRATION_FIELDS = frozenset(PV1_FIELDS) | VALID_FIELD_NAMES
 REPORT_PREFIX = "alphalab/reports/calibration/"
 WORKER_GB = 6.5  # peak committed memory per worker (smoke run: ~6.2 GB commit, ~5.0 GB RSS)
 POOL_BUDGET_GB = 20.0  # the pool's peak stays under this
@@ -198,21 +201,30 @@ def _sim_window(store: FeatureStore, s: SimSettings) -> tuple[date, date]:
     start, end = date.fromisoformat(s.startDate), date.fromisoformat(s.endDate)
     cal = store.sessions(date.min, end)
     i0 = int(np.searchsorted(cal, np.datetime64(start, "D")))
-    lo = cal[max(0, min(i0, len(cal) - 1) - WARMUP_SESSIONS)].item() if len(cal) else start
+    if i0 >= len(cal):
+        raise ValueError(f"no sessions in [{start}, {end}]")
+    lo = cal[max(0, i0 - WARMUP_SESSIONS)].item()
     nxt = store.sessions(end + timedelta(days=1), date.max)[:1]
     return lo, nxt[0].item() if len(nxt) else end
 
 
 def _missing_fields(b: BrainAlpha, conv: Conventions, store: FeatureStore) -> tuple[str, ...]:
-    """Referenced fields with no value in [startDate, endDate], read as the engine reads them (cache-friendly)."""
+    """Referenced fields absent from the store or with no value in [startDate, endDate]."""
     lo, _ = _sim_window(store, b.settings)
     start, end = date.fromisoformat(b.settings.startDate), date.fromisoformat(b.settings.endDate)
+    available = store.fields()
+    fields = referenced_fields(b.expression, available | _CALIBRATION_FIELDS)
     out = []
-    for f in sorted(referenced_fields(b.expression, store.fields())):
+    for f in sorted(fields):
         src = "_vwap_all" if f == "vwap" and conv.vwap_source == "all" else f
+        if src not in available:
+            out.append(f)
+            continue
         body = store.load(src, lo, end, adjust=conv.price_adjustment).filter(pl.col("date") >= start).drop("date")
         if body.width == 0 or not any(body.select(pl.all().is_not_null().any()).row(0)):
             out.append(f)
+    if out:
+        _check_missing_expression(b.expression, fields)
     return tuple(out)
 
 
@@ -223,6 +235,7 @@ def _pearson(x: np.ndarray, y: np.ndarray) -> float:
 
 
 def _fit(b: BrainAlpha, conv: Conventions, store: FeatureStore) -> AlphaFit:
+    _validate(b.settings, conv)
     missing = _missing_fields(b, conv, store)
     if missing:
         return AlphaFit(b.id, math.nan, math.nan, math.nan, math.nan, 0, missing)
@@ -496,13 +509,45 @@ def conv_key(c: Conventions) -> str:
     return hashlib.sha1(conventions_json(c)).hexdigest()[:16]
 
 
-def open_run_file(run_dir: Path, grid_size: str, resume: bool) -> Path:
-    """The checkpoint file of a run: with ``resume``, the latest ``<date>-<grid>.jsonl`` in ``run_dir`` (a partial
-    last line from a crash is dropped); otherwise, or when there is none, today's, emptied. A non-empty file of
-    today's is first kept as ``<date>-<grid>.<HHMMSS>.jsonl`` (never picked by ``resume``), not truncated."""
+def _checkpoint_inputs(calib_dir: Path, root: Path) -> str:
+    """Identify the BRAIN export and the local files that can affect fits or universe construction."""
+    digest = hashlib.sha256(b"calibration-inputs-v2\0")
+    brain_files = [calib_dir / f"{name}.csv" for name in ("summary", "matched", "yearly")]
+    brain_files.extend(sorted((calib_dir / "pnl").glob("*.csv")))
+    for path in brain_files:
+        digest.update(str(path.relative_to(calib_dir)).encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+
+    # Lake partitions can be large. Track replacements and in-place edits via file metadata.
+    lake_files = [root / "master" / "calendar.parquet"]
+    for pattern in ("features/*/year=*.parquet", "panel/equity_daily/year=*.parquet", "universe/*/year=*.parquet",
+                    "universe/*/year=*.meta.json"):
+        lake_files.extend(sorted(root.glob(pattern)))
+    digest.update(str(root.resolve()).encode() + b"\0")
+    for path in lake_files:
+        stat = path.stat()
+        digest.update(repr((path.relative_to(root).as_posix(), stat.st_size, stat.st_mtime_ns,
+                            stat.st_ctime_ns, stat.st_ino)).encode() + b"\0")
+    return digest.hexdigest()
+
+
+def open_run_file(run_dir: Path, grid_size: str, resume: bool, *, input_key: str | None = None) -> Path:
+    """Open the latest checkpoint for the grid on resume if it matches the inputs, otherwise start today's file.
+
+    Preserve today's previous non-empty checkpoint under a timestamped name. Drop a partial final line after
+    resuming a checkpoint interrupted during an append.
+    """
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     found = sorted(run_dir.glob(f"????-??-??-{grid_size}.jsonl")) if resume else []
+    header = json.dumps({"inputs": input_key}) + "\n" if input_key is not None else ""
+    if found and header:
+        with found[-1].open(encoding="utf-8") as previous:
+            matches = previous.readline() == header
+        if not matches:
+            print(f"{found[-1].name}: calibration inputs changed or were not recorded, starting a fresh run",
+                  flush=True)
+            found = []
     if not found:
         path = run_dir / f"{date.today().isoformat()}-{grid_size}.jsonl"
         if path.exists() and path.stat().st_size > 0:
@@ -513,7 +558,7 @@ def open_run_file(run_dir: Path, grid_size: str, resume: bool) -> Path:
                 keep, n = path.with_name(f"{path.stem}.{stamp}_{n}.jsonl"), n + 1
             path.rename(keep)
             print(f"{path.name} kept as {keep.name} (not resumed)", flush=True)
-        path.write_text("", encoding="utf-8")
+        path.write_text(header, encoding="utf-8")
         return path
     path = found[-1]
     text = path.read_text(encoding="utf-8")
@@ -526,9 +571,11 @@ def open_run_file(run_dir: Path, grid_size: str, resume: bool) -> Path:
 def load_checkpoint(path: Path) -> dict[tuple[str, str], AlphaFit]:
     """{(conv_key, alpha id): fit} from a run file (one JSON line per finished pair)."""
     out: dict[tuple[str, str], AlphaFit] = {}
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for i, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines()):
         if line.strip():
             rec = json.loads(line)
+            if i == 0 and "inputs" in rec:
+                continue
             fit = rec["fit"]
             out[(rec["key"], rec["id"])] = AlphaFit(**{**fit, "missing": tuple(fit["missing"])})
     return out
@@ -631,9 +678,10 @@ def run(grid_size: Literal["full", "smoke"] = "full", dry_run: bool = False, wor
         raise FileNotFoundError(f"{calib_dir}/summary.csv not found (local BRAIN calibration data)")
     client = LakeClient.from_env()
     root = client.local_path("alphalab")
+    input_key = _checkpoint_inputs(calib_dir, root)
     brain = load_brain(calib_dir, FeatureStore(root).sessions(date.min, date.max))
     convs = grid(grid_size)
-    run_file = open_run_file(client.local_path(REPORT_PREFIX.rstrip("/")), grid_size, resume)
+    run_file = open_run_file(client.local_path(REPORT_PREFIX.rstrip("/")), grid_size, resume, input_key=input_key)
     done = load_checkpoint(run_file)
     print(f"calibrating {len(convs)} conventions x {len(brain)} alphas on {workers} workers; run file {run_file}"
           f" ({len(done)} finished pairs reused)", flush=True)
@@ -643,6 +691,8 @@ def run(grid_size: Literal["full", "smoke"] = "full", dry_run: bool = False, wor
                               Path(tmp)).result()
         results, peaks = run_grid(convs, list(brain), root, files, calib_dir, workers, done=done,
                                   checkpoint=run_file)
+    if _checkpoint_inputs(calib_dir, root) != input_key:
+        raise RuntimeError("calibration inputs changed during the run; start a fresh calibration")
     elapsed = time.monotonic() - t0
     parent = [v or 0.0 for v in _peak_memory_mb()]
     meta = {
