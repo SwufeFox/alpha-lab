@@ -37,9 +37,8 @@ def _logic(left: pl.Expr, op: str, right: pl.Expr) -> pl.Expr:
     return pl.when(a.is_null() | b.is_null()).then(None).otherwise(both.cast(pl.Float64))
 
 
-def _scalar_expr(col: str, op: str, right: int | float) -> pl.Expr:
-    """Build expression for scalar binary operation."""
-    c = pl.col(col)
+def _scalar_expr(c: pl.Expr, op: str, right: int | float) -> pl.Expr:
+    """Build one expression for a scalar operation across all value columns."""
     if op == "+":
         return c + right
     if op == "-":
@@ -51,7 +50,7 @@ def _scalar_expr(col: str, op: str, right: int | float) -> pl.Expr:
     if op == "**":
         return c ** right
     if op in _COMPARE:
-        return _compare(c, op, pl.lit(right)).alias(col)
+        return _compare(c, op, pl.lit(right))
     raise ValueError(f"Unknown op: {op}")
 
 
@@ -85,8 +84,8 @@ def _apply_binary_op(left: Alpha, right: AlphaLike, op: str) -> Alpha:
     value_cols = _get_value_cols(left_df)
 
     if isinstance(right, (int, float)):
-        exprs = [_scalar_expr(c, op, right) for c in value_cols]
-        return Alpha(left_df.select(pl.col(date_col), *exprs))
+        expr = _scalar_expr(pl.exclude(date_col), op, right)
+        return Alpha(left_df.select(pl.first(), expr.name.keep()))
 
     right_df = right.data if isinstance(right, Alpha) else right
     _validate_alignment(left_df, right_df)
@@ -98,21 +97,20 @@ def _apply_binary_op(left: Alpha, right: AlphaLike, op: str) -> Alpha:
     return Alpha(left_df.select(pl.col(date_col), *exprs))
 
 
-def _reverse_scalar_expr(col: str, left: Scalar, op: str) -> pl.Expr:
-    """Build expression for reverse scalar binary operation (scalar op Alpha)."""
-    c = pl.col(col)
+def _reverse_scalar_expr(c: pl.Expr, left: Scalar, op: str) -> pl.Expr:
+    """Build one expression for a scalar left operand across all value columns."""
     if op == "+":
-        return (left + c).alias(col)
+        return left + c
     if op == "-":
-        return (left - c).alias(col)
+        return left - c
     if op == "*":
-        return (left * c).alias(col)
+        return left * c
     if op == "/":
-        return (left / c).alias(col)
+        return left / c
     if op == "**":
-        return (pl.lit(left) ** c).alias(col)
+        return pl.lit(left) ** c
     if op in _COMPARE:
-        return _compare(pl.lit(left), op, c).alias(col)
+        return _compare(pl.lit(left), op, c)
     raise ValueError(f"Unknown op: {op}")
 
 
@@ -129,10 +127,8 @@ def _apply_reverse_binary_op(right: Alpha, left: Scalar, op: str) -> Alpha:
     """
     right_df = right.data
     date_col = right_df.columns[0]
-    value_cols = _get_value_cols(right_df)
-
-    exprs = [_reverse_scalar_expr(c, left, op) for c in value_cols]
-    return Alpha(right_df.select(pl.col(date_col), *exprs))
+    expr = _reverse_scalar_expr(pl.exclude(date_col), left, op)
+    return Alpha(right_df.select(pl.first(), expr.name.keep()))
 
 
 class Alpha:

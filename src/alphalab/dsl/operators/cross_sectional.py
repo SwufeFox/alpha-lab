@@ -8,9 +8,11 @@ All operators work row-wise across symbols at each date:
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from typing import Literal
 
 import numpy as np
 import polars as pl
+from numba import njit
 
 from alphalab.dsl.validation import _validate_alignment
 
@@ -20,39 +22,39 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
     return df.columns[1:]
 
 
-def finite_values(df: pl.DataFrame, cols: list[str]) -> np.ndarray:
-    """``df[cols]`` as a fresh float64 matrix with null and +-inf as NaN (missing for cross-sectional statistics)."""
-    values = df.select(cols).to_numpy().astype(np.float64, copy=False)
-    return np.where(np.isinf(values), np.nan, values)
+def finite_values(df: pl.DataFrame, cols: list[str], *, order: Literal["fortran", "c"] = "fortran") -> np.ndarray:
+    """Writable float64 matrix with null and +-inf treated as NaN."""
+    values = df.select(pl.col(cols)).to_numpy(order=order, writable=True).astype(np.float64, copy=False)
+    values[np.isinf(values)] = np.nan
+    return values
 
 
-# Thread pool for row-parallel operations
 _RANK_MAX_WORKERS = 8
 
 
-def _rank_rows(values: np.ndarray) -> np.ndarray:
-    """Exact rank of each row scaled to [0, 1]: rank / (n_valid - 1), tied values sharing their average rank.
+@njit(cache=True, nogil=True)
+def _assign_row_ranks(values: np.ndarray, order: np.ndarray, ranks: np.ndarray) -> None:
+    for row in range(values.shape[0]):
+        valid = values.shape[1]
+        while valid and np.isnan(values[row, order[row, valid - 1]]):
+            valid -= 1
+            ranks[row, order[row, valid]] = np.nan
+        denominator = max(valid - 1, 1)
+        start = 0
+        while start < valid:
+            end = start + 1
+            value = values[row, order[row, start]]
+            while end < valid and values[row, order[row, end]] == value:
+                end += 1
+            rank = (start + end - 1) / 2.0 / denominator
+            for i in range(start, end):
+                ranks[row, order[row, i]] = rank
+            start = end
 
-    NaN stays NaN; a row with one valid value gets 0; a constant row gets 0.5. The result depends on the values
-    only, not on column order.
-    """
-    n = values.shape[1]
-    order = np.argsort(values, axis=1, kind="stable")  # NaN sorts last, after every valid value
-    srt = np.take_along_axis(values, order, axis=1)
-    pos = np.arange(n)
-    starts = np.ones(srt.shape, dtype=bool)  # first sorted position of each run of equal values
-    starts[:, 1:] = srt[:, 1:] != srt[:, :-1]
-    ends = np.ones(srt.shape, dtype=bool)  # last sorted position of each run
-    ends[:, :-1] = starts[:, 1:]
-    first = np.maximum.accumulate(np.where(starts, pos, 0), axis=1)
-    last = np.minimum.accumulate(np.where(ends, pos, n - 1)[:, ::-1], axis=1)[:, ::-1]
-    ranks = np.empty(values.shape, dtype=np.float64)
-    np.put_along_axis(ranks, order, (first + last) / 2.0, axis=1)
-    valid = ~np.isnan(values)
-    n_valid = valid.sum(axis=1)
-    ranks /= np.maximum(n_valid - 1, 1)[:, None]
-    ranks[~valid] = np.nan
-    return ranks
+
+def _rank_rows(values: np.ndarray, ranks: np.ndarray) -> None:
+    """Use NumPy's stable row sort, then scatter average tie ranks into the result."""
+    _assign_row_ranks(values, np.argsort(values, axis=1, kind="stable"), ranks)
 
 
 def _quantile_transform(values: np.ndarray, driver: str, sigma: float) -> np.ndarray:
@@ -130,18 +132,15 @@ def rank(x: pl.DataFrame, rate: int = 2) -> pl.DataFrame:
     if not value_cols:
         return x.select(date_col)
 
-    # Extract values as numpy array (rows × symbols)
-    values = finite_values(x, value_cols)
-
-    # Row chunks are independent, so the parallel result is identical to the serial one
+    values = finite_values(x, value_cols, order="c")
+    ranked = np.empty_like(values, order="F")
     if values.size >= 100_000:
-        chunks = np.array_split(values, min(_RANK_MAX_WORKERS, len(values)))
-        with ThreadPoolExecutor(max_workers=len(chunks)) as executor:
-            ranked = np.vstack(list(executor.map(_rank_rows, chunks)))
+        workers = min(_RANK_MAX_WORKERS, len(values))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            list(executor.map(_rank_rows, np.array_split(values, workers), np.array_split(ranked, workers)))
     else:
-        ranked = _rank_rows(values)
-
-    return pl.DataFrame(np.asfortranarray(ranked), schema=value_cols, orient="row").insert_column(0, x[date_col])
+        _rank_rows(values, ranked)
+    return pl.DataFrame(ranked, schema=value_cols, orient="row").insert_column(0, x[date_col])
 
 
 def zscore(x: pl.DataFrame) -> pl.DataFrame:

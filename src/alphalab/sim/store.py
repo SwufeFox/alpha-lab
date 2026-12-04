@@ -35,6 +35,7 @@ VOLUME_FIELDS = ("volume", "adv20", "sharesout")
 UNIVERSES = ("TOP3000", "TOP2000", "TOP1000", "TOP500", "TOP200")
 _YEAR_CACHE = 48
 _WINDOW_CACHE = 6
+_PREPARED_INPUT_BYTES = 256 * 2**20
 
 
 class _LRU(OrderedDict):
@@ -51,6 +52,27 @@ class _LRU(OrderedDict):
         if len(self) > self.size:
             self.popitem(last=False)
         return val
+
+
+class _InputFrames:
+    def __init__(self) -> None:
+        self.frames: OrderedDict[tuple, tuple[pl.DataFrame, int]] = OrderedDict()
+        self.bytes = 0
+
+    def lookup(self, key, make) -> pl.DataFrame:
+        found = self.frames.get(key)
+        if found is not None:
+            self.frames.move_to_end(key)
+            return found[0]
+        frame = make()
+        size = frame.estimated_size()
+        if size <= _PREPARED_INPUT_BYTES:
+            while self.bytes + size > _PREPARED_INPUT_BYTES or len(self.frames) >= 32:
+                _, (_, old_size) = self.frames.popitem(last=False)
+                self.bytes -= old_size
+            self.frames[key] = (frame, size)
+            self.bytes += size
+        return frame
 
 
 def _d64(d: date) -> np.datetime64:
@@ -81,8 +103,9 @@ class FeatureStore:
         self.root = Path(root)
         self._years = _LRU(_YEAR_CACHE)  # (field, year) -> (dates, sec_ids, values, dtype) | None
         self._uyears = _LRU(32)  # (name, year) -> (dates, sec_ids) | None
-        self._arrays = _LRU(_WINDOW_CACHE)  # (field, start, end) -> (ndarray, dtype)
+        self._arrays = _LRU(_WINDOW_CACHE)  # aligned features and corporate-action multipliers
         self._frames = _LRU(_WINDOW_CACHE)  # (kind, name, start, end, adjust) -> DataFrame
+        self._inputs = _InputFrames()
         self._meta = _LRU(32)  # (start, end) -> (sessions, sec_ids)
         self._calendar: np.ndarray | None = None
         self._memory: dict[str, pl.DataFrame] = {}  # universe name -> long (date, sec_id); see with_universes
@@ -195,15 +218,20 @@ class FeatureStore:
         the last non-null factor through the calendar's last session; window factors filled for adjustment only."""
         is_price = field in PRICE_FIELDS
         name = "adjfactor" if is_price else "_cumfacshr"
-        cols = self._window(start, end)[1]
-        win = self._array(name, start, end)[0]
-        first_after, last_after = self._after(name, end, cols)
-        f = _fill_factor(np.vstack([win, first_after[None, :]]))  # leading nulls may take a later factor
-        anchor = np.where(np.isnan(last_after), f[-2] if len(win) else last_after, last_after)
-        f = f[:-1]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            ratio = anchor / f if is_price else f / anchor
-        return np.where(np.isfinite(ratio), ratio, 1.0)  # no factor in or after the window -> unadjusted
+
+        def make():
+            cols = self._window(start, end)[1]
+            win = self._array(name, start, end)[0]
+            first_after, last_after = self._after(name, end, cols)
+            f = _fill_factor(np.vstack([win, first_after[None, :]]))  # leading nulls may take a later factor
+            anchor = np.where(np.isnan(last_after), f[-2] if len(win) else last_after, last_after)
+            f = f[:-1]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                ratio = anchor / f if is_price else f / anchor
+            ratio[~np.isfinite(ratio)] = 1.0  # no factor in or after the window -> unadjusted
+            return ratio
+
+        return self._arrays.lookup(("adjustment", name, start, end), make)
 
     def _window(self, start: date, end: date):
         def make():

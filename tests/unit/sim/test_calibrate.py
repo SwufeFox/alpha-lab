@@ -306,6 +306,7 @@ def test_grouped_replay_matches_independent_simulations_and_checkpoints(synth, t
     conv = replace(CONV, pnl_lag=0)
     convs = [conv, replace(conv, execution_price="vwap"), replace(conv, truncation_mode="clip_before_neutralize"),
              replace(conv, pnl_lag=1, execution_price="vwap")]
+    convs.append(replace(conv, truncation_mode="clip_once"))
     ids = ["A1", "A2"]
     expected = [(c, evaluate(c, FeatureStore(root), calib, ids)) for c in convs]
     brain = load_brain(calib, DAYS)

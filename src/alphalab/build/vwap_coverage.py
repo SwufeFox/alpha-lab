@@ -21,20 +21,58 @@ def _coverage(count: int, total: int) -> str:
     return f"{count:,}/{total:,} ({count / total:.2%})" if total else "0/0 (no observations)"
 
 
-def _join_vwap(rows: pl.LazyFrame, members: pl.DataFrame, path: Path) -> pl.LazyFrame:
-    """Read only TOP3000 dates and security columns before reshaping the wide feature."""
+def _gather_vwap(members: pl.DataFrame, feature: pl.DataFrame, sec_ids: list[int]) -> pl.DataFrame:
+    """Address PV1 by its date and security axes without expanding the key grid."""
+    dates = feature["date"]
+    if dates.n_unique() != feature.height:
+        # Check all selected dates, including dates without a matching member column.
+        raise pl.exceptions.ComputeError("join keys did not fulfill 1:1 validation")
+
+    # A column-major offset exists only when both axes exist. The value at
+    # that offset can itself be null, which still counts as a present cell.
+    index_type = pl.get_index_type()
+    day = pl.col("date").replace_strict(dates, pl.int_range(feature.height, dtype=index_type, eager=True), default=None)
+    security = pl.col("sec_id").replace_strict(
+        sec_ids, pl.int_range(len(sec_ids), dtype=index_type, eager=True), default=None,
+    )
+    positions = members.select(security * feature.height + day).to_series()
+    # The projection places the date first and the values in sec_ids order.
+    values = pl.concat(feature.get_columns()[1:], rechunk=True).gather(positions)
+    return members.with_columns(feature_vwap=values, feature_cell=positions.is_not_null())
+
+
+def _join_vwap(members: pl.DataFrame, panel: pl.DataFrame, path: Path) -> pl.LazyFrame:
     wide = pl.scan_parquet(path)
     schema = wide.collect_schema()
-    cols = [str(sec_id) for sec_id in members["sec_id"].unique() if str(sec_id) in schema]
-    if not cols:
-        return rows.with_columns(feature_vwap=pl.lit(None, dtype=pl.Float64), feature_cell=pl.lit(False))
-    long = (
-        wide.select("date", *cols)
-        .filter(pl.col("date").is_in(members["date"].unique().implode()))
-        .unpivot(on=cols, index="date", variable_name="sec_id", value_name="feature_vwap")
-        .with_columns(pl.col("sec_id").cast(pl.Int64), feature_cell=pl.lit(True))
-    )
-    return rows.join(long, on=_KEYS, how="left", validate="1:1")
+    sec_ids = [sec_id for sec_id in members["sec_id"].unique() if str(sec_id) in schema]
+    long = None
+    if not sec_ids:
+        members = members.with_columns(feature_vwap=pl.lit(None, dtype=pl.Float64), feature_cell=pl.lit(False))
+    else:
+        cols = [str(sec_id) for sec_id in sec_ids]
+        by_date = pl.col("date").is_in(members["date"].unique().implode())
+        keys = {"date": pl.Date, "sec_id": pl.Int64}
+        panel_values = dict.fromkeys(("close", "volume", "vwap_rth", "vwap_all"), pl.Float64)
+        if (
+            members.schema == keys
+            and panel.schema == {**keys, **panel_values}
+            and schema.get("date") == pl.Date
+            and all(schema[col] == pl.Float64 for col in cols)
+        ):
+            feature = wide.select(pl.col(["date", *cols])).filter(by_date).collect()
+            members = _gather_vwap(members, feature, sec_ids)
+        else:
+            # Keep Polars' coercion and error details for partitions outside the published PV1 schema.
+            long = (
+                wide.select("date", *cols)
+                .filter(by_date)
+                .unpivot(on=cols, index="date", variable_name="sec_id", value_name="feature_vwap")
+                .with_columns(pl.col("sec_id").cast(pl.Int64), feature_cell=pl.lit(True))
+            )
+
+    panel_rows = panel.lazy().select(*_KEYS, "close", "volume", "vwap_rth", panel_row=pl.lit(True))
+    rows = members.lazy().join(panel_rows, on=_KEYS, how="left", validate="1:1")
+    return rows if long is None else rows.join(long, on=_KEYS, how="left", validate="1:1")
 
 
 def _check_year(root: Path, year: int) -> list[Check]:
@@ -59,11 +97,7 @@ def _check_year(root: Path, year: int) -> list[Check]:
             (pl.col("close").is_null() & pl.any_horizontal(pl.col("vwap_rth", "vwap_all").is_not_null()))
             .sum().alias("leaked_vwap"),
         ).row(0)
-        rows = members.lazy().join(
-            panel.lazy().select(*_KEYS, "close", "volume", "vwap_rth", panel_row=pl.lit(True)),
-            on=_KEYS, how="left", validate="1:1",
-        )
-        rows = _join_vwap(rows, members, feature_path)
+        rows = _join_vwap(members, panel, feature_path)
         panel_present = pl.col("panel_row").fill_null(False)
         normal_trade = _positive("close") & _positive("volume")
         panel_vwap = _positive("vwap_rth")

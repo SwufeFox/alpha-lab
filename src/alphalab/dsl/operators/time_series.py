@@ -6,13 +6,37 @@ All operators preserve the wide table structure:
 """
 
 import math
+from collections.abc import Callable
 
+import numpy as np
 import polars as pl
+
+from alphalab.dsl.operators import _numba_kernels as kernels
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
     return df.columns[1:]
+
+
+def _rolling_frame(
+    frame: pl.DataFrame, kernel: Callable, d: int, *args: int | float | bool, other: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    if d < 1:
+        raise ValueError("rolling window must be positive")
+    date_col, *columns = frame.columns
+    if not columns:
+        return frame.select(date_col)
+    value_cols = pl.col(columns)
+    values = frame.select(value_cols).to_numpy(order="fortran").astype(np.float64, copy=False).T
+    if other is None:
+        result = kernel(values, d, *args)
+    else:
+        if other.height != frame.height:
+            raise ValueError("rolling inputs must have the same number of rows")
+        paired = other.select(value_cols).to_numpy(order="fortran").astype(np.float64, copy=False).T
+        result = kernel(values, paired, d, *args)
+    return pl.DataFrame(result.T, schema=columns, orient="row").insert_column(0, frame[date_col])
 
 
 # =============================================================================
@@ -189,11 +213,7 @@ def ts_sum(x: pl.DataFrame, d: int) -> pl.DataFrame:
         Wide DataFrame with rolling sum values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).rolling_sum(window_size=d, min_samples=1).alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), pl.exclude(date_col).rolling_sum(window_size=d, min_samples=1))
 
 
 def ts_std(x: pl.DataFrame, d: int) -> pl.DataFrame:
@@ -207,11 +227,7 @@ def ts_std(x: pl.DataFrame, d: int) -> pl.DataFrame:
         Wide DataFrame with rolling std values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).rolling_std(window_size=d, min_samples=2, ddof=0).alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), pl.exclude(date_col).rolling_std(window_size=d, min_samples=2, ddof=0))
 
 
 def ts_min(x: pl.DataFrame, d: int) -> pl.DataFrame:
@@ -225,11 +241,7 @@ def ts_min(x: pl.DataFrame, d: int) -> pl.DataFrame:
         Wide DataFrame with rolling min values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).rolling_min(window_size=d, min_samples=1).alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), pl.exclude(date_col).rolling_min(window_size=d, min_samples=1))
 
 
 def ts_max(x: pl.DataFrame, d: int) -> pl.DataFrame:
@@ -243,11 +255,7 @@ def ts_max(x: pl.DataFrame, d: int) -> pl.DataFrame:
         Wide DataFrame with rolling max values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).rolling_max(window_size=d, min_samples=1).alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), pl.exclude(date_col).rolling_max(window_size=d, min_samples=1))
 
 
 def ts_delta(
@@ -266,22 +274,9 @@ def ts_delta(
         Wide DataFrame with differenced values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    if lookback is not None:
-        # Concatenate lookback + x, compute, then trim to x's rows
-        combined = pl.concat([lookback, x])
-        result = combined.select(
-            pl.col(date_col),
-            *[pl.col(c).diff(d).alias(c) for c in value_cols],
-        )
-        # Return only the rows corresponding to x (last len(x) rows)
-        return result.tail(len(x))
-
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).diff(d).alias(c) for c in value_cols],
-    )
+    frame = x if lookback is None else pl.concat([lookback, x])
+    result = frame.select(pl.first(), pl.exclude(date_col).diff(d))
+    return result if lookback is None else result.tail(len(x))
 
 
 def ts_delay(
@@ -298,20 +293,9 @@ def ts_delay(
         Wide DataFrame with lagged values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    if lookback is not None:
-        combined = pl.concat([lookback, x])
-        result = combined.select(
-            pl.col(date_col),
-            *[pl.col(c).shift(d).alias(c) for c in value_cols],
-        )
-        return result.tail(len(x))
-
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).shift(d).alias(c) for c in value_cols],
-    )
+    frame = x if lookback is None else pl.concat([lookback, x])
+    result = frame.select(pl.first(), pl.exclude(date_col).shift(d))
+    return result if lookback is None else result.tail(len(x))
 
 
 # Phase 1: Simple Rolling Ops
@@ -321,7 +305,7 @@ def ts_product(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Rolling product over d periods (partial windows allowed).
 
     Uses O(n) online algorithm with log transform for numerical stability.
-    ThreadPoolExecutor parallelizes across columns.
+    Processes security histories in a single compiled call.
 
     Args:
         x: Wide DataFrame with date + symbol columns
@@ -330,22 +314,7 @@ def ts_product(x: pl.DataFrame, d: int) -> pl.DataFrame:
     Returns:
         Wide DataFrame with rolling product values
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import rolling_product_online
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    def process_col(c: str) -> tuple[str, np.ndarray]:
-        x_arr = x[c].to_numpy().astype(np.float64)
-        return (c, rolling_product_online(x_arr, d))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    return _rolling_frame(x, kernels.product_columns, d)
 
 
 def ts_count_nans(x: pl.DataFrame, d: int) -> pl.DataFrame:
@@ -422,7 +391,7 @@ def ts_step(x: pl.DataFrame) -> pl.DataFrame:
 def ts_arg_max(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Days since max in rolling window (0 = today is max, d-1 = oldest day was max).
 
-    Uses O(n*d) numba-optimized kernel with ThreadPoolExecutor for column parallelism.
+    Uses an O(n) monotonic queue, preferring the most recent tied value.
     First d-1 values are NaN (window not complete).
 
     Args:
@@ -432,28 +401,13 @@ def ts_arg_max(x: pl.DataFrame, d: int) -> pl.DataFrame:
     Returns:
         Wide DataFrame with days since max values
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import rolling_arg_max
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    def process_col(c: str) -> tuple[str, np.ndarray]:
-        x_arr = x[c].to_numpy().astype(np.float64)
-        return (c, rolling_arg_max(x_arr, d))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    return _rolling_frame(x, kernels.arg_extreme_columns, d, True)
 
 
 def ts_arg_min(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Days since min in rolling window (0 = today is min, d-1 = oldest day was min).
 
-    Uses O(n*d) numba-optimized kernel with ThreadPoolExecutor for column parallelism.
+    Uses an O(n) monotonic queue, preferring the most recent tied value.
     First d-1 values are NaN (window not complete).
 
     Args:
@@ -463,22 +417,7 @@ def ts_arg_min(x: pl.DataFrame, d: int) -> pl.DataFrame:
     Returns:
         Wide DataFrame with days since min values
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import rolling_arg_min
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    def process_col(c: str) -> tuple[str, np.ndarray]:
-        x_arr = x[c].to_numpy().astype(np.float64)
-        return (c, rolling_arg_min(x_arr, d))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    return _rolling_frame(x, kernels.arg_extreme_columns, d, False)
 
 
 # Phase 3: Lookback/Backfill Ops
@@ -507,8 +446,7 @@ def kth_element(x: pl.DataFrame, d: int, k: int) -> pl.DataFrame:  # noqa: ARG00
 def last_diff_value(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Last value different from current within d periods.
 
-    Uses O(n*d) numba-optimized kernel with ThreadPoolExecutor for column parallelism.
-    Scans backwards from current position to find first different value.
+    Tracks where the current run of equal non-null values began in one pass.
 
     Args:
         x: Wide DataFrame with date + symbol columns
@@ -518,22 +456,7 @@ def last_diff_value(x: pl.DataFrame, d: int) -> pl.DataFrame:
         Wide DataFrame with last different value for each position,
         NaN if current is NaN or no different value found in window.
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import rolling_last_diff
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    def process_col(c: str) -> tuple[str, np.ndarray]:
-        x_arr = x[c].to_numpy().astype(np.float64)
-        return (c, rolling_last_diff(x_arr, d))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    return _rolling_frame(x, kernels.last_diff_columns, d)
 
 
 def days_from_last_change(x: pl.DataFrame) -> pl.DataFrame:
@@ -602,53 +525,37 @@ def hump(x: pl.DataFrame, hump_factor: float = 0.01) -> pl.DataFrame:
 def ts_decay_linear(x: pl.DataFrame, d: int, dense: bool = False) -> pl.DataFrame:
     """Weighted average with linear decay weights [1, 2, ..., d].
 
-    Uses O(n) online algorithm with numba JIT for dense=False case.
-    Falls back to rolling_map for dense=True (which skips NaN values).
+    The dense mode requires a full window of non-null values. Floating-point NaN is a value and propagates.
+    The default mode uses an online update and returns NaN for incomplete windows.
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-    from alphalab.dsl.operators._numba_kernels import rolling_decay_linear_online
+    if not dense:
+        return _rolling_frame(x, kernels.decay_columns, d)
 
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
+    date_col, *cols = x.columns
+    schema = x.schema
+    floats = [name for name in cols if schema[name] in (pl.Float32, pl.Float64)]
+    computed = {}
+    if floats:
+        values = _rolling_frame(x.select(date_col, *floats), kernels.dense_decay_columns, d)
+        valid = x.select(pl.col(floats).is_not_null().cast(pl.UInt32).rolling_sum(d) == d)
+        null = pl.Series([None])
+        for series, mask in zip(values.get_columns()[1:], valid.get_columns(), strict=True):
+            computed[series.name] = series.cast(schema[series.name]).zip_with(mask, null)
 
-    if dense:
-        # dense=True: skip NaN values and reweight (use original implementation)
-        weights = list(range(1, d + 1))
+    def weighted_avg(s: pl.Series) -> float:
+        # Keep integer and decimal arithmetic in the input type until the final division.
+        return float(sum(w * v for w, v in enumerate(s, start=1)) / (d * (d + 1) // 2))
 
-        def weighted_avg(s: pl.Series) -> float | None:
-            if len(s) < d:
-                return None
-            vals = s.to_list()
-            # Only use non-null values
-            valid: list[tuple[int, float]] = [
-                (w, v) for w, v in zip(weights, vals, strict=True) if v is not None
-            ]
-            if not valid:
-                return None
-            w_sum = sum(w for w, _ in valid)
-            return float(sum(w * v for w, v in valid) / w_sum)
-
-        return x.select(
-            pl.col(date_col),
-            *[pl.col(c).rolling_map(weighted_avg, window_size=d).alias(c) for c in value_cols],
-        )
-    else:
-        # dense=False: use fast numba kernel (NaN propagation)
-        def process_col(c: str) -> tuple[str, np.ndarray]:
-            x_arr = x[c].to_numpy().astype(np.float64)
-            return (c, rolling_decay_linear_online(x_arr, d))
-
-        with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-            col_results = dict(executor.map(process_col, value_cols))
-
-        return pl.DataFrame({date_col: x[date_col], **col_results})
+    return x.select(pl.col(date_col), *(
+        pl.lit(computed[c]).alias(c) if c in computed else pl.col(c).rolling_map(weighted_avg, window_size=d)
+        for c in cols
+    ))
 
 
 def ts_rank(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
     """Rank of current value in rolling window, scaled to [constant, 1+constant] (partial windows allowed).
 
-    Uses O(n*d) numba-optimized kernel with ThreadPoolExecutor for column parallelism.
+    Counts values in the lookback in a compiled batch over all securities.
 
     Args:
         x: Wide DataFrame with date + symbol columns
@@ -658,22 +565,8 @@ def ts_rank(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
     Returns:
         Wide DataFrame with rolling rank values in [constant, 1+constant]
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import rolling_rank
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    def process_col(c: str) -> tuple[str, np.ndarray]:
-        x_arr = x[c].to_numpy().astype(np.float64)
-        return (c, rolling_rank(x_arr, d, constant))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    kernel = kernels.indexed_rank_columns if min(x.height, d) >= 256 else kernels.rank_columns
+    return _rolling_frame(x, kernel, d, float(constant))
 
 
 # Phase 5: Two-Variable Ops
@@ -685,57 +578,19 @@ def _is_invalid(v) -> bool:
 
 
 def ts_corr(x: pl.DataFrame, y: pl.DataFrame, d: int) -> pl.DataFrame:
-    """Rolling Pearson correlation (online algorithm + numba JIT).
-
-    Uses O(n) online algorithm instead of O(n*d) naive approach.
-    ~50-100x faster than the previous implementation.
-    """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-    from alphalab.dsl.operators._numba_kernels import rolling_corr_online
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    def process_col(c: str) -> tuple[str, np.ndarray]:
-        x_arr = x[c].to_numpy().astype(np.float64)
-        y_arr = y[c].to_numpy().astype(np.float64)
-        return (c, rolling_corr_online(x_arr, y_arr, d))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    """Rolling Pearson correlation with an O(n) update for each security."""
+    return _rolling_frame(x, kernels.corr_columns, d, other=y)
 
 
 def ts_covariance(x: pl.DataFrame, y: pl.DataFrame, d: int) -> pl.DataFrame:
-    """Rolling covariance (online algorithm + numba JIT).
-
-    Uses O(n) online algorithm instead of O(n*d) naive approach.
-    ~50-100x faster than the previous implementation.
-    """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-    from alphalab.dsl.operators._numba_kernels import rolling_cov_online
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    def process_col(c: str) -> tuple[str, np.ndarray]:
-        x_arr = x[c].to_numpy().astype(np.float64)
-        y_arr = y[c].to_numpy().astype(np.float64)
-        return (c, rolling_cov_online(x_arr, y_arr, d))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    """Rolling covariance with an O(n) update for each security."""
+    return _rolling_frame(x, kernels.covariance_columns, d, other=y)
 
 
 def ts_quantile(x: pl.DataFrame, d: int, driver: str = "gaussian") -> pl.DataFrame:
     """Rolling quantile transform: ts_rank + inverse CDF (partial windows allowed).
 
-    Uses O(n*d) numba-optimized kernel with ThreadPoolExecutor for column parallelism.
+    Processes security histories in a single compiled call.
 
     Args:
         x: Wide DataFrame with date + symbol columns
@@ -745,27 +600,8 @@ def ts_quantile(x: pl.DataFrame, d: int, driver: str = "gaussian") -> pl.DataFra
     Returns:
         Wide DataFrame with quantile-transformed values
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import (
-        rolling_quantile_gaussian,
-        rolling_quantile_uniform,
-    )
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    kernel = rolling_quantile_gaussian if driver == "gaussian" else rolling_quantile_uniform
-
-    def process_col(c: str) -> tuple[str, np.ndarray]:
-        x_arr = x[c].to_numpy().astype(np.float64)
-        return (c, kernel(x_arr, d))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    kernel = kernels.gaussian_quantile_columns if driver == "gaussian" else kernels.uniform_quantile_columns
+    return _rolling_frame(x, kernel, d)
 
 
 # Phase 6: Regression
@@ -903,14 +739,6 @@ def ts_regression(
         8 or "stderr_beta": std error of beta
         9 or "stderr_alpha": std error of alpha
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import (
-        rolling_regression_online,
-        rolling_regression_online_with_lag,
-    )
-
     # Map string rettype to int
     rettype_map = {
         "resid": 0, "residual": 0,
@@ -927,23 +755,6 @@ def ts_regression(
     if isinstance(rettype, str):
         rettype = rettype_map.get(rettype.lower(), 0)
 
-    date_col = y.columns[0]
-    value_cols = _get_value_cols(y)
-
     if lag == 0:
-        # Use simpler kernel when no lag
-        def process_col(c: str) -> tuple[str, np.ndarray]:
-            y_arr = y[c].to_numpy().astype(np.float64)
-            x_arr = x[c].to_numpy().astype(np.float64)
-            return (c, rolling_regression_online(y_arr, x_arr, d, rettype))
-    else:
-        # Use lag-aware kernel
-        def process_col(c: str) -> tuple[str, np.ndarray]:
-            y_arr = y[c].to_numpy().astype(np.float64)
-            x_arr = x[c].to_numpy().astype(np.float64)
-            return (c, rolling_regression_online_with_lag(y_arr, x_arr, d, lag, rettype))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, value_cols))
-
-    return pl.DataFrame({date_col: y[date_col], **col_results})
+        return _rolling_frame(y, kernels.regression_columns, d, rettype, other=x)
+    return _rolling_frame(y, kernels.lagged_regression_columns, d, lag, rettype, other=x)

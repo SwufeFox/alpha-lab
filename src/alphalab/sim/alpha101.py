@@ -33,8 +33,8 @@ import yaml
 
 from alphalab.lake.client import clear_etag
 from alphalab.sim.calibration_evidence import CalibrationEvidenceError, require_accepted_calibration
-from alphalab.sim.engine import SimResult, simulate
-from alphalab.sim.metrics import metrics
+from alphalab.sim.engine import SimResult, _Simulation, _simulate_variants
+from alphalab.sim.metrics import _drawdown, _pnl_stats
 from alphalab.sim.settings import Conventions, SimSettings, bundled_config
 from alphalab.sim.store import FeatureStore
 
@@ -61,9 +61,10 @@ def baseline_settings(store: FeatureStore) -> SimSettings:
     return SimSettings(startDate=BASELINE_START, endDate=last.isoformat())
 
 
-def pnl_sha1(result: SimResult) -> str:
+def pnl_sha1(result: SimResult | _Simulation) -> str:
     """SHA-1 of the in-window daily PnL as little-endian float64 bytes."""
-    return hashlib.sha1(np.ascontiguousarray(result.pnl["pnl"].to_numpy(), dtype="<f8").tobytes()).hexdigest()
+    pnl = result.pnl["pnl"].to_numpy() if isinstance(result, SimResult) else result.pnl
+    return hashlib.sha1(np.ascontiguousarray(pnl, dtype="<f8")).hexdigest()
 
 
 def report_key(day: date, tag: str | None = None) -> str:
@@ -74,11 +75,12 @@ def _row(aid: str, expr: str, settings: SimSettings, store: FeatureStore, conv: 
     row = {**dict.fromkeys(SCHEMA), "id": aid}
     t0 = time.perf_counter()
     try:
-        res = simulate(expr, settings, store, conv)
-        if not res.pnl["pnl"].is_finite().any():
+        res = next(_simulate_variants(expr, settings, store, (conv,)))
+        if not np.isfinite(res.pnl).any():
             raise ValueError("Daily PnL has no finite observations")
-        m = metrics(res)
-        row.update(ok=True, pnl_sha1=pnl_sha1(res), **{k: getattr(m, k) for k in METRICS})
+        sharpe, returns, turnover, fitness = _pnl_stats(res.pnl_extended, res.traded, conv.booksize, conv.annualization)
+        row.update(ok=True, pnl_sha1=pnl_sha1(res), sharpe=sharpe, returns=returns, turnover=turnover,
+                   fitness=fitness, drawdown=_drawdown(res.pnl_extended, conv.booksize))
     except Exception as e:  # one failing alpha must not stop the baseline: it is reported in its row
         row.update(ok=False, error=f"{type(e).__name__}: {e}")
     row["seconds"] = time.perf_counter() - t0

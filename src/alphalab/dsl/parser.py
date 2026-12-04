@@ -320,6 +320,11 @@ def _if_else(cond: Alpha, if_true: AlphaLike, if_false: AlphaLike) -> Alpha:
     date_col = cond_df.columns[0]
     value_cols = _get_value_cols(cond_df)
 
+    if isinstance(if_true, (int, float)) and isinstance(if_false, (int, float)):
+        condition = pl.exclude(date_col) != 0
+        result = cond_df.select(pl.first(), pl.when(condition).then(if_true).otherwise(if_false).name.keep())
+        return Alpha(result)
+
     # Get true/false values
     if isinstance(if_true, Alpha):
         true_df = if_true.data

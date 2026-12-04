@@ -387,6 +387,19 @@ class TestCrossSectionalOperators:
         assert result.columns == wide_df.columns
         assert result.equals(rank(wide_df, rate=0))
 
+    @pytest.mark.parametrize(("values", "expected"), [
+        ([1.0, 5.0, 3.0, 2.0, 4.0], [0.0, 1.0, 0.5, 0.25, 0.75]),
+        ([1.0, math.nan, 3.0, 2.0, math.nan], [0.0, math.nan, 1.0, 0.5, math.nan]),
+        ([math.nan, 5.0, math.nan], [math.nan, 0.0, math.nan]),
+        ([math.nan, math.nan, math.nan], [math.nan, math.nan, math.nan]),
+    ])
+    def test_rank_with_missing_values(self, values: list[float], expected: list[float]) -> None:
+        import numpy as np
+
+        columns = [f"S{i}" for i in range(len(values))]
+        frame = pl.DataFrame([(date(2024, 1, 2), *values)], schema=["date", *columns], orient="row")
+        np.testing.assert_array_equal(rank(frame).select(columns).row(0), expected)
+
     def test_zscore(self, wide_df: pl.DataFrame) -> None:
         """Test cross-sectional z-score."""
         result = zscore(wide_df)
@@ -2769,37 +2782,6 @@ class TestTimeSeriesModuleLevelHelpers:
 
 class TestCrossSectionalModuleLevelHelpers:
     """Direct tests for cross_sectional module-level helper functions."""
-
-    def test_rank_rows_basic(self) -> None:
-        """_rank_rows: exact ordinal rank / (n - 1) (replaces the removed sampling _bucket_rank)."""
-        import numpy as np
-        from alphalab.dsl.operators.cross_sectional import _rank_rows
-        result = _rank_rows(np.array([[1.0, 5.0, 3.0, 2.0, 4.0]]))
-        np.testing.assert_array_equal(result[0], [0.0, 1.0, 0.5, 0.25, 0.75])
-
-    def test_rank_rows_with_nan(self) -> None:
-        """_rank_rows keeps NaN positions and ranks the rest among themselves."""
-        import numpy as np
-        from alphalab.dsl.operators.cross_sectional import _rank_rows
-        result = _rank_rows(np.array([[1.0, np.nan, 3.0, 2.0, np.nan]]))[0]
-        assert np.isnan(result[1]) and np.isnan(result[4])
-        np.testing.assert_array_equal(result[[0, 2, 3]], [0.0, 1.0, 0.5])
-
-    def test_rank_rows_single_valid(self) -> None:
-        """_rank_rows: a single valid value gets rank 0."""
-        import numpy as np
-        from alphalab.dsl.operators.cross_sectional import _rank_rows
-        result = _rank_rows(np.array([[np.nan, 5.0, np.nan]]))[0]
-        assert result[1] == 0.0
-        assert np.isnan(result[0])
-        assert np.isnan(result[2])
-
-    def test_rank_rows_all_nan(self) -> None:
-        """_rank_rows with all NaN."""
-        import numpy as np
-        from alphalab.dsl.operators.cross_sectional import _rank_rows
-        result = _rank_rows(np.array([[np.nan, np.nan, np.nan]]))[0]
-        assert all(np.isnan(r) for r in result)
 
     def test_quantile_transform_gaussian(self) -> None:
         """Test _quantile_transform with gaussian driver."""

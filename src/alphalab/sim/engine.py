@@ -224,8 +224,16 @@ def _signal(
 
     def field(name: str) -> pl.DataFrame:
         src = "_vwap_all" if name == "vwap" and conv.vwap_source == "all" else name
-        df = _shift(store.load(src, lo, hi, adjust=conv.price_adjustment), delay)
-        return _mask(df, member) if mask_inputs and name not in GROUP_INPUTS else df
+        masked = mask_inputs and name not in GROUP_INPUTS
+
+        def load() -> pl.DataFrame:
+            df = _shift(store.load(src, lo, hi, adjust=conv.price_adjustment), delay)
+            return _mask(df, member) if masked else df
+
+        if inspect_output is not None or (not delay and not masked):
+            return load()
+        key = (src, lo, hi, conv.price_adjustment, delay, universe if masked else None)
+        return store._inputs.lookup(key, load)
 
     source = prepare(expr)
     inputs = {f: field(f) for f in sorted(referenced_fields(expr, store.fields()))}
@@ -256,7 +264,7 @@ def _signal(
 
 def _position_targets(
     a: np.ndarray, settings: SimSettings, store: FeatureStore, conv: Conventions, lo: date, hi: date,
-    cols: list[str],
+    cols: list[str], *, post_truncate: bool = True,
 ) -> np.ndarray:
     """Compute writable dollar positions while keeping the input signal reusable."""
     book, delay = conv.booksize, settings.delay
@@ -278,7 +286,7 @@ def _position_targets(
     if stage == "after_scale" and n > 0:
         w = _scale(_decay(w, n), book)
     w = np.nan_to_num(w, copy=False, nan=0.0)
-    return w if early_clip else _truncate(w, cap, book, conv.truncation_mode)
+    return _truncate(w, cap, book, conv.truncation_mode) if post_truncate and not early_clip else w
 
 
 def simulate(
@@ -326,13 +334,28 @@ def _simulate_variants(
 ) -> Iterator[_Simulation]:
     """Replay one alpha across conventions sharing a universe and expression inputs."""
     base = conventions[0]
+    shared_late = settings.truncation > 0 and {"clip_once", "clip_rescale_iter"}.issubset(
+        c.truncation_mode for c in conventions
+    )
 
     @lru_cache(maxsize=2)
     def signal(lo: date, hi: date) -> tuple[list[str], np.ndarray]:
         return _signal(expr, settings, store, base, settings.universe, lo, hi)
 
     @lru_cache(maxsize=2)
+    def scaled_late(c: Conventions, lo: date, hi: date) -> tuple[list[str], np.ndarray, float]:
+        cols, a = signal(lo, hi)
+        w = _position_targets(a, settings, store, c, lo, hi, cols, post_truncate=False)
+        max_abs = max(w.max(initial=0.0), -w.min(initial=0.0))
+        return cols, w, max_abs
+
+    @lru_cache(maxsize=2)
     def targets(c: Conventions, lo: date, hi: date) -> tuple[list[str], np.ndarray]:
+        if shared_late and c.truncation_mode != "clip_before_neutralize":
+            cols, w, max_abs = scaled_late(replace(c, truncation_mode="clip_once"), lo, hi)
+            cap = settings.truncation * c.booksize
+            limit = cap if c.truncation_mode == "clip_once" else cap + CAP_TOL
+            return cols, w if max_abs <= limit else _truncate(w.copy(), cap, c.booksize, c.truncation_mode)
         cols, a = signal(lo, hi)
         return cols, _position_targets(a, settings, store, c, lo, hi, cols)
 
@@ -379,7 +402,9 @@ def _simulate(
         del close, vwap
     elif len(held):
         np.einsum("ij,ij->i", held, ret[lag:len(sess)], out=pnl[lag:])
-    traded = np.abs(np.diff(w[warmup:], axis=0, prepend=0.0)).sum(axis=1)
+    changes = np.diff(w[warmup:], axis=0, prepend=0.0)
+    traded = np.abs(changes, out=changes).sum(axis=1)
+    del changes
 
     keep = _kept(sess, start, conv.excluded_windows)
     days, daily_pnl = sess[keep], pnl[keep]

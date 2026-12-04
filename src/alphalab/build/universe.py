@@ -99,40 +99,48 @@ def _rebalance_idx(calendar: list[dt.date], rebalance: str) -> list[int]:
     return out
 
 
-def _buffered_top(ranked: pl.DataFrame, size: int, cutoff: int) -> pl.DataFrame:
-    """Select each session's incumbents and replacements from rows sorted by session and rank."""
-    if size <= 0 or ranked.is_empty():
-        return ranked.clear()
+def _buffered_rows(
+    days: np.ndarray, sec_ids: np.ndarray, ranks: np.ndarray, candidates: np.ndarray,
+    size: int, cutoff: int, last_selected: np.ndarray,
+) -> np.ndarray:
+    """Select rank-ordered rows from the previous day's members and the best remaining candidates."""
+    candidate_days = days[candidates]
+    boundaries = np.flatnonzero(candidate_days[1:] != candidate_days[:-1]) + 1
+    starts = np.concatenate(([0], boundaries))
+    ends = np.concatenate((boundaries, [len(candidates)]))
+    take = np.empty(min(len(candidates), len(starts) * size), dtype=np.intp)
+    used = 0
+    last_selected.fill(-1)
+    for start, end in zip(starts, ends):
+        day = candidate_days[start]
+        rows = candidates[start:end]
+        count = min(size, len(rows))
+        selected = rows[:count]
+        if len(rows) > size:
+            within = ranks[rows].searchsorted(cutoff, side="right")
+            # A missing session ends incumbency because no row was selected on day - 1.
+            kept = last_selected[sec_ids[rows[:within]]] == day - 1
+            vacancies = size - np.count_nonzero(kept)
+            choose = np.zeros(max(size, within), dtype=np.bool_)
+            choose[:within] = kept
+            if vacancies:
+                choose[np.flatnonzero(~choose[:size])[:vacancies]] = True
+            # Preserve global rank order so these rows can feed the next smaller size.
+            selected = rows[:len(choose)][choose]
+        last_selected[sec_ids[selected]] = day
+        take[used:used + count] = selected
+        used += count
+    return take[:used]
 
-    days = ranked["r"].rle().struct.unnest().select("value", "len")
-    sec_ids = ranked["sec_id"].to_numpy()
-    ranks = ranked["rank"].to_numpy()
-    take = np.empty(min(ranked.height, days.height * size), dtype=np.intp)
-    offset = used = 0
-    last_day = -1
-    previous: set[int] = set()
-    for day, count in days.iter_rows():
-        if day != last_day + 1:
-            previous.clear()  # a session with no candidates ends the previous membership
-        if previous and count > size:
-            within = np.searchsorted(ranks[offset:offset + count], cutoff, side="right")
-            ids = sec_ids[offset:offset + max(size, within)].tolist()
-            keep = [i for i, sec_id in enumerate(ids[:within]) if sec_id in previous]
-            need = size - len(keep)
-            if need:
-                available = [i for i, sec_id in enumerate(ids[:size]) if i >= within or sec_id not in previous]
-                keep.extend(available[:need])
-                keep.sort()  # preserve global rank order for the next smaller universe
-        else:
-            count_to_take = min(size, count)
-            ids = sec_ids[offset:offset + count_to_take].tolist()
-            keep = list(range(count_to_take))
-        stop = used + len(keep)
-        take[used:stop] = keep
-        take[used:stop] += offset
-        previous = {ids[i] for i in keep}
-        used, offset, last_day = stop, offset + count, day
-    return ranked[take[:used]]
+
+def _memberships(rows: pl.DataFrame, cal: pl.DataFrame, sizes: tuple[int, ...]) -> dict[int, pl.DataFrame]:
+    date_lookup = pl.lit(cal["date"]).gather("idx").alias("date")
+    availability = cal.select(avail_at("date"))["available_at"]
+    formatted = rows.with_columns(date_lookup).sort("date", "sec_id").select(
+        "date", "sec_id", pl.lit(SOURCE).alias("source"),
+        pl.lit(availability).gather("r").alias("available_at"), "rank",
+    )
+    return {n: formatted.filter(pl.col("rank") <= n).drop("rank") for n in sizes}
 
 
 def _build_size_liquidity(
@@ -162,21 +170,25 @@ def _build_size_liquidity(
         .with_columns((pl.int_range(pl.len()).over("r") + 1).alias("rank"))
         .filter(pl.col("rank") <= max(cutoffs.values()))
         .select("r", "sec_id", "rank")
-        .collect()
+        .collect(engine="in-memory")
     )
-    dates = cal.rename({"idx": "r"})
-    out: dict[int, pl.DataFrame] = {}
-    for n, cutoff in sorted(cutoffs.items(), reverse=True):
-        if rule.stay_in_buffer:
-            ranked = _buffered_top(ranked, n, cutoff)
-        else:
-            ranked = ranked.filter(pl.col("rank") <= n)
-        out[n] = (
-            ranked.join(dates, on="r")
-            .select("date", "sec_id", pl.lit(SOURCE).alias("source"), avail_at("date"))
-            .sort("date", "sec_id")
-        )
-    return {n: out[n] for n in sizes}
+    if rule.stay_in_buffer and not ranked.is_empty() and max(sizes) > 0:
+        days = ranked["r"].to_numpy()
+        unique_sec_ids, sec_ids = np.unique(ranked["sec_id"].to_numpy(), return_inverse=True)
+        last_selected = np.empty(len(unique_sec_ids), dtype=np.intp)
+        ranks = ranked["rank"].to_numpy()
+        candidates = np.arange(ranked.height, dtype=np.intp)
+        # Store the smallest universe containing each row so all sizes share one sorted output.
+        min_size = np.empty(ranked.height, dtype=np.int64)
+        for i, (n, cutoff) in enumerate(sorted(cutoffs.items(), reverse=True)):
+            if n <= 0:
+                break
+            candidates = _buffered_rows(days, sec_ids, ranks, candidates, n, min(cutoff, ranked.height), last_selected)
+            if i == 0:
+                largest = candidates
+            min_size[candidates] = min(n, ranked.height)
+        ranked = ranked.select("r", "sec_id")[largest].with_columns(pl.Series("rank", min_size[largest]))
+    return _memberships(ranked.with_columns(idx=pl.col("r")), cal, sizes)
 
 
 def build_universes(
@@ -207,15 +219,19 @@ def build_universes(
         .select("sec_id", "idx", value.alias("v"))
     )
     last_idx = rows.group_by("sec_id").agg(pl.col("idx").max().alias("last_idx"))
-    # one row per (rebalance, offset): the window sessions ending at the previous session
-    wins = (
-        pl.DataFrame({"r": rebal}, schema={"r": pl.Int64})
-        .join(pl.DataFrame({"k": range(window)}, schema={"k": pl.Int64}), how="cross")
-        .select("r", (pl.col("r") - 1 - pl.col("k")).alias("idx"))
-    )
+    valid_rows = rows.filter(pl.col("v").is_not_null())
+    if window == 1:
+        candidates = valid_rows.with_columns(r=pl.col("idx") + 1).filter(pl.col("r").is_in(rebal))
+    else:
+        # One row per (rebalance, offset) in the window ending at the previous session.
+        wins = (
+            pl.DataFrame({"r": rebal}, schema={"r": pl.Int64})
+            .join(pl.DataFrame({"k": range(window)}, schema={"k": pl.Int64}), how="cross")
+            .select("r", (pl.col("r") - 1 - pl.col("k")).alias("idx"))
+        )
+        candidates = wins.lazy().join(valid_rows, on="idx")
     ranked = (
-        wins.lazy()
-        .join(rows.filter(pl.col("v").is_not_null()), on="idx")
+        candidates
         .group_by("r", "sec_id")
         .agg(pl.col("v").mean().alias("score"), pl.len().alias("n"))
         .filter(pl.col("n") >= min_obs)
@@ -223,31 +239,29 @@ def build_universes(
         .filter(pl.col("last_idx") >= pl.col("r"))
         .sort(["r", "score", "sec_id"], descending=[False, True, False])
         .with_columns((pl.int_range(pl.len()).over("r") + 1).alias("rank"))
+        .filter(pl.col("rank") <= max(sizes, default=0))
         .select("r", "sec_id", "rank", "last_idx")
         .collect()
     )
-    nxt = pl.DataFrame(
-        {"r": rebal, "nxt": rebal[1:] + [len(calendar)]}, schema={"r": pl.Int64, "nxt": pl.Int64}
-    )
-    out: dict[int, pl.DataFrame] = {}
-    for n in sizes:
-        top = ranked.filter(pl.col("rank") <= n).join(nxt, on="r")
-        if top.is_empty():
-            out[n] = empty
-            continue
-        out[n] = (
-            top.select(
-                "sec_id",
-                "r",
+    if ranked.is_empty():
+        return {n: empty for n in sizes}
+    if rule.rebalance == "daily":
+        members = ranked.with_columns(idx=pl.col("r"))
+    else:
+        nxt = pl.DataFrame(
+            {"r": rebal, "nxt": rebal[1:] + [len(calendar)]}, schema={"r": pl.Int64, "nxt": pl.Int64}
+        )
+        members = (
+            ranked.lazy().join(nxt.lazy(), on="r")
+            .select(
+                "sec_id", "r", "rank",
                 pl.int_ranges("r", pl.min_horizontal(pl.col("nxt"), pl.col("last_idx") + 1)).alias("idx"),
             )
             .explode("idx")
-            .join(cal, on="idx")
-            .join(cal.select(pl.col("idx").alias("r"), pl.col("date").alias("rebalance_date")), on="r")
-            .select("date", "sec_id", pl.lit(SOURCE).alias("source"), avail_at("rebalance_date"))
-            .sort("date", "sec_id")
+            .collect()
         )
-    return out
+    out = _memberships(members, cal, sizes)
+    return {n: out[n] if n > 0 else empty for n in sizes}
 
 
 def write_universes(

@@ -54,11 +54,14 @@ def _align_and_extract(
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
     values = finite_values(x, value_cols)
-    have = set(_get_value_cols(group))
-    key = group.columns[0]  # selected so the frame keeps group.height even when every column is a null literal
-    aligned = group.select(
-        pl.col(key), *[pl.col(c) if c in have else pl.lit(None).alias(c) for c in value_cols]
-    ).drop(key)
+    key, *group_cols = group.columns
+    if group_cols == value_cols:
+        aligned = group.drop(key)
+    else:
+        have = set(group_cols)
+        aligned = group.select(
+            pl.col(key), *[pl.col(c) if c in have else pl.lit(None).alias(c) for c in value_cols]
+        ).drop(key)
     return values, _dense_codes(aligned), date_col, value_cols
 
 
@@ -69,10 +72,9 @@ def _rebuild_dataframe(
     value_cols: list[str],
 ) -> pl.DataFrame:
     """Rebuild DataFrame from numpy result array."""
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: result[:, j] for j, col in enumerate(value_cols)}
-    })
+    if not value_cols:
+        return x.select(date_col)
+    return pl.DataFrame(np.asfortranarray(result), schema=value_cols, orient="row").insert_column(0, x[date_col])
 
 
 def group_min(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:

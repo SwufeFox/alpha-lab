@@ -304,6 +304,10 @@ def test_universe_override(make):
     res = simulate("sig", S(neutralization="MARKET"), store, CONV, universe_override="TOP1000")
     assert res.weights.columns == ["date", "1", "2", "3", "4"]
     assert all(W(res, i) == approx([-50, 50, 0, 0]) for i in range(6))
+    full = simulate("sig", S(neutralization="MARKET"), store, CONV)
+    assert W(full, 0) == approx([-37.5, -12.5, 12.5, 37.5])
+    assert simulate("sig", S(neutralization="MARKET"), store, CONV,
+                    universe_override="TOP1000").weights.equals(res.weights)
 
 
 def test_nan_day_zero_weight(make):

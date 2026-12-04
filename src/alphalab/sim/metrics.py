@@ -84,6 +84,11 @@ def _pnl_stats(
     return sharpe, returns, turnover, fitness
 
 
+def _drawdown(pnl: np.ndarray, booksize: float) -> float:
+    cum = np.cumsum(pnl)
+    return float((np.maximum.accumulate(cum) - cum).max()) / (booksize / 2)
+
+
 def compute_metrics(
     pnl: pl.DataFrame,
     traded: pl.Series,
@@ -107,16 +112,14 @@ def compute_metrics(
         )
     if len(e) < n:
         raise ValueError(f"pnl_extended ({len(e)} rows) is shorter than pnl ({n} rows)")
-    half = booksize / 2
     sharpe, returns, turnover, fitness = _pnl_stats(e, t, booksize, annualization)
-    cum = np.cumsum(e)
     total_traded = float(t.sum())
     return Metrics(
         sharpe=sharpe,
         returns=returns,
         turnover=turnover,
         fitness=fitness,
-        drawdown=float((np.maximum.accumulate(cum) - cum).max()) / half,
+        drawdown=_drawdown(e, booksize),
         margin_bps=float(e.sum()) / total_traded * 1e4 if total_traded > 0 else 0.0,
         long_count=float(long_count.cast(pl.Float64).mean()),
         short_count=float(short_count.cast(pl.Float64).mean()),

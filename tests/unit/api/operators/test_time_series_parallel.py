@@ -594,6 +594,22 @@ def test_ts_rank_multiple_columns():
         assert result[col][4] == pytest.approx(1.0, rel=1e-9)
 
 
+def test_long_rank_expires_values_and_excludes_tied_or_missing_values():
+    from alphalab.dsl.operators.time_series import ts_rank
+
+    values = [float("-inf"), 0., None, 1., 1., float("nan"), float("inf")] * 51
+    window = 256
+    df = pl.DataFrame({"Date": range(len(values)), "A": values})
+    expected = []
+    for i, current in enumerate(values):
+        history = [v for v in values[max(0, i - window + 1):i + 1] if not is_missing(v)]
+        if is_missing(current):
+            expected.append(float("nan"))
+        else:
+            expected.append(0.5 if len(history) == 1 else sum(v < current for v in history) / (len(history) - 1))
+    assert ts_rank(df, window)["A"].to_list() == pytest.approx(expected, nan_ok=True)
+
+
 def test_ts_quantile_gaussian_correctness():
     """ts_quantile with gaussian driver produces correct quantile transform."""
     from alphalab.dsl.operators.time_series import ts_quantile
@@ -1122,6 +1138,22 @@ def test_last_diff_value_with_nan():
     # Index 6: current=4.0, window=[3.0, 4.0, 4.0]
     # Look back at 4.0 (same), then 3.0 != 4.0 -> 3.0
     assert result["A"][6] == pytest.approx(3.0, rel=1e-9)
+
+
+def test_dense_decay_preserves_nulls_nan_and_integer_rounding():
+    from alphalab.dsl.operators.time_series import ts_decay_linear
+
+    df = pl.DataFrame({
+        "Date": list(range(9)),
+        "F": [4., 1., None, 3., 2., float("nan"), 9., 6., 8.],
+        "I": [4, 1, None, 3, 2, 0, 9, 6, 8],
+    })
+    result = ts_decay_linear(df, 3, dense=True)
+    assert result.schema == df.schema
+    assert result["F"].to_list()[:5] == [None] * 5
+    assert all(math.isnan(val) for val in result["F"].to_list()[5:8])
+    assert result["F"][-1] == 7.5
+    assert result["I"][-1] == 7
 
 
 def test_last_diff_value_all_same():

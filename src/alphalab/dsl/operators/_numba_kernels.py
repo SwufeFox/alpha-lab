@@ -7,10 +7,28 @@ Contains:
 
 import numpy as np
 from numba import njit, prange
+from numba.extending import register_jitable
+
+
+@register_jitable(inline="always")
+def _rolling_columns(values: np.ndarray, kernel, args: tuple) -> np.ndarray:
+    """Apply a kernel to contiguous security histories, writing straight into the result."""
+    out = np.empty(values.shape, dtype=np.float64)
+    for i in prange(values.shape[0]):
+        kernel(values[i], out[i], *args)
+    return out
+
+
+@register_jitable(inline="always")
+def _rolling_pairs(left: np.ndarray, right: np.ndarray, kernel, args: tuple) -> np.ndarray:
+    out = np.empty(left.shape, dtype=np.float64)
+    for i in prange(left.shape[0]):
+        kernel(left[i], right[i], out[i], *args)
+    return out
 
 
 @njit(cache=True)
-def rolling_corr_online(x: np.ndarray, y: np.ndarray, d: int) -> np.ndarray:
+def rolling_corr_online(x: np.ndarray, y: np.ndarray, result: np.ndarray, d: int) -> None:
     """O(n) rolling correlation using online algorithm.
 
     Uses the formula: corr = cov(x,y) / (std(x) * std(y))
@@ -18,12 +36,11 @@ def rolling_corr_online(x: np.ndarray, y: np.ndarray, d: int) -> np.ndarray:
     Tracks NaN count in window to handle NaN propagation correctly.
     """
     n = len(x)
-    result = np.empty(n, dtype=np.float64)
     result[:d-1] = np.nan
 
     if n < d:
         result[:] = np.nan
-        return result
+        return
 
     # Initialize running sums for first window
     sx = 0.0   # sum of x
@@ -95,22 +112,19 @@ def rolling_corr_online(x: np.ndarray, y: np.ndarray, d: int) -> np.ndarray:
             else:
                 result[i] = np.nan
 
-    return result
-
 
 @njit(cache=True)
-def rolling_cov_online(x: np.ndarray, y: np.ndarray, d: int) -> np.ndarray:
+def rolling_cov_online(x: np.ndarray, y: np.ndarray, result: np.ndarray, d: int) -> None:
     """O(n) rolling covariance using online algorithm.
 
     Tracks NaN count in window to handle NaN propagation correctly.
     """
     n = len(x)
-    result = np.empty(n, dtype=np.float64)
     result[:d-1] = np.nan
 
     if n < d:
         result[:] = np.nan
-        return result
+        return
 
     # Initialize running sums
     sx = 0.0
@@ -161,25 +175,22 @@ def rolling_cov_online(x: np.ndarray, y: np.ndarray, d: int) -> np.ndarray:
         else:
             result[i] = (sxy - sx * sy / d) / d
 
-    return result
-
 
 @njit(cache=True)
 def rolling_regression_online(
-    y: np.ndarray, x: np.ndarray, d: int, rettype: int
-) -> np.ndarray:
+    y: np.ndarray, x: np.ndarray, result: np.ndarray, d: int, rettype: int,
+) -> None:
     """O(n) rolling OLS regression using online algorithm.
 
     rettype: 0=residual, 1=beta, 2=alpha, 3=predicted, 4=corr, 5=r2
     Tracks NaN count in window to handle NaN propagation correctly.
     """
     n = len(y)
-    result = np.empty(n, dtype=np.float64)
     result[:d-1] = np.nan
 
     if n < d:
         result[:] = np.nan
-        return result
+        return
 
     # Running sums
     sx = 0.0
@@ -241,8 +252,6 @@ def rolling_regression_online(
             result[i] = _compute_regression_result(
                 sx, sy, sxy, sx2, sy2, d, new_x, new_y, rettype
             )
-
-    return result
 
 
 @njit(cache=True)
@@ -313,8 +322,8 @@ def _compute_regression_result(
 
 @njit(cache=True)
 def rolling_regression_online_with_lag(
-    y: np.ndarray, x: np.ndarray, d: int, lag: int, rettype: int
-) -> np.ndarray:
+    y: np.ndarray, x: np.ndarray, result: np.ndarray, d: int, lag: int, rettype: int,
+) -> None:
     """O(n) rolling OLS regression with lag support.
 
     rettype: 0=residual, 1=beta, 2=alpha, 3=predicted, 4=corr, 5=r2,
@@ -322,7 +331,6 @@ def rolling_regression_online_with_lag(
     lag: shift x backward by lag positions (x[i] uses x[i-lag])
     """
     n = len(y)
-    result = np.empty(n, dtype=np.float64)
 
     # Need at least d + lag observations
     min_idx = d - 1 + lag
@@ -330,7 +338,7 @@ def rolling_regression_online_with_lag(
 
     if n <= min_idx:
         result[:] = np.nan
-        return result
+        return
 
     # Running sums
     sx = 0.0
@@ -406,8 +414,6 @@ def rolling_regression_online_with_lag(
             result[i] = _compute_regression_result(
                 sx, sy, sxy, sx2, sy2, d, new_x, new_y, rettype
             )
-
-    return result
 
 
 @njit(cache=True)
@@ -490,19 +496,18 @@ def rolling_std_online(x: np.ndarray, d: int) -> np.ndarray:
 
 
 @njit(cache=True)
-def rolling_decay_linear_online(x: np.ndarray, d: int) -> np.ndarray:
+def rolling_decay_linear_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
     """O(n) rolling weighted average with linear decay weights [1, 2, ..., d].
 
     Online update: wsum_new = wsum_old - sx_old + d * new_x
     Tracks NaN count in window to handle NaN propagation correctly.
     """
     n = len(x)
-    result = np.empty(n, dtype=np.float64)
     result[:d-1] = np.nan
 
     if n < d:
         result[:] = np.nan
-        return result
+        return
 
     weight_sum = d * (d + 1) / 2
 
@@ -555,11 +560,30 @@ def rolling_decay_linear_online(x: np.ndarray, d: int) -> np.ndarray:
         else:
             result[i] = wsum / weight_sum
 
-    return result
+
+@njit(cache=True)
+def rolling_decay_linear_dense(x: np.ndarray, result: np.ndarray, d: int) -> None:
+    """Weighted mean with the compensated float summation used by Python's sum."""
+    result[:d - 1] = np.nan
+    denominator = d * (d + 1) / 2
+    for i in range(d - 1, len(x)):
+        start = i - d + 1
+        total, correction = 0.0, 0.0
+        for j in range(d):
+            value = (j + 1) * x[start + j]
+            updated = total + value
+            if abs(total) >= abs(value):
+                correction += (total - updated) + value
+            else:
+                correction += (value - updated) + total
+            total = updated
+        if correction != 0 and np.isfinite(correction):
+            total += correction
+        result[i] = total / denominator
 
 
 @njit(cache=True)
-def rolling_product_online(x: np.ndarray, d: int) -> np.ndarray:
+def rolling_product_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
     """O(n) rolling product using log transform.
 
     Uses product = exp(sum(log(|x|))) with sign tracking.
@@ -567,10 +591,6 @@ def rolling_product_online(x: np.ndarray, d: int) -> np.ndarray:
     Partial windows allowed (min_samples=1).
     """
     n = len(x)
-    result = np.empty(n, dtype=np.float64)
-
-    if n == 0:
-        return result
 
     log_sum = 0.0
     neg_count = 0
@@ -639,33 +659,6 @@ def rolling_product_online(x: np.ndarray, d: int) -> np.ndarray:
             sign = -1.0 if (neg_count % 2 == 1) else 1.0
             result[i] = sign * np.exp(log_sum)
 
-    return result
-
-
-# Batch processing for multiple columns
-def process_columns_corr(
-    x_arrays: list[np.ndarray], y_arrays: list[np.ndarray], d: int
-) -> list[np.ndarray]:
-    """Process multiple column pairs for correlation."""
-    return [rolling_corr_online(x, y, d) for x, y in zip(x_arrays, y_arrays)]
-
-
-def process_columns_cov(
-    x_arrays: list[np.ndarray], y_arrays: list[np.ndarray], d: int
-) -> list[np.ndarray]:
-    """Process multiple column pairs for covariance."""
-    return [rolling_cov_online(x, y, d) for x, y in zip(x_arrays, y_arrays)]
-
-
-def process_columns_regression(
-    y_arrays: list[np.ndarray], x_arrays: list[np.ndarray], d: int, rettype: int
-) -> list[np.ndarray]:
-    """Process multiple column pairs for regression."""
-    return [
-        rolling_regression_online(y, x, d, rettype)
-        for y, x in zip(y_arrays, x_arrays)
-    ]
-
 
 @njit(cache=True)
 def norm_inv_cdf(p: float) -> float:
@@ -720,17 +713,13 @@ def norm_inv_cdf(p: float) -> float:
 
 
 @njit(cache=True)
-def rolling_quantile_gaussian(x: np.ndarray, d: int) -> np.ndarray:
+def rolling_quantile_gaussian(x: np.ndarray, result: np.ndarray, d: int) -> None:
     """Rolling quantile transform with Gaussian inverse CDF.
 
     Computes rolling rank then applies inverse normal CDF.
     Partial windows allowed. NaN current value propagates NaN.
     """
     n = len(x)
-    result = np.empty(n, dtype=np.float64)
-
-    if n == 0:
-        return result
 
     for i in range(n):
         current = x[i]
@@ -766,21 +755,15 @@ def rolling_quantile_gaussian(x: np.ndarray, d: int) -> np.ndarray:
             rank_pct = (count_less + 0.5) / valid_count
             result[i] = norm_inv_cdf(rank_pct)
 
-    return result
-
 
 @njit(cache=True)
-def rolling_quantile_uniform(x: np.ndarray, d: int) -> np.ndarray:
+def rolling_quantile_uniform(x: np.ndarray, result: np.ndarray, d: int) -> None:
     """Rolling quantile transform with uniform distribution (scaled to [-1, 1]).
 
     Computes rolling rank then scales to [-1, 1] range.
     Partial windows allowed. NaN current value propagates NaN.
     """
     n = len(x)
-    result = np.empty(n, dtype=np.float64)
-
-    if n == 0:
-        return result
 
     for i in range(n):
         current = x[i]
@@ -816,171 +799,58 @@ def rolling_quantile_uniform(x: np.ndarray, d: int) -> np.ndarray:
             # Scale to [-1, 1]: rank_pct * 2 - 1
             result[i] = rank_pct * 2.0 - 1.0
 
-    return result
-
 
 @njit(cache=True)
-def rolling_arg_max(x: np.ndarray, d: int) -> np.ndarray:
-    """O(n*d) rolling argmax - days since max in window.
-
-    For each position i, scan window [i-d+1, i] and find index of max value.
-    Returns i - max_idx (0 = current is max, d-1 = oldest was max).
-    If current is NaN, returns NaN. NaN values in window are skipped.
-    First d-1 values are NaN (window not complete).
-    """
+def rolling_arg_extreme(x: np.ndarray, result: np.ndarray, d: int, largest: bool) -> None:
+    """Maintain a monotonic queue of still-eligible extrema, preferring the newest tie."""
     n = len(x)
-    result = np.empty(n, dtype=np.float64)
-    result[:d-1] = np.nan
-
-    if n < d:
-        result[:] = np.nan
-        return result
-
-    for i in range(d - 1, n):
-        current = x[i]
-
-        # If current value is NaN, result is NaN
-        if np.isnan(current):
-            result[i] = np.nan
-            continue
-
-        # Define window bounds: [i-d+1, i]
-        start = i - d + 1
-
-        # Find max value and its index (closest to current if ties)
-        max_val = -np.inf
-        max_idx = -1
-
-        for j in range(start, i + 1):
-            val = x[j]
-            if not np.isnan(val):
-                # Use >= to prefer more recent (higher j) in case of ties
-                if val >= max_val:
-                    max_val = val
-                    max_idx = j
-
-        # If no valid values found, return NaN
-        if max_idx == -1:
-            result[i] = np.nan
-        else:
-            # Days since max: i - max_idx
-            # 0 = current is max, d-1 = oldest was max
-            result[i] = float(i - max_idx)
-
-    return result
-
-
-@njit(cache=True)
-def rolling_arg_min(x: np.ndarray, d: int) -> np.ndarray:
-    """O(n*d) rolling argmin - days since min in window.
-
-    For each position i, scan window [i-d+1, i] and find index of min value.
-    Returns i - min_idx (0 = current is min, d-1 = oldest was min).
-    If current is NaN, returns NaN. NaN values in window are skipped.
-    First d-1 values are NaN (window not complete).
-    """
-    n = len(x)
-    result = np.empty(n, dtype=np.float64)
-    result[:d-1] = np.nan
-
-    if n < d:
-        result[:] = np.nan
-        return result
-
-    for i in range(d - 1, n):
-        current = x[i]
-
-        # If current value is NaN, result is NaN
-        if np.isnan(current):
-            result[i] = np.nan
-            continue
-
-        # Define window bounds: [i-d+1, i]
-        start = i - d + 1
-
-        # Find min value and its index (closest to current if ties)
-        min_val = np.inf
-        min_idx = -1
-
-        for j in range(start, i + 1):
-            val = x[j]
-            if not np.isnan(val):
-                # Use <= to prefer more recent (higher j) in case of ties
-                if val <= min_val:
-                    min_val = val
-                    min_idx = j
-
-        # If no valid values found, return NaN
-        if min_idx == -1:
-            result[i] = np.nan
-        else:
-            # Days since min: i - min_idx
-            # 0 = current is min, d-1 = oldest was min
-            result[i] = float(i - min_idx)
-
-    return result
-
-
-@njit(cache=True)
-def rolling_last_diff(x: np.ndarray, d: int) -> np.ndarray:
-    """O(n*d) find last different value in rolling window.
-
-    For each position i, scan backwards from i-1 to find first value != x[i].
-    Window bounds: [max(0, i-d+1), i-1] (excludes current position).
-
-    Args:
-        x: Input array of float64 values
-        d: Window size (looks back up to d-1 positions)
-
-    Returns:
-        Array where each element is the last different value within the window,
-        or NaN if current is NaN or no different value found.
-    """
-    n = len(x)
-    result = np.empty(n, dtype=np.float64)
-
-    if n == 0:
-        return result
-
+    result[:d - 1] = np.nan
+    if d > n:
+        return
+    queue = np.empty(n, dtype=np.intp)
+    first, stop = 0, 0
     for i in range(n):
+        if first < stop and queue[first] <= i - d:
+            first += 1
         current = x[i]
-
-        # If current value is NaN, result is NaN
         if np.isnan(current):
             result[i] = np.nan
             continue
-
-        # Define window bounds: [max(0, i-d+1), i-1]
-        # We look back at most d-1 positions (since current is at position i)
-        start = max(0, i - d + 1)
-
-        # Scan backwards from i-1 to find first different value
-        found = False
-        for j in range(i - 1, start - 1, -1):
-            val = x[j]
-            if not np.isnan(val) and val != current:
-                result[i] = val
-                found = True
+        while first < stop:
+            previous = x[queue[stop - 1]]
+            if (largest and previous > current) or (not largest and previous < current):
                 break
-
-        if not found:
-            result[i] = np.nan
-
-    return result
+            stop -= 1
+        queue[stop] = i
+        stop += 1
+        if i >= d - 1:
+            result[i] = i - queue[first]
 
 
 @njit(cache=True)
-def rolling_rank(x: np.ndarray, d: int, constant: float) -> np.ndarray:
-    """O(n*d) rolling rank scaled to [constant, 1+constant].
+def rolling_last_diff(x: np.ndarray, result: np.ndarray, d: int) -> None:
+    """Keep the last valid value from before the current run of equal values."""
+    last, different = -1, -1
+    for i in range(len(x)):
+        current = x[i]
+        result[i] = np.nan
+        if np.isnan(current):
+            continue
+        if last >= 0 and x[last] != current:
+            different = last
+        last = i
+        if different >= 0 and i - different < d:
+            result[i] = x[different]
+
+
+@njit(cache=True)
+def rolling_rank(x: np.ndarray, result: np.ndarray, d: int, constant: float) -> None:
+    """Rolling rank scaled to [constant, 1+constant].
 
     Counts values less than current within the window.
     Partial windows allowed (min_samples=1). NaN current value propagates NaN.
     """
     n = len(x)
-    result = np.empty(n, dtype=np.float64)
-
-    if n == 0:
-        return result
 
     for i in range(n):
         current = x[i]
@@ -1012,7 +882,119 @@ def rolling_rank(x: np.ndarray, d: int, constant: float) -> np.ndarray:
         else:
             result[i] = constant + count_less / (valid_count - 1)
 
-    return result
+
+@njit(cache=True)
+def _rank_codes(x: np.ndarray) -> tuple[np.ndarray, int]:
+    """Assign one-based sorted value codes, reserving zero for NaN."""
+    codes = np.empty(len(x), dtype=np.intp)
+    count, previous = 0, np.nan
+    for i in np.argsort(x):
+        value = x[i]
+        if np.isnan(value):
+            codes[i] = 0
+        else:
+            if value != previous:
+                count += 1
+                previous = value
+            codes[i] = count
+    return codes, count
+
+
+@njit(cache=True, inline="always")
+def _update_rank_counts(tree: np.ndarray, pos: int, change: int) -> None:
+    while pos < len(tree):
+        tree[pos] += change
+        pos += pos & -pos
+
+
+@njit(cache=True)
+def _rolling_rank_indexed(x: np.ndarray, result: np.ndarray, d: int, constant: float) -> None:
+    """Use a Fenwick tree to count strictly smaller values in O(log n) per session."""
+    codes, distinct = _rank_codes(x)
+    tree = np.zeros(distinct + 1, dtype=np.intp)
+    valid = 0
+    for i in range(len(codes)):
+        if i >= d and codes[i - d]:
+            _update_rank_counts(tree, codes[i - d], -1)
+            valid -= 1
+        code = codes[i]
+        if code == 0:
+            result[i] = np.nan
+            continue
+        _update_rank_counts(tree, code, 1)
+        valid += 1
+        less = 0
+        pos = code - 1
+        while pos:
+            less += tree[pos]
+            pos -= pos & -pos
+        result[i] = constant + (less / (valid - 1) if valid > 1 else 0.5)
+
+
+# Keep the operation fixed at each entry point so workers reuse the on-disk compiled code.
+@njit(cache=True, parallel=True, nogil=True)
+def product_columns(values, d):
+    return _rolling_columns(values, rolling_product_online, (d,))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def arg_extreme_columns(values, d, largest):
+    return _rolling_columns(values, rolling_arg_extreme, (d, largest))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def last_diff_columns(values, d):
+    return _rolling_columns(values, rolling_last_diff, (d,))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def decay_columns(values, d):
+    return _rolling_columns(values, rolling_decay_linear_online, (d,))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def dense_decay_columns(values, d):
+    return _rolling_columns(values, rolling_decay_linear_dense, (d,))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def rank_columns(values, d, constant):
+    return _rolling_columns(values, rolling_rank, (d, constant))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def indexed_rank_columns(values, d, constant):
+    return _rolling_columns(values, _rolling_rank_indexed, (d, constant))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def corr_columns(x, y, d):
+    return _rolling_pairs(x, y, rolling_corr_online, (d,))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def covariance_columns(x, y, d):
+    return _rolling_pairs(x, y, rolling_cov_online, (d,))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def gaussian_quantile_columns(values, d):
+    return _rolling_columns(values, rolling_quantile_gaussian, (d,))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def uniform_quantile_columns(values, d):
+    return _rolling_columns(values, rolling_quantile_uniform, (d,))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def regression_columns(y, x, d, rettype):
+    return _rolling_pairs(y, x, rolling_regression_online, (d, rettype))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def lagged_regression_columns(y, x, d, lag, rettype):
+    return _rolling_pairs(y, x, rolling_regression_online_with_lag, (d, lag, rettype))
 
 
 @njit(cache=True)

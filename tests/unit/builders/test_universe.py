@@ -105,6 +105,19 @@ def test_daily_rebalance_reranks_each_session():
     assert members(u, D(2015, 2, 3)) == {2}
 
 
+def test_daily_adv_ranks_sparse_securities_using_older_observations():
+    rebalance = D(2015, 3, 9)
+    missed = D(2015, 3, 6)
+    p = panel({1: (10.0, 1), 2: (10.0, 1), 3: (20.0, 1)}, last={3: missed}).filter(
+        (pl.col("sec_id") != 1) | (pl.col("date") != missed)
+    )
+    rule = UniverseRule(lookback=2, rebalance="daily")
+    u = build_universes(p, CAL, sizes=(1,), rule=rule)[1]
+    selected = u.filter(pl.col("date") == rebalance)
+    assert selected["sec_id"].to_list() == [1]  # The older observation ties with security 2.
+    assert selected["available_at"].to_list() == [dt.datetime(2015, 3, 9, 4, tzinfo=dt.timezone.utc)]
+
+
 def test_size_liquidity_uses_both_prior_inputs_and_breaks_ties_by_sec_id():
     shock = D(2015, 2, 2)
     next_session = D(2015, 2, 3)
@@ -219,6 +232,22 @@ def test_size_liquidity_does_not_use_future_rows_to_keep_securities_active():
     before_future = p.filter(pl.col("date") <= gap)
     prefix = build_universes(before_future, CAL[:CAL.index(gap) + 1], sizes=(1,), rule=rule)[1]
     assert prefix.equals(u.filter(pl.col("date") <= gap))
+
+
+def test_size_liquidity_buffer_resets_after_sessions_without_candidates():
+    gap = D(2015, 2, 2)
+    p = panel({1: (1.0, 1), 2: (1.0, 1), 3: (1.0, 1)}).filter(pl.col("date") != gap).with_columns(
+        pl.when(pl.col("sec_id") == 3).then(1.0)
+        .when((pl.col("date") < gap) == (pl.col("sec_id") == 1)).then(3.0)
+        .otherwise(2.0).alias("cap")
+    )
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily", stay_in_buffer=0.5)
+    out = build_universes(p, CAL, sizes=(1, 2), rule=rule)
+    assert members(out[1], D(2015, 1, 30)) == {1}
+    assert members(out[1], gap) == set()
+    assert members(out[1], D(2015, 2, 3)) == set()
+    assert members(out[1], D(2015, 2, 4)) == {2}
+    assert members(out[2], D(2015, 2, 4)) == {1, 2}
 
 
 @pytest.mark.parametrize("local_only", [False, True])

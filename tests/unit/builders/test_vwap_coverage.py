@@ -28,7 +28,8 @@ def _panel(root, rows, year=2024):
 
 
 def _feature(root, dates, **values):
-    _write(root, "features/vwap", pl.DataFrame({"date": dates, **values}, schema_overrides=dict.fromkeys(values, pl.Float64)))
+    schema = {"date": pl.Date, **dict.fromkeys(values, pl.Float64)}
+    _write(root, "features/vwap", pl.DataFrame({"date": dates, **values}, schema_overrides=schema))
 
 
 def _checks(root, years=None):
@@ -108,3 +109,76 @@ def test_missing_feature_axes_fail_even_if_expected_value_is_null(tmp_path, date
     parity = _checks(tmp_path)["vwap:2024:pv1"]
     assert parity.status == "FAIL"
     assert f"{3 - len(dates)} missing feature cells" in parity.detail
+
+
+def test_rotating_members_compare_cells_by_both_axes(tmp_path):
+    outside = date(2024, 1, 4)
+    _members(tmp_path, [(NEXT_DAY, 4), (DAY, 3), (NEXT_DAY, 2), (DAY, 1), (DAY, 2), (NEXT_DAY, 1)])
+    _panel(tmp_path, [
+        (DAY, 1, 10, 100, float("nan"), None),
+        (DAY, 2, 10, 100, None, None),
+        (NEXT_DAY, 1, 10, 100, 11, 12),
+        (NEXT_DAY, 2, 10, 100, float("inf"), None),
+        (NEXT_DAY, 4, 10, 100, float("-inf"), None),
+    ])
+    _feature(tmp_path, [NEXT_DAY, outside, DAY, outside], **{
+        "4": [float("-inf"), 17, 18, 19],
+        "2": [float("inf"), 13, None, 14],
+        "1": [11, 15, float("nan"), 16],
+        "3": [21, 22, None, 23],
+    })
+
+    checks = _checks(tmp_path)
+    assert all(check.status == "PASS" for check in checks.values())
+    assert "panel 1/5 (20.00%) and pv1 1/5 (20.00%)" in checks["vwap:2024:coverage"].detail
+    assert checks["vwap:2024:pv1"].detail == (
+        "0/6 TOP3000 rows differ between pv1 vwap and panel vwap_rth, "
+        "including 0 missing feature cells for existing panel rows."
+    )
+
+
+@pytest.mark.parametrize("repeat", ["membership", "panel", "feature"])
+def test_repeated_keys_fail_partition_validation(tmp_path, repeat):
+    members = [(DAY, 1), (NEXT_DAY, 2)]
+    outside = (NEXT_DAY, 3, 10, 100, 11, 12)
+    panel = [(DAY, 1, 10, 100, 11, 12), outside]
+    feature_dates = [DAY, NEXT_DAY]
+    if repeat == "membership":
+        members.append(members[0])
+    elif repeat == "panel":
+        panel.append(outside)
+    else:
+        feature_dates.append(NEXT_DAY)
+    _members(tmp_path, members)
+    _panel(tmp_path, panel)
+    _feature(tmp_path, feature_dates, **{"1": [11] * len(feature_dates)})
+
+    checks = _checks(tmp_path)
+    assert list(checks) == ["vwap:2024:partitions"]
+    assert checks["vwap:2024:partitions"].status == "FAIL"
+    assert checks["vwap:2024:partitions"].detail == (
+        "Unable to audit local partitions: join keys did not fulfill 1:1 validation"
+    )
+
+
+@pytest.mark.parametrize("dates, sec_id", [([DAY], "2"), ([NEXT_DAY], "1"), ([], "1")])
+def test_no_overlapping_feature_columns_or_dates(tmp_path, dates, sec_id):
+    _members(tmp_path, [(DAY, 1)])
+    _panel(tmp_path, [(DAY, 1, 10, 100, None, None)])
+    _feature(tmp_path, dates, **{sec_id: [None] * len(dates)})
+
+    parity = _checks(tmp_path)["vwap:2024:pv1"]
+    assert parity.status == "FAIL"
+    assert "including 1 missing feature cells" in parity.detail
+
+
+def test_incompatible_security_key_type_fails_partition_validation(tmp_path):
+    _write(tmp_path, "universe/top3000", pl.DataFrame({"date": [DAY], "sec_id": ["1"]}))
+    panel = pl.DataFrame([(DAY, 1, 10, 100, 11, 12)], schema=PANEL_SCHEMA, orient="row")
+    _write(tmp_path, "panel/equity_daily", panel.cast({"sec_id": pl.String}))
+    _feature(tmp_path, [DAY], **{"1": [11]})
+
+    checks = _checks(tmp_path)
+    assert list(checks) == ["vwap:2024:partitions"]
+    assert checks["vwap:2024:partitions"].status == "FAIL"
+    assert "datatypes of join keys don't match" in checks["vwap:2024:partitions"].detail
