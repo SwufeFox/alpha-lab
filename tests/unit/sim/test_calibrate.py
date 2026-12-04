@@ -1,5 +1,6 @@
 """Calibration against BRAIN: acceptance thresholds, the grid, evaluation on a synthetic store, outputs."""
 
+import hashlib
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from alphalab.build.universe import UniverseRule
 from alphalab.sim import calibrate
 from alphalab.sim.calibrate import (AlphaFit, accept, conv_key, evaluate, finish, grid, load_brain,
                                     load_checkpoint, rank)
+from alphalab.sim.calibration_evidence import CalibrationEvidenceError, require_accepted_calibration
 from alphalab.sim.engine import simulate
 from alphalab.sim.metrics import metrics, yearly
 from alphalab.sim.settings import Conventions, SimSettings
@@ -242,6 +244,77 @@ def test_finish_writes_report_and_conventions(tmp_path, dry_run):
     assert ("dry run" in text) == dry_run and "1 s" in text
     assert "| pnl_lag | price_adjustment | vwap_source | truncation_mode | rebalance | pasteurize_inputs |" in text
     assert "| 1 | 0 | raw | rth | clip_rescale_iter | monthly | True | 0.750 | 0.600 | 3 |" in text  # best first
+
+
+def test_full_finish_receipt_tracks_report_and_actual_verdict(tmp_path):
+    lake = FakeLake(tmp_path / "lake")
+    root = lake.local_path("alphalab")
+    key = f"{calibrate.REPORT_PREFIX}2026-07-01.md"
+    report = lake.local_path(key)
+    receipt = report.with_name("acceptance.json")
+    conv = Conventions(universe_rule=UniverseRule(eligible_subtypes=frozenset(("COM", "ADR"))))
+    options = dict(dry_run=False, conventions_path=tmp_path / "sim_conventions.yaml", client=lake,
+                   report_key=key, meta={})
+
+    with pytest.raises(CalibrationEvidenceError, match="missing"):
+        require_accepted_calibration(root, conv)
+
+    assert finish([(conv, BASE)], _brain_stub(), **options) == 0
+    report_bytes = report.read_bytes()
+    identity = hashlib.sha256(report_bytes).hexdigest()
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    assert (data["accepted"], data["report"], data["report_sha256"]) == (True, report.name, identity)
+    assert lake.puts == [(report, key)]
+
+    from_yaml = Conventions.load(options["conventions_path"])
+    assert require_accepted_calibration(root, from_yaml) == identity
+    for other in (replace(conv, pnl_lag=0), replace(conv, universe_rule=UniverseRule())):
+        with pytest.raises(CalibrationEvidenceError, match="different simulation conventions"):
+            require_accepted_calibration(root, other)
+
+    report.write_bytes(report_bytes + b"\nchanged")
+    with pytest.raises(CalibrationEvidenceError, match="stale.*changed"):
+        require_accepted_calibration(root, conv)
+    report.unlink()
+    with pytest.raises(CalibrationEvidenceError, match="stale.*unavailable"):
+        require_accepted_calibration(root, conv)
+
+    assert finish([(conv, _with("C", pnl_corr=0.69))], _brain_stub(), **options) == 1
+    assert json.loads(receipt.read_text(encoding="utf-8"))["accepted"] is False
+    with pytest.raises(CalibrationEvidenceError, match="failed acceptance"):
+        require_accepted_calibration(root, conv)
+
+
+@pytest.mark.parametrize(("grid_size", "dry_run"), [("full", True), ("smoke", False), ("smoke", True)])
+def test_dry_and_smoke_finish_do_not_record_receipts(tmp_path, grid_size, dry_run):
+    lake = FakeLake(tmp_path / "lake")
+    root = lake.local_path("alphalab")
+    conv = Conventions()
+    conventions_path = tmp_path / "sim_conventions.yaml"
+    prefix = "alphalab/reports/calibration/"
+    key = f"{prefix}2026-07-01-{'smoke' if grid_size == 'smoke' else 'dry-run'}.md"
+
+    assert finish([(conv, BASE)], _brain_stub(), dry_run=dry_run, conventions_path=conventions_path, client=lake,
+                  report_key=key, meta={}, grid_size=grid_size) == 0
+    assert lake.puts == [(lake.local_path(key), key)]
+    with pytest.raises(CalibrationEvidenceError, match="missing"):
+        require_accepted_calibration(root, conv)
+
+    assert finish([(conv, BASE)], _brain_stub(), dry_run=False, conventions_path=conventions_path, client=lake,
+                  report_key=f"{prefix}2026-07-01.md", meta={}) == 0
+    identity = require_accepted_calibration(root, conv)
+    assert finish([(conv, _with("C", pnl_corr=0.69))], _brain_stub(), dry_run=dry_run,
+                  conventions_path=conventions_path, client=lake, report_key=key, meta={}, grid_size=grid_size) == 1
+    assert require_accepted_calibration(root, conv) == identity
+
+
+@pytest.mark.parametrize("contents", ["{", "[]", '{"version": true, "accepted": true}'])
+def test_invalid_calibration_receipt_is_rejected(tmp_path, contents):
+    path = tmp_path / "reports" / "calibration" / "acceptance.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(contents, encoding="utf-8")
+    with pytest.raises(CalibrationEvidenceError, match="invalid"):
+        require_accepted_calibration(tmp_path, Conventions())
 
 
 # --- local-only checks: BRAIN calibration files and the lake mirror ---

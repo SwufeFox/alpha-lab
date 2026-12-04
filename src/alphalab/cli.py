@@ -16,6 +16,7 @@ Commands:
     alab pool add|today|show|record  Private factor pool: evaluate and admit, daily BRAIN-UI export, inspect, record feedback
     alab sim calibrate         Grid-search simulator conventions against BRAIN ([--grid-size smoke] [--dry-run] [--resume]); exit 1 on FAIL
     alab sim alpha101           Simulate the 101 Formulaic Alphas, write/upload alphalab/reports/alpha101_baseline_<date>.parquet ([--smoke]); exit 1 unless all run and trade
+    alab sim repair-report     Show local repair rule success rates for the accepted calibration
     alab serve                 Run the local alpha dashboard on loopback
 """
 
@@ -250,6 +251,28 @@ def _cmd_sim_alpha101(args) -> int:
     return run(smoke=args.smoke)
 
 
+def _cmd_sim_repair_report(args) -> int:
+    from alphalab.brain.repair.journal import RepairJournal
+    from alphalab.sim.calibration_evidence import require_accepted_calibration
+    from alphalab.sim.settings import Conventions
+
+    try:
+        root = _get_local_storage_path() / "lake" / "alphalab"
+        calibration_id = require_accepted_calibration(root, Conventions.load())
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    counts = (RepairJournal(root).rule_counts(calibration_id)
+              if (root / RepairJournal.RELATIVE_PATH).is_file() else {})
+    if not counts:
+        print("No measured repairs for this calibration.")
+        return 0
+    print("Rule\tSuccesses\tTrials\tSuccess rate")
+    for rule, (successes, trials) in sorted(counts.items()):
+        print(f"{rule}\t{successes}\t{trials}\t{successes / trials:.1%}")
+    return 0
+
+
 def _pool_cli():
     from alphalab.brain.pool import cli as pool_cli
 
@@ -326,6 +349,7 @@ SUBCOMMANDS = {
     "sim": {
         "calibrate": ("Grid-search simulator conventions against BRAIN", _cmd_sim_calibrate, _configure_sim_calibrate),
         "alpha101": ("Baseline simulation of the 101 Formulaic Alphas", _cmd_sim_alpha101, _configure_sim_alpha101),
+        "repair-report": ("Show local repair success rates for the accepted calibration", _cmd_sim_repair_report),
     },
     "pool": {
         "add": ("Evaluate an expression BRAIN-style and admit it to the factor pool", _cmd_pool_add,

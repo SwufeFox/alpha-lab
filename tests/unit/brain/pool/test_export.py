@@ -10,6 +10,7 @@ import pytest
 from alphalab.brain.checks import CheckLine, CheckReport
 from alphalab.brain.pool import export
 from alphalab.brain.pool.registry import Pool
+from alphalab.brain.repair.journal import RepairJournal
 from alphalab.sim.metrics import Metrics
 from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
@@ -30,9 +31,9 @@ def _pnl(seed: int, n: int = 300) -> pl.DataFrame:
                          "pnl": rng.normal(size=n).tolist()})
 
 
-def _add(pool: Pool, expr: str, sharpe=2.0, fitness=1.5, trials=1, status="pooled", seed=1) -> str:
+def _add(pool: Pool, expr: str, sharpe=2.0, fitness=1.5, trials=1, status="pooled", seed=1, card_id=None) -> str:
     rep = CheckReport([CheckLine("sharpe", True, sharpe, 1.58, "ok")], True, "")
-    pid = pool.add_candidate(expr, SimSettings(), "why", ["close"], None, _pnl(seed), _pnl(seed + 100),
+    pid = pool.add_candidate(expr, SimSettings(), "why", ["close"], card_id, _pnl(seed), _pnl(seed + 100),
                              _m(sharpe, fitness), _m(1.0), rep, trials)
     for s in _PATH[status]:
         pool.set_status(pid, s)
@@ -58,6 +59,19 @@ def test_today_ranks_ties_and_filters(tmp_path):
     assert [e.pool_id for e in export.today(pool, 10)] == [hi, tie1, tie2, lo]
     assert [e.pool_id for e in export.today(pool, 2)] == [hi, tie1]
     assert all(e.status == "pooled" for e in export.today(pool))  # today() itself does not mark; the CLI does
+
+def test_today_penalizes_recent_repairs_on_existing_pool_entries(tmp_path):
+    pool = Pool(tmp_path / "pool")
+    repaired = _add(pool, "close", sharpe=2.04, card_id="card")
+    other = _add(pool, "open", sharpe=2.0)
+    assert [entry.pool_id for entry in export.today(pool)] == [repaired, other]
+    journal = RepairJournal(tmp_path)
+    journal.record_evaluation("card", "base", budget=4)
+    for i in range(3):
+        journal.begin_repair("card", str(i), budget=4, max_repairs=3, calibration_id="test",
+                             context_key="state", rule_id="increase_decay", details={})
+    ranked = export.today(pool)
+    assert [(entry.pool_id, entry.trial_count) for entry in ranked] == [(other, 1), (repaired, 4)]
 
 
 def test_today_penalizes_correlation_with_submitted(tmp_path):

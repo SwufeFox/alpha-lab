@@ -17,6 +17,7 @@ uv run alab [OPTIONS]
 | `--top-3000` | Download monthly top 3000 universe snapshots |
 | `--features` | Build feature wide tables from raw data |
 | `--translate EXPR` | Print a local expression in BRAIN FASTEXPR |
+| `sim repair-report` | Print private local repair success rates after full simulator calibration passes |
 
 ## Options
 

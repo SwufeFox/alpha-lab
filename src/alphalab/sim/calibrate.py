@@ -17,8 +17,9 @@ the simulator through ``FeatureStore.with_universes`` (the default monthly rule 
 Ranking (``rank``): median ``pnl_corr`` over evaluable alphas with |BRAIN Sharpe| >= 0.5 (a nan correlation counts
 as -1); ties keep grid order. Acceptance (``accept``, spec §6.2) on the best combination; ``finish`` writes it to
 ``configs/sim_conventions.yaml`` (not with ``--dry-run``) and a report to the mirror + S3
-``alphalab/reports/calibration/<date>.md`` (``<date>-smoke.md`` for the smoke grid). The report carries BRAIN
-numbers and is never committed.
+``alphalab/reports/calibration/<date>.md`` (``<date>-smoke.md`` for the smoke grid and ``<date>-dry-run.md``
+for a full dry run). The report carries BRAIN numbers and is never committed. A non-dry full run records
+its verdict in a local ``acceptance.json`` next to the report.
 
 Parallel run: one task = one convention × a share of the alphas, in a ``spawn`` process pool; the universes are
 built first in a short-lived process. Each worker keeps one FeatureStore (year cache plus one view's window caches):
@@ -54,6 +55,7 @@ import polars as pl
 
 from alphalab.build.universe import UniverseRule, build_universes
 from alphalab.lake.client import clear_etag
+from alphalab.sim.calibration_evidence import conventions_json, write_calibration_receipt
 from alphalab.sim.engine import WARMUP_SESSIONS, simulate
 from alphalab.sim.expr import referenced_fields
 from alphalab.sim.metrics import metrics, yearly
@@ -381,9 +383,12 @@ def render_report(ranked: list[tuple[Conventions, list[AlphaFit], float]], brain
 
 
 def finish(results: list[tuple[Conventions, list[AlphaFit]]], brain: dict[str, BrainAlpha], *, dry_run: bool,
-           conventions_path: Path, client, report_key: str, meta: dict[str, str]) -> int:
-    """Rank, accept the best, write its conventions (unless ``dry_run``) and the report (mirror path, then
-    ``put_file`` to ``report_key``). Returns the exit code: 0 when acceptance passes, else 1."""
+           conventions_path: Path, client, report_key: str, meta: dict[str, str],
+           grid_size: Literal["full", "smoke"] = "full") -> int:
+    """Rank, accept the best, write its conventions (unless ``dry_run``) and report (mirror then upload).
+
+    A non-dry full run also records the local acceptance receipt. Exit code: 0 when acceptance passes, else 1.
+    """
     sharpes = {k: v.sharpe for k, v in brain.items()}
     ranked = rank(results, sharpes)
     best, fits, _ = ranked[0]
@@ -396,8 +401,11 @@ def finish(results: list[tuple[Conventions, list[AlphaFit]]], brain: dict[str, B
     path = Path(client.local_path(report_key))
     path.parent.mkdir(parents=True, exist_ok=True)
     clear_etag(path)
-    path.write_text(render_report(ranked, brain, best_yaml, dry_run=dry_run, conventions_path=conventions_path,
-                                  meta=meta), encoding="utf-8")
+    report = render_report(ranked, brain, best_yaml, dry_run=dry_run, conventions_path=conventions_path, meta=meta)
+    report_bytes = report.replace("\n", os.linesep).encode("utf-8")
+    path.write_bytes(report_bytes)
+    if not dry_run and grid_size == "full":
+        write_calibration_receipt(path, hashlib.sha256(report_bytes).hexdigest(), best, accepted=ok)
     client.put_file(path, report_key)
     return 0 if ok else 1
 
@@ -485,9 +493,7 @@ def default_workers() -> int:
 
 def conv_key(c: Conventions) -> str:
     """Stable id of a Conventions value (sha1 of its sorted JSON; equal values give equal keys in any process)."""
-    d = asdict(c)
-    d["universe_rule"]["eligible_subtypes"] = sorted(c.universe_rule.eligible_subtypes)
-    return hashlib.sha1(json.dumps(d, sort_keys=True).encode()).hexdigest()[:16]
+    return hashlib.sha1(conventions_json(c)).hexdigest()[:16]
 
 
 def open_run_file(run_dir: Path, grid_size: str, resume: bool) -> Path:
@@ -650,10 +656,10 @@ def run(grid_size: Literal["full", "smoke"] = "full", dry_run: bool = False, wor
             "/".join(f"{sum(v[k] for v in peaks.values()) + parent[k]:.0f}" for k in (0, 1)),
         "git commit": _git_commit(),
     }
-    suffix = "" if grid_size == "full" else f"-{grid_size}"
+    suffix = f"-{grid_size}" if grid_size != "full" else "-dry-run" if dry_run else ""
     key = f"{REPORT_PREFIX}{date.today().isoformat()}{suffix}.md"
     code = finish(results, brain, dry_run=dry_run, conventions_path=Path(conventions_path), client=client,
-                  report_key=key, meta=meta)
+                  report_key=key, meta=meta, grid_size=grid_size)
     print(f"{'PASS' if code == 0 else 'FAIL'}; report {client.local_path(key)} (uploaded to {key}); "
           f"{'dry run: conventions not written' if dry_run else f'conventions written to {conventions_path}'}; "
           f"{elapsed:.0f} s")

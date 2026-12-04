@@ -147,6 +147,7 @@ activemq-data/
 
 # Local data
 /data/
+**/lake/alphalab/search/trials/
 
 # SageMath parsed files
 *.sage.py

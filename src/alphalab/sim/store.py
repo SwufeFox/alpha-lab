@@ -93,6 +93,13 @@ class FeatureStore:
 
         return cls(LakeClient.from_env().local_path("alphalab"))
 
+    def as_of(self, end: date) -> FeatureStore:
+        """Use a calendar ending at ``end``, including for price and share adjustment anchors."""
+        view = self.with_universes({})
+        calendar = self._cal()
+        view._calendar = calendar[:np.searchsorted(calendar, _d64(end), side="right")]
+        return view
+
     def with_universes(self, universes: dict[str, pl.DataFrame]) -> FeatureStore:
         """A view of this store whose universes ``universes`` (name -> long ``date``, ``sec_id`` membership) are
         served from memory instead of ``universe/`` files; other names still come from files.

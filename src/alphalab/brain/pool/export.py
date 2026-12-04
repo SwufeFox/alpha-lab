@@ -39,8 +39,17 @@ def max_corr_to_submitted(pool: Pool, e: PoolEntry) -> float | None:
 
 
 def today(pool: Pool, n: int = 5) -> list[PoolEntry]:
-    """Top ``n`` ``pooled`` entries by score (ties by pool_id)."""
-    ranked = [(score(e, max_corr_to_submitted(pool, e)), e) for e in pool.members({"pooled"})]
+    """Top ``n`` pooled entries, using live trial counts for cards with a repair journal."""
+    from alphalab.brain.repair.journal import RepairJournal
+
+    entries = pool.members({"pooled"})
+    cards = {e.card_id for e in entries if e.card_id is not None}
+    lake_root = pool.root.parent
+    if cards and (lake_root / RepairJournal.RELATIVE_PATH).is_file():
+        journal = RepairJournal(lake_root)
+        totals = {card_id: journal.usage(card_id)[0] for card_id in cards}
+        entries = [replace(e, trial_count=max(e.trial_count, totals.get(e.card_id, 0))) for e in entries]
+    ranked = [(score(e, max_corr_to_submitted(pool, e)), e) for e in entries]
     ranked.sort(key=lambda t: (-t[0], t[1].pool_id))
     return [e for _, e in ranked[:n]]
 

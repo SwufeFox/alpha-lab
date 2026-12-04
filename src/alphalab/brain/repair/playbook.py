@@ -155,11 +155,12 @@ class RepairPlaybook:
 
     def propose(self, expression: str, settings: SimSettings, context: RepairContext,
                 validation_panel: dict[str, pl.DataFrame], *,
-                capabilities: RepairCapabilities = RepairCapabilities()) -> RepairPlan:
+                capabilities: RepairCapabilities = RepairCapabilities(), limit_to_budget: bool = True) -> RepairPlan:
         """Propose one-edit children, each independently based on the same parent.
 
         The panel supplies the available fields and a small aligned example for actual DSL execution.
         Proposals consume no simulations. Charge every repair attempted against both budgets before a run.
+        Disable the proposal limit to rank all eligible edits before spending the remaining budget.
         """
         remaining = max(0, self.max_repair_trials_per_card - context.repairs_tried)
         if context.card_trials_remaining is not None:
@@ -209,7 +210,7 @@ class RepairPlaybook:
                 _validate(changed_settings, Conventions())
                 if (candidate, changed_settings) in seen:
                     raise Inapplicable("The edit is unchanged or duplicates a higher-priority repair")
-                if len(proposals) == remaining:
+                if limit_to_budget and len(proposals) == remaining:
                     raise Inapplicable("The remaining trial budget is filled by higher-priority proposals")
                 if candidate != parent_expression:
                     compute(prepare(candidate), **validation_panel)
