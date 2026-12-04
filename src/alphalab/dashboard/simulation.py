@@ -16,7 +16,7 @@ from alphalab.dsl import AlphaParseError
 from alphalab.sim.engine import SimResult, simulate
 from alphalab.sim.expr import prepare, referenced_fields
 from alphalab.sim.metrics import Metrics, yearly
-from alphalab.sim.settings import CONVENTIONS_PATH, Conventions, SimSettings
+from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import UNIVERSES, FeatureStore
 
 PREVIEW_INSTRUMENTS = 8
@@ -58,9 +58,7 @@ class DashboardSimulation:
     def __init__(self, storage_root: Path, conventions: Conventions | None = None):
         root = storage_root / "lake" / "alphalab"
         self.store = FeatureStore(root)
-        self.conventions = conventions
-        if self.conventions is None:
-            self.conventions = Conventions.load() if CONVENTIONS_PATH.is_file() else Conventions()
+        self.conventions = Conventions.load() if conventions is None else conventions
         self._lock = Lock()
         if not (root / "master" / "calendar.parquet").is_file():
             raise DashboardDataError(f"missing simulator calendar under {root / 'master'}; run alab build master")

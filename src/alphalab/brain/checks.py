@@ -25,8 +25,9 @@ import yaml
 
 from alphalab.sim.engine import SimResult
 from alphalab.sim.metrics import Metrics
+from alphalab.sim.settings import bundled_config
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "configs" / "brain_consultant_tests.yaml"
+DEFAULT_CONFIG = bundled_config("brain_consultant_tests.yaml")
 ANNUALIZATION = 250  # BRAIN (calibrated: sim/metrics.py)
 MSG_WEIGHT = "Max weight above 10%, or weight too concentrated or too few instruments assigned."
 MSG_CORR = "Reduce max correlation."

@@ -34,11 +34,12 @@ See the [API reference](docs/api/index.qmd) and the [expression guide](docs/guid
 - **79 operators** across time-series, cross-sectional, group, vector, arithmetic, logical, and transformational categories. See the [operator reference](docs/operators.qmd).
 - **68 data fields** including price and volume, fundamentals, derived ratios, and GICS classifications, stored as wide tables (date × security ID). See the [field reference](docs/fields.qmd).
 - **Zero latency** — data lives on disk, not across a wire. Expression evaluation runs in-process on Arrow columnar memory.
-- **Zero cost** — no API metering, no compute credits, no data transfer fees. All sources are free ([Alpaca](https://alpaca.markets/), [SEC EDGAR](https://www.sec.gov/edgar)).
-- **No platform limits** — unlimited simulations, no queue, no daily submission caps. Iterate as fast as your machine allows.
-- **Survivorship-bias-free** — 20,000+ securities tracked back to 1986, including delisted stocks, symbol changes, and mergers.
+- **Local simulations** — Run the simulator against your local copy of lake data without per-simulation API calls.
+- **Historical security master** — Tracks 20,000+ securities back to 1986, including delisted stocks, symbol changes, and mergers.
 
 Data is sourced from [Alpaca](https://alpaca.markets/) (daily OHLCV, 2017+), [SEC EDGAR](https://www.sec.gov/edgar) (fundamentals, 2009+), and a bundled security master derived from CRSP, SEC, Nasdaq, and yfinance (1986+). The [storage reference](docs/reference/storage.qmd) describes the local Parquet and Arrow layout.
+
+The market-data simulator uses a private lake mirror with CRSP prices, TAQ VWAP, and TOPN universes. The [backtest reference](docs/reference/backtest.qmd) describes how to run it.
 
 ## Quick Start
 

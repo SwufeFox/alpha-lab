@@ -29,6 +29,8 @@ jobs:
           cd "$RUNNER_TEMP"
           alphalab-wheel/bin/alab --translate 'rank(revenue / assets)'
           alphalab-wheel/bin/python -c 'from alphalab.data.fundamental.client import MAPPINGS; assert "gross_profit" in MAPPINGS'
+          alphalab-wheel/bin/alab serve --help
+          alphalab-wheel/bin/python -c 'from importlib.resources import files; from alphalab.sim.alpha101 import load_library; assert files("alphalab.dashboard").joinpath("static/index.html").is_file(); assert len(load_library()) == 101'
       - uses: actions/upload-artifact@v4
         with:
           name: distributions

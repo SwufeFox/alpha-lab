@@ -52,6 +52,12 @@ build-backend = "hatchling.build"
 [tool.hatch.version]
 path = "src/alphalab/__init__.py"
 
+[tool.hatch.build.targets.wheel.force-include]
+"configs/alpha101_brain.yaml" = "alphalab/_config/alpha101_brain.yaml"
+"configs/brain_consultant_tests.yaml" = "alphalab/_config/brain_consultant_tests.yaml"
+"configs/repair_playbook.yaml" = "alphalab/_config/repair_playbook.yaml"
+"configs/sim_conventions.yaml" = "alphalab/_config/sim_conventions.yaml"
+
 [dependency-groups]
 dev = [
     "pytest>=7.0.0",

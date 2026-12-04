@@ -121,8 +121,8 @@ Rolling OLS regression of `y` on `x` over a complete window of `d` paired observ
 Row-wise operations applied across all symbols at each date.
 
 ### `rank(x, rate=2)`
-Cross-sectional rank within each row, normalized to `[0.0, 1.0]`.
-- **rate** (`int`): Ranking precision. `rate=0` uses exact sort O(N log N). `rate>0` uses bucket-based approximation O(N log B) for large universes. Default: 2.
+Cross-sectional rank normalized to `[0, 1]` per date. Tied values share their average rank. A lone value ranks as zero.
+- **rate** (`int`) is accepted for BRAIN compatibility. AlphaLab always computes exact ranks.
 
 ### `zscore(x)`
 Cross-sectional z-score: `(x - row_mean) / row_std` across symbols per date.

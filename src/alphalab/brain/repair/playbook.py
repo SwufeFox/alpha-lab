@@ -14,11 +14,11 @@ from alphalab.brain.checks import CheckReport, load_config
 from alphalab.dsl import AlphaError, AlphaParseError, compute, operators
 from alphalab.sim.engine import GROUP_FIELDS, NEUTRALIZATIONS, _validate
 from alphalab.sim.expr import BRAIN_TO_LOCAL, prepare
-from alphalab.sim.settings import CONFIG_DIR, Conventions, SimSettings
+from alphalab.sim.settings import Conventions, SimSettings, bundled_config
 
 from .expression import EXPRESSION_ACTIONS, Inapplicable, inspect, parse_program, render, rewrite
 
-DEFAULT_PLAYBOOK = CONFIG_DIR / "repair_playbook.yaml"
+DEFAULT_PLAYBOOK = bundled_config("repair_playbook.yaml")
 _FAILURES = frozenset({
     "HIGH_TURNOVER", "LOW_TURNOVER", "LOW_FITNESS", "LOW_SHARPE", "CONCENTRATED_WEIGHT",
     "LOW_SUB_UNIVERSE_SHARPE", "SELF_CORRELATION", "POOL_CORRELATION", "LOW_COVERAGE", "HIGH_DRAWDOWN",

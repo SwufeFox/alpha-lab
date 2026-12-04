@@ -18,6 +18,14 @@ _NEUT_LABELS = {"MARKET": "Market", "SECTOR": "Sector", "INDUSTRY": "Industry",
                 "SUBINDUSTRY": "Subindustry", "NONE": "None"}
 
 
+def bundled_config(name: str) -> Path:
+    """Prefer a checkout's configuration and fall back to the installed defaults."""
+    checkout = CONFIG_DIR / name
+    if checkout.is_file():
+        return checkout
+    return Path(__file__).resolve().parents[1] / "_config" / name
+
+
 @dataclass(frozen=True)
 class SimSettings:
     region: str = "USA"
@@ -75,8 +83,9 @@ class Conventions:
     universe_rule: UniverseRule = field(default_factory=UniverseRule)
 
     @classmethod
-    def load(cls, path: str | Path = CONVENTIONS_PATH) -> Conventions:
-        d = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    def load(cls, path: str | Path | None = None) -> Conventions:
+        config = bundled_config(CONVENTIONS_PATH.name) if path is None else Path(path)
+        d = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
         if "excluded_windows" in d:
             d["excluded_windows"] = tuple((a, b) for a, b in d["excluded_windows"])
         if "universe_rule" in d:
