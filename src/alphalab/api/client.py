@@ -18,6 +18,14 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
+def _date_bounds(start: date | str | None, end: date | str | None) -> tuple[date, date]:
+    if isinstance(start, str):
+        start = date.fromisoformat(start)
+    if isinstance(end, str):
+        end = date.fromisoformat(end)
+    return start or date(2000, 1, 1), end or date.today() - timedelta(days=1)
+
+
 class AlphaLabClient:
     """Client for accessing pre-built feature wide tables.
 
@@ -40,7 +48,6 @@ class AlphaLabClient:
         self._storage = StorageBackend(data_path=data_path)
         self._security_master = SecurityMaster(self._storage)
         self._calendar_master = CalendarMaster(self._storage)
-        self._max_concurrency = max_concurrency
 
     @property
     def security_master(self) -> SecurityMaster:
@@ -92,13 +99,7 @@ class AlphaLabClient:
                 f"Valid fields: {sorted(VALID_FIELD_NAMES)[:10]}..."
             )
 
-        if isinstance(start, str):
-            start = date.fromisoformat(start)
-        if isinstance(end, str):
-            end = date.fromisoformat(end)
-
-        start = start or date(2000, 1, 1)
-        end = end or date.today() - timedelta(days=1)
+        start, end = _date_bounds(start, end)
 
         # Resolve symbols
         if universe:
@@ -184,13 +185,7 @@ class AlphaLabClient:
         """
         from alphalab.dsl import compute
 
-        if isinstance(start, str):
-            start = date.fromisoformat(start)
-        if isinstance(end, str):
-            end = date.fromisoformat(end)
-
-        start = start or date(2000, 1, 1)
-        end = end or date.today() - timedelta(days=1)
+        start, end = _date_bounds(start, end)
 
         # Auto-detect field references
         fields = self._extract_field_refs(expr)

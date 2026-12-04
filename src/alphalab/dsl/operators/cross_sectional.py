@@ -57,55 +57,6 @@ def _rank_rows(values: np.ndarray, ranks: np.ndarray) -> None:
     _assign_row_ranks(values, np.argsort(values, axis=1, kind="stable"), ranks)
 
 
-def _quantile_transform(values: np.ndarray, driver: str, sigma: float) -> np.ndarray:
-    """Apply quantile transformation to values.
-
-    Args:
-        values: Array of values to transform
-        driver: Distribution type: "gaussian", "uniform", "cauchy"
-        sigma: Scale parameter for the output
-
-    Returns:
-        Array of transformed values, NaN for invalid inputs
-    """
-    valid_mask = ~np.isnan(values)
-    n_valid = valid_mask.sum()
-
-    if n_valid <= 1:
-        result = np.zeros(len(values), dtype=np.float64)
-        result[~valid_mask] = np.nan
-        return result
-
-    valid_vals = values[valid_mask]
-
-    # Step 1: Rank to [0, 1] using argsort (faster than scipy.stats.rankdata)
-    order = np.argsort(valid_vals)
-    ranks = np.empty(n_valid, dtype=np.float64)
-    ranks[order] = np.arange(n_valid)
-    ranks = ranks / (n_valid - 1)  # [0, 1]
-
-    # Step 2: Shift to [1/N, 1-1/N]
-    shifted = 1 / n_valid + ranks * (1 - 2 / n_valid)
-
-    # Step 3: Apply inverse CDF
-    if driver == "gaussian":
-        from scipy.special import ndtri
-        transformed = ndtri(shifted) * sigma  # ndtri is faster than norm.ppf
-    elif driver == "uniform":
-        transformed = (shifted - 0.5) * 2 * sigma  # [-sigma, sigma]
-    elif driver == "cauchy":
-        # Cauchy inverse CDF: tan(π * (p - 0.5))
-        transformed = np.tan(np.pi * (shifted - 0.5)) * sigma
-    else:
-        raise ValueError(f"Unknown driver: {driver}")
-
-    result = np.zeros(len(values), dtype=np.float64)
-    result[valid_mask] = transformed
-    result[~valid_mask] = np.nan
-
-    return result
-
-
 def rank(x: pl.DataFrame, rate: int = 2) -> pl.DataFrame:
     """Cross-sectional rank within each row (date).
 

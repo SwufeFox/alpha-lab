@@ -278,3 +278,55 @@ def test_rewrite_drops_stale_etag_sidecars(tmp_path):
         p.with_name(name + ".etag").write_text("stale")
     build(tmp_path, make_panel({1: {}}))
     assert not list((tmp_path / "close").glob("*.etag"))
+
+
+def test_adv20_matches_session_oracle_and_is_stable_on_truncation(tmp_path):
+    specs = {1: {}}
+    inputs = {}
+    for sec, gap in enumerate((3, 4, 7), start=2):
+        by_date = {}
+        for i, day in enumerate(CAL):
+            if i % gap:
+                volume = None if i % 11 == 0 else float(i % 9)
+                factor = 4.0 if i < 23 else 1.0 if i < 37 else 2.0
+                by_date[day] = (volume, factor)
+        specs[sec] = {
+            "volume": lambda i, day, values=by_date: values[day][0],
+            "cumfacshr": lambda i, day, values=by_date: values[day][1],
+        }
+        inputs[sec] = by_date
+    panel = make_panel(specs, inputs).sort("date", descending=True)
+    cutoff = CAL[44]
+    years = range(2020, 2021)
+    f.build_pv1(panel, CLS, tmp_path, years, {"adv20"})
+    prefix = tmp_path / "prefix"
+    f.build_pv1(panel.filter(pl.col("date") <= cutoff), CLS, prefix, years, {"adv20"})
+    full = read(tmp_path, "adv20")
+    assert full.filter(pl.col("date") <= cutoff).equals(read(prefix, "adv20"))
+
+    for sec, by_date in inputs.items():
+        for day, actual in full.select("date", str(sec)).iter_rows():
+            i = CAL.index(day)
+            values = [by_date[d] for d in CAL[max(0, i - 19):i + 1] if d in by_date]
+            weighted = [volume * factor for volume, factor in values if volume is not None]
+            day_factor = next(by_date[d][1] for d in reversed(CAL[:i + 1]) if d in by_date)
+            if len(weighted) < 10:
+                assert actual is None, (sec, day)
+            else:
+                assert actual == pytest.approx(sum(weighted) / len(weighted) / day_factor), (sec, day)
+
+
+def test_wide_rewrite_invalidates_both_etags_before_parquet_write(tmp_path, monkeypatch):
+    field_dir = tmp_path / "close"
+    field_dir.mkdir()
+    for name in ("year=2020.parquet.etag", "year=2020.meta.json.etag"):
+        (field_dir / name).write_text("old-etag")
+
+    def fail_write(self, path):
+        assert not list(field_dir.glob("*.etag"))
+        raise OSError("interrupted parquet write")
+
+    monkeypatch.setattr(pl.DataFrame, "write_parquet", fail_write)
+    data = pl.DataFrame({"date": [D(2020, 1, 2)], "sec_id": [1], "close": [10.0]})
+    with pytest.raises(OSError, match="interrupted parquet write"):
+        f.write_wide(data, "close", tmp_path)

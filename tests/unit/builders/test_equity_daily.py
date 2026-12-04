@@ -1,6 +1,7 @@
 import datetime as dt
 
 import polars as pl
+import pytest
 
 from alphalab.build import equity_daily as ed
 
@@ -235,3 +236,44 @@ def test_unmapped_permno_dropped_and_counted():
     out, stats = build(rows({}, {"dlycaldt": D(2015, 3, 3)}, {"permno": 99}), ids)
     assert out["date"].to_list() == [D(2015, 3, 3)]
     assert stats["dropped_unmapped"] == 2
+
+
+@pytest.mark.parametrize("successor_return", [None, 0.0, 0.02])
+@pytest.mark.parametrize("adjacent", [False, True])
+def test_handoff_only_fills_missing_return_on_next_session(successor_return, adjacent):
+    last, intervening, handoff = D(2015, 3, 6), D(2015, 3, 9), D(2015, 3, 10)
+    ids = idm(
+        (7, "permno", "10", D(2009, 1, 1), last),
+        (7, "permno", "11", handoff, None),
+        (8, "permno", "12", intervening, None),
+    )
+    source = [
+        {"permno": 11, "dlycaldt": handoff, "dlyclose": 8.0, "dlyret": successor_return},
+        {"dlycaldt": handoff, "dlyclose": None, "dlyprc": 0.0, "dlyprcflg": "DP", "dlyret": -0.35},
+        {"dlycaldt": last},
+    ]
+    if not adjacent:
+        source.append({"permno": 12, "dlycaldt": intervening})
+    out, stats = build(rows(*source), ids)
+    same_security = out.filter(pl.col("sec_id") == 7).select("date", "close", "returns")
+    expected = -0.35 if adjacent and successor_return is None else successor_return
+    assert same_security.rows() == [(last, 10.0, 0.01), (handoff, 8.0, expected)]
+    assert stats["handoff_merged"] == int(adjacent)
+    assert stats["dropped_unmapped"] == int(not adjacent)
+
+
+def test_taq_resolution_uses_only_the_candidates_valid_each_day():
+    dates = [D(2015, 3, day) for day in range(2, 7)]
+    ids = idm(
+        (7, "permno", "10", dates[0], None),
+        (8, "permno", "11", dates[0], None),
+        (8, "taq_symbol", "AB", dates[1], dates[3]),
+        (7, "taq_symbol", "AB", dates[2], dates[2]),
+    )
+    listings = pl.DataFrame({"sec_id": [7], "ticker": ["AB"], "valid_from": [dates[0]], "valid_to": [dates[4]]})
+    trades = rows(*({"permno": p, "dlycaldt": day} for day in dates for p in (10, 11)))
+    daily_taq = taq(*((day, "AB", None, 5.0, 6.0) for day in dates))
+    out, _ = build(trades, ids, daily_taq, listings)
+    assert out.filter(pl.col("vwap_all").is_not_null()).select("sec_id", "date", "vwap_rth", "vwap_all").rows() == [
+        (7, dates[0], 5.0, 6.0), (7, dates[4], 5.0, 6.0), (8, dates[1], 5.0, 6.0), (8, dates[3], 5.0, 6.0),
+    ]

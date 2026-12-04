@@ -4,12 +4,14 @@ import hashlib
 import json
 import math
 import os
-import re
+import statistics
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from itertools import accumulate, permutations
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
@@ -308,18 +310,38 @@ def test_grouped_replay_matches_independent_simulations_and_checkpoints(synth, t
              replace(conv, pnl_lag=1, execution_price="vwap")]
     convs.append(replace(conv, truncation_mode="clip_once"))
     ids = ["A1", "A2"]
-    expected = [(c, evaluate(c, FeatureStore(root), calib, ids)) for c in convs]
     brain = load_brain(calib, DAYS)
     membership = root / "universe" / "top3000"
     united = tmp_path / "members.parquet"
     pl.read_parquet(sorted(membership.glob("*.parquet"))).write_parquet(united)
     files = {conv.universe_rule: {"TOP3000": str(united)}}
-    finished = {(conv_key(conv), "A1"): expected[0][1][0]}
+    store = FeatureStore(root)
+    first_fit = evaluate(conv, store, calib, ids=["A1"])[0]
+    finished = {(conv_key(conv), "A1"): first_fit}
     checkpoint = tmp_path / "run.jsonl"
     actual, _ = calibrate.run_grid(convs, ids, root, files, calib, 1, done=finished, checkpoint=checkpoint,
                                     brain=brain, executor=_threads([]))
-    assert actual == expected
-    assert finished | load_checkpoint(checkpoint) == {(conv_key(c), fit.id): fit for c, fits in expected for fit in fits}
+    assert [c for c, _ in actual] == convs
+    for c, fits in actual:
+        assert [fit.id for fit in fits] == ids
+        for fit in fits:
+            b = brain[fit.id]
+            result = simulate(b.expression, b.settings, store, c)
+            local = metrics(result)
+            paired = result.pnl.join(b.pnl, on="date", suffix="_brain")
+            assert fit.missing == ()
+            assert fit.pnl_corr == pytest.approx(statistics.correlation(paired["pnl"], paired["pnl_brain"]))
+            assert fit.sharpe_err == pytest.approx(local.sharpe - b.sharpe)
+            assert fit.turnover_rel_err == pytest.approx(local.turnover / b.turnover - 1)
+            assert fit.fitness_err == pytest.approx(local.fitness - b.fitness)
+            assert fit.local_turnover == pytest.approx(local.turnover)
+            by_year = yearly(result).select("year", "sharpe")
+            assert fit.yearly_sign_match == sum(
+                np.sign(sharpe) == np.sign(b.yearly_sharpe[year]) for year, sharpe in by_year.iter_rows()
+            )
+    saved = load_checkpoint(checkpoint)
+    assert set(finished).isdisjoint(saved)
+    assert finished | saved == {(conv_key(c), fit.id): fit for c, fits in actual for fit in fits}
 
 
 # --- finish(): ranking, acceptance, conventions yaml (unless dry run), report locally + upload ---
@@ -373,15 +395,20 @@ def test_second_batch_prefers_a_passing_candidate_and_saves_receipt_locally(tmp_
     lake = FakeLake(tmp_path / "lake")
     path = tmp_path / "conventions.yaml"
     passing = next(c for c in grid("batch2") if c.execution_price == "vwap" and c.universe_rule.stay_in_buffer > 0)
+    weak = [replace(f, pnl_corr=0.85) for f in BASE]
+    strong = [replace(f, pnl_corr=0.92) for f in BASE]
     failing = [replace(f, pnl_corr=0.98, sharpe_err=0.3) for f in BASE]
+    candidates = [(Conventions(), failing), (replace(passing, pnl_lag=0), weak), (passing, strong)]
     key = f"{calibrate.REPORT_PREFIX}2026-07-01-batch2.md"
-    assert finish([(Conventions(), failing), (passing, BASE)], _brain_stub(), dry_run=False,
-                  conventions_path=path, client=lake, report_key=key, meta={}, grid_size="batch2", upload=False) == 0
-    assert Conventions.load(path) == passing
-    report = lake.local_path(key)
-    text = report.read_text(encoding="utf-8")
-    assert "**PASS**" in text and "execution_price=vwap" in text and "stay_in_buffer=0.05" in text
-    assert require_accepted_calibration(lake.local_path("alphalab"), passing) == hashlib.sha256(report.read_bytes()).hexdigest()
+    for order in permutations(candidates):
+        assert finish(list(order), _brain_stub(), dry_run=False, conventions_path=path, client=lake,
+                      report_key=key, meta={}, grid_size="batch2", upload=False) == 0
+        assert Conventions.load(path) == passing
+        report = lake.local_path(key)
+        text = report.read_text(encoding="utf-8")
+        assert "**PASS**" in text and "execution_price=vwap" in text and "stay_in_buffer=0.05" in text
+        identity = hashlib.sha256(report.read_bytes()).hexdigest()
+        assert require_accepted_calibration(lake.local_path("alphalab"), passing) == identity
     assert lake.puts == []
 
 
@@ -567,6 +594,26 @@ def test_gap_step_guard_raises_on_accumulated_step(tmp_path):
         load_brain(tmp_path, sessions=WEEKDAYS)
 
 
+@pytest.mark.parametrize("step", [-6, -5, -4, 0, 4, 5, 6])
+def test_gap_guard_uses_sample_std_without_other_post_gap_steps(tmp_path, step):
+    _write_gap_calib(tmp_path, accumulate=False)
+    kept = [WEEKDAYS[i] for i in (0, 1, 3, 4, 6)]
+    # The two gap rows must be excluded from the scale. The independent sample SD of [-1, 0, 1] is 1.
+    daily = [-1, 0, -5, 1, step]
+    path = tmp_path / "pnl" / "G1.csv"
+    pl.DataFrame({"date": kept, "pnl": list(accumulate(daily))}).reverse().write_csv(path)
+    limit = 5 * statistics.stdev([daily[i] for i in (0, 1, 3)])
+    if abs(step) > limit:
+        with pytest.raises(ValueError, match=rf"G1: .*{kept[-1]} after 1 missing sessions"):
+            load_brain(tmp_path, sessions=WEEKDAYS[:7])
+    else:
+        loaded = load_brain(tmp_path, sessions=WEEKDAYS[:7])["G1"].pnl
+        assert loaded["date"].to_list() == kept
+        assert loaded["pnl"].to_list() == daily
+    # The same calendar-day jumps can be exchange holidays, in which case no observation is missing.
+    assert load_brain(tmp_path, sessions=kept)["G1"].pnl["pnl"].to_list() == daily
+
+
 def test_default_workers_without_psutil_is_1(monkeypatch):
     monkeypatch.setitem(sys.modules, "psutil", None)  # import psutil -> ImportError
     assert calibrate.default_workers() == 1
@@ -612,23 +659,32 @@ def fake_env(tmp_path, monkeypatch):
     return d
 
 
-def test_run_grid_resume_skips_finished_pairs(tmp_path, fake_env):
+@pytest.mark.parametrize("crash", ["first_byte", "mid_record", "missing_newline"])
+def test_run_grid_resume_skips_finished_pairs(tmp_path, fake_env, crash):
     convs, ids = grid("smoke"), ["A1", "A2"]
-    run_file = tmp_path / "run.jsonl"
+    input_key = "test-export"
+    run_file = calibrate.open_run_file(tmp_path, "smoke", resume=False, input_key=input_key)
     finished = {(conv_key(convs[0]), "A1"): F("A1", corr=0.11), (conv_key(convs[0]), "A2"): F("A2", corr=0.12),
                 (conv_key(convs[1]), "A2"): F("A2", corr=0.13)}
+    pending_row = json.dumps({"key": conv_key(convs[1]), "id": "A1", "fit": asdict(F("A1", corr=0.17))})
+    cut = {"first_byte": 1, "mid_record": len(pending_row) // 2, "missing_newline": len(pending_row)}[crash]
+    with run_file.open("a", encoding="utf-8") as out:
+        for (key, aid), fit in finished.items():
+            out.write(json.dumps({"key": key, "id": aid, "fit": asdict(fit)}) + "\n")
+        out.write(pending_row[:cut])
+    assert calibrate.open_run_file(tmp_path, "smoke", resume=True, input_key=input_key) == run_file
+    assert load_checkpoint(run_file) == finished
     made: list = []
     results, _ = calibrate.run_grid(convs, ids, tmp_path, {}, tmp_path, 2, done=finished, checkpoint=run_file,
                                     task=_fake_task, executor=_threads(made))
     assert _calls(fake_env) == {(1, "A1"), (2, "A1"), (2, "A2"), (3, "A1"), (3, "A2")}  # 3 finished pairs skipped
     assert [[f.pnl_corr for f in fits] for _, fits in results] == [
         [0.11, 0.12], [pytest.approx(0.6), 0.13], [pytest.approx(0.7)] * 2, [pytest.approx(0.8)] * 2]
-    saved = load_checkpoint(run_file)  # the new pairs are checkpointed, one JSON line each
-    assert len(run_file.read_text().splitlines()) == 5
-    assert set(saved) == {(conv_key(c), a) for c in convs for a in ids} - set(finished)
-    assert saved[(conv_key(convs[1]), "A1")] == results[1][1][0]
-    again, _ = calibrate.run_grid(convs, ids, tmp_path, {}, tmp_path, 2, done={**finished, **saved},
-                                  checkpoint=run_file, task=_fake_task, executor=_threads(made))
+    saved = load_checkpoint(run_file)
+    assert len(run_file.read_text(encoding="utf-8").splitlines()) == 1 + len(convs) * len(ids)
+    assert saved == {(conv_key(c), fit.id): fit for c, fits in results for fit in fits}
+    again, _ = calibrate.run_grid(convs, ids, tmp_path, {}, tmp_path, 2, done=saved, checkpoint=run_file,
+                                 task=_fake_task, executor=_threads(made))
     assert again == results and len(made) == 1  # everything finished: no pool at all
 
 
@@ -668,25 +724,31 @@ def test_run_file_resume_picks_latest_and_drops_partial_line(tmp_path):
     assert new.read_text() == line and set(load_checkpoint(new)) == {("k", "A1")}
 
 
-def test_fresh_run_rotates_todays_nonempty_run_file(tmp_path):
-    today = tmp_path / f"{date.today().isoformat()}-smoke.jsonl"
-    line = json.dumps({"key": "k", "id": "A1", "conventions": {}, "fit": asdict(F("A1"))}) + "\n"
-    today.write_text(line)
-    assert calibrate.open_run_file(tmp_path, "smoke", resume=False) == today
-    assert today.read_text() == ""
-    rotated = [p for p in tmp_path.glob("*.jsonl") if p != today]
-    assert len(rotated) == 1 and rotated[0].read_text() == line
-    assert re.fullmatch(rf"{today.stem}\.\d{{6}}\.jsonl", rotated[0].name)
-    assert calibrate.open_run_file(tmp_path, "smoke", resume=True) == today  # --resume ignores rotated files
-    today.write_text(line)
-    calibrate.open_run_file(tmp_path, "smoke", resume=False)  # same second again: a second, distinct rotation
-    assert len([p for p in tmp_path.glob("*.jsonl") if p != today]) == 2
-    today.write_text("")
-    calibrate.open_run_file(tmp_path, "smoke", resume=False)  # an empty file is not rotated
-    assert len(list(tmp_path.glob("*.jsonl"))) == 3
+def test_fresh_run_preserves_distinct_checkpoints_at_the_same_timestamp(tmp_path, monkeypatch):
+    day = date(2026, 7, 1)
+    stamp = datetime(2026, 7, 1, 12, 34, 56)
+    monkeypatch.setattr(calibrate, "date", SimpleNamespace(today=lambda: day))
+    monkeypatch.setattr(calibrate, "datetime", SimpleNamespace(now=lambda: stamp))
+    path = tmp_path / "2026-07-01-smoke.jsonl"
+    expected = {}
+    for i, inputs in enumerate(("original-export", "revised-export", None)):
+        header = json.dumps({"inputs": inputs}) + "\n" if inputs is not None else ""
+        aid = f"A{i}"
+        row = json.dumps({"key": "k", "id": aid, "conventions": {}, "fit": asdict(F(aid))}) + "\n"
+        path.write_text(header + row, encoding="utf-8")
+        suffix = "" if i == 0 else f"_{i}"
+        expected[f"2026-07-01-smoke.123456{suffix}.jsonl"] = (path.read_bytes(), {("k", aid): F(aid)})
+        assert calibrate.open_run_file(tmp_path, "smoke", resume=False, input_key=inputs) == path
+        assert path.read_text(encoding="utf-8") == header
+        assert calibrate.open_run_file(tmp_path, "smoke", resume=True, input_key=inputs) == path
+        assert load_checkpoint(path) == {}
+
+    assert calibrate.open_run_file(tmp_path, "smoke", resume=False) == path  # already empty
+    archives = {p.name: (p.read_bytes(), load_checkpoint(p)) for p in tmp_path.glob("*.jsonl") if p != path}
+    assert archives == expected
 
 
-@pytest.mark.parametrize("changed", ["brain_pnl", "lake_feature", "legacy"])
+@pytest.mark.parametrize("changed", ["brain_pnl", "lake_feature", "calendar", "universe_meta", "legacy"])
 def test_run_file_resume_only_reuses_fits_for_current_inputs(tmp_path, synth, changed):
     root, calib, _ = synth
     run_dir = tmp_path / "reports"
@@ -703,7 +765,13 @@ def test_run_file_resume_only_reuses_fits_for_current_inputs(tmp_path, synth, ch
         pl.read_csv(pnl).with_columns(pl.col("pnl") * 2).write_csv(pnl)
     elif changed == "lake_feature":
         put_matrix(root, "assets", DAYS, [[1.0] * len(SECS)] * len(DAYS), SECS)
+    elif changed == "calendar":
+        write_calendar(root, DAYS[:-1])
+    elif changed == "universe_meta":
+        meta = root / "universe" / "top3000" / "year=2021.meta.json"
+        meta.write_text("{}", encoding="utf-8")
     revised_key = calibrate._checkpoint_inputs(calib, root)
+    assert (revised_key == initial_key) == (changed == "legacy")
     assert calibrate.open_run_file(run_dir, "smoke", resume=True, input_key=revised_key) == path
     assert load_checkpoint(path) == {}
     (rotated,) = [p for p in run_dir.glob("*.jsonl") if p != path]

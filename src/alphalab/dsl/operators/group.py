@@ -46,14 +46,8 @@ def _dense_codes(group: pl.DataFrame) -> np.ndarray:
     return codes
 
 
-def _align_and_extract(
-    x: pl.DataFrame,
-    group: pl.DataFrame,
-) -> tuple[np.ndarray, np.ndarray, str, list[str]]:
-    """Align ``group`` to ``x``'s columns (absent -> null) and return values plus dense integer group codes."""
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    values = finite_values(x, value_cols)
+def _aligned_codes(group: pl.DataFrame, value_cols: list[str]) -> np.ndarray:
+    """Encode group labels after aligning to the requested security columns."""
     key, *group_cols = group.columns
     if group_cols == value_cols:
         aligned = group.drop(key)
@@ -62,7 +56,14 @@ def _align_and_extract(
         aligned = group.select(
             pl.col(key), *[pl.col(c) if c in have else pl.lit(None).alias(c) for c in value_cols]
         ).drop(key)
-    return values, _dense_codes(aligned), date_col, value_cols
+    return _dense_codes(aligned)
+
+
+def _align_and_extract(
+    x: pl.DataFrame, group: pl.DataFrame,
+) -> tuple[np.ndarray, np.ndarray, str, list[str]]:
+    date_col, *value_cols = x.columns
+    return finite_values(x, value_cols), _aligned_codes(group, value_cols), date_col, value_cols
 
 
 def _rebuild_dataframe(
@@ -70,11 +71,15 @@ def _rebuild_dataframe(
     x: pl.DataFrame,
     date_col: str,
     value_cols: list[str],
+    *,
+    nan_to_null: bool = False,
 ) -> pl.DataFrame:
     """Rebuild DataFrame from numpy result array."""
     if not value_cols:
         return x.select(date_col)
-    return pl.DataFrame(np.asfortranarray(result), schema=value_cols, orient="row").insert_column(0, x[date_col])
+    return pl.DataFrame(
+        np.asfortranarray(result), schema=value_cols, orient="row", nan_to_null=nan_to_null,
+    ).insert_column(0, x[date_col])
 
 
 def group_min(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
@@ -194,8 +199,7 @@ def group_mean(
     values = finite_values(x, value_cols)
     weights = finite_values(weight, value_cols)
 
-    # Get group IDs (reuse alignment logic)
-    _, groups, _, _ = _align_and_extract(x, group)
+    groups = _aligned_codes(group, value_cols)
 
     result = group_mean_rows(values, weights, groups)
     return _rebuild_dataframe(result, x, date_col, value_cols)
@@ -222,11 +226,8 @@ def group_backfill(
     Returns:
         Wide DataFrame with NaN values filled
     """
-    values, groups, date_col, value_cols = _align_and_extract(x, group)
+    date_col, *value_cols = x.columns
+    values = finite_values(x, value_cols, order="c")
+    groups = _aligned_codes(group, value_cols)
     result = group_backfill_kernel(values, groups, d, std)
-
-    # Convert NaN back to null (preserves Polars null semantics)
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: pl.Series(result[:, j]).fill_nan(None) for j, col in enumerate(value_cols)}
-    })
+    return _rebuild_dataframe(result, x, date_col, value_cols, nan_to_null=True)

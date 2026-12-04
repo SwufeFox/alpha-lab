@@ -24,6 +24,26 @@ def _to_utc_iso(datetime_obj: dt.datetime) -> str:
     return datetime_obj.isoformat().replace("+00:00", "Z")
 
 
+def _utc_day_range(start: dt.date, end: dt.date) -> tuple[str, str]:
+    return (
+        _to_utc_iso(dt.datetime.combine(start, dt.time.min, tzinfo=dt.timezone.utc)),
+        _to_utc_iso(dt.datetime.combine(end, dt.time(23, 59, 59), tzinfo=dt.timezone.utc)),
+    )
+
+
+def _daily_bar_params(symbols: str, start: str, end: str, adjusted: bool) -> dict:
+    return {
+        "symbols": symbols,
+        "timeframe": "1Day",
+        "start": start,
+        "end": end,
+        "limit": 10000,
+        "adjustment": "split" if adjusted else "raw",
+        "feed": "sip",
+        "sort": "asc",
+    }
+
+
 class Ticks:
     def __init__(self) -> None:
         self.logger = LoggerFactory(
@@ -63,12 +83,7 @@ class Ticks:
         if end_dt > yesterday:
             end_dt = yesterday
 
-        start_str = _to_utc_iso(
-            dt.datetime.combine(start_dt.date(), dt.time(0, 0), tzinfo=dt.timezone.utc)
-        )
-        end_str = _to_utc_iso(
-            dt.datetime.combine(end_dt.date(), dt.time(23, 59, 59), tzinfo=dt.timezone.utc)
-        )
+        start_str, end_str = _utc_day_range(start_dt.date(), end_dt.date())
 
         self.logger.info(
             f"Fetching {len(symbols)} symbols from {start_dt.date()} to {end_day} "
@@ -84,16 +99,7 @@ class Ticks:
             while True:
                 page_count += 1
                 page_bar.update(1)
-                params = {
-                    "symbols": symbols_str,
-                    "timeframe": "1Day",
-                    "start": start_str,
-                    "end": end_str,
-                    "limit": 10000,
-                    "adjustment": "split",
-                    "feed": "sip",
-                    "sort": "asc",
-                }
+                params = _daily_bar_params(symbols_str, start_str, end_str, adjusted=True)
                 if page_token:
                     params["page_token"] = page_token
 
@@ -169,16 +175,7 @@ class Ticks:
         :param adjusted: If True, apply split adjustments
         :return: Dict mapping symbol -> list of bars
         """
-        params = {
-            "symbols": ",".join(symbols),
-            "timeframe": "1Day",
-            "start": start_str,
-            "end": end_str,
-            "limit": 10000,
-            "adjustment": "split" if adjusted else "raw",
-            "feed": "sip",
-            "sort": "asc",
-        }
+        params = _daily_bar_params(",".join(symbols), start_str, end_str, adjusted)
 
         session = requests.Session()
         session.headers.update(self.headers)
@@ -236,12 +233,7 @@ class Ticks:
         :param adjusted: If True, apply split adjustments
         :return: Dict mapping symbol -> list of bars
         """
-        start_str = _to_utc_iso(
-            dt.datetime.combine(dt.date(year, 1, 1), dt.time(0, 0), tzinfo=dt.timezone.utc)
-        )
-        end_str = _to_utc_iso(
-            dt.datetime.combine(dt.date(year, 12, 31), dt.time(23, 59, 59), tzinfo=dt.timezone.utc)
-        )
+        start_str, end_str = _utc_day_range(dt.date(year, 1, 1), dt.date(year, 12, 31))
         return self.fetch_daily_range_bulk(
             symbols=symbols,
             start_str=start_str,

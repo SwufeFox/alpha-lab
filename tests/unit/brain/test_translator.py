@@ -36,3 +36,16 @@ def test_translates_python_power_and_ternary_into_fast_expression_calls():
     assert translate("revenue ** 2 if (close > 0) & ~(assets < 0) else 0") == (
         "if_else(and(close > 0, not(assets < 0)), power(sales, 2), 0)"
     )
+
+
+@pytest.mark.parametrize(("local", "brain"), [
+    ("lt", "less"), ("le", "less_equal"), ("gt", "greater"), ("ge", "greater_equal"),
+    ("eq", "equal"), ("ne", "not_equal"),
+])
+@pytest.mark.parametrize("prefix", ["", "ops."])
+def test_fast_expression_comparison_compounds(local, brain, prefix):
+    local_expression = f"c = {prefix}{local}(revenue, assets); revenue ** 2 if (c & True) | ~c else False"
+    assert translate(local_expression) == (
+        f"c = {brain}(sales, assets);\n"
+        "if_else(or(and(c, true), not(c)), power(sales, 2), false)"
+    )

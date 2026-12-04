@@ -96,16 +96,20 @@ def if_else(
     Returns:
         Wide DataFrame with selected values
     """
-    then_df = _ensure_df(then_, cond)
-    else_df = _ensure_df(else_, cond)
-
-    date_col = cond.columns[0]
-    value_cols = _get_value_cols(cond)
-    schema = cond.schema  # built once: per-column lookups would rebuild it for every column
+    date_col, *value_cols = cond.columns
+    schema = cond.schema
+    if isinstance(then_, (int, float)) and isinstance(else_, (int, float)) and value_cols and all(
+        schema[c].is_float() for c in value_cols
+    ):
+        condition = pl.exclude(date_col).fill_nan(None) != 0
+        return cond.select(pl.first(), pl.when(condition).then(then_).otherwise(else_).name.keep())
     return cond.select(
         pl.col(date_col),
         *[
-            pl.when(_truthy(c, schema[c])).then(then_df[c]).otherwise(else_df[c]).alias(c)
+            pl.when(_truthy(c, schema[c]))
+            .then(then_[c] if isinstance(then_, pl.DataFrame) else pl.lit(then_))
+            .otherwise(else_[c] if isinstance(else_, pl.DataFrame) else pl.lit(else_))
+            .alias(c)
             for c in value_cols
         ],
     )

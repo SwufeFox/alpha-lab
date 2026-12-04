@@ -177,84 +177,6 @@ def rolling_cov_online(x: np.ndarray, y: np.ndarray, result: np.ndarray, d: int)
 
 
 @njit(cache=True)
-def rolling_regression_online(
-    y: np.ndarray, x: np.ndarray, result: np.ndarray, d: int, rettype: int,
-) -> None:
-    """O(n) rolling OLS regression using online algorithm.
-
-    rettype: 0=residual, 1=beta, 2=alpha, 3=predicted, 4=corr, 5=r2
-    Tracks NaN count in window to handle NaN propagation correctly.
-    """
-    n = len(y)
-    result[:d-1] = np.nan
-
-    if n < d:
-        result[:] = np.nan
-        return
-
-    # Running sums
-    sx = 0.0
-    sy = 0.0
-    sxy = 0.0
-    sx2 = 0.0
-    sy2 = 0.0
-    nan_count = 0
-
-    # Initialize first window
-    for j in range(d):
-        if np.isnan(x[j]) or np.isnan(y[j]):
-            nan_count += 1
-        else:
-            sx += x[j]
-            sy += y[j]
-            sxy += x[j] * y[j]
-            sx2 += x[j] * x[j]
-            sy2 += y[j] * y[j]
-
-    if nan_count > 0:
-        result[d-1] = np.nan
-    else:
-        result[d-1] = _compute_regression_result(
-            sx, sy, sxy, sx2, sy2, d, x[d-1], y[d-1], rettype
-        )
-
-    # Slide window
-    for i in range(d, n):
-        old_x, old_y = x[i-d], y[i-d]
-        new_x, new_y = x[i], y[i]
-        old_is_nan = np.isnan(old_x) or np.isnan(old_y)
-        new_is_nan = np.isnan(new_x) or np.isnan(new_y)
-
-        # Update NaN count
-        if old_is_nan:
-            nan_count -= 1
-        if new_is_nan:
-            nan_count += 1
-
-        # Update running sums (only for non-NaN values)
-        if not old_is_nan:
-            sx -= old_x
-            sy -= old_y
-            sxy -= old_x * old_y
-            sx2 -= old_x * old_x
-            sy2 -= old_y * old_y
-        if not new_is_nan:
-            sx += new_x
-            sy += new_y
-            sxy += new_x * new_y
-            sx2 += new_x * new_x
-            sy2 += new_y * new_y
-
-        # Compute result only if no NaN in window
-        if nan_count > 0:
-            result[i] = np.nan
-        else:
-            result[i] = _compute_regression_result(
-                sx, sy, sxy, sx2, sy2, d, new_x, new_y, rettype
-            )
-
-
-@njit(cache=True)
 def _compute_regression_result(
     sx: float, sy: float, sxy: float, sx2: float, sy2: float,
     d: int, curr_x: float, curr_y: float, rettype: int
@@ -414,85 +336,6 @@ def rolling_regression_online_with_lag(
             result[i] = _compute_regression_result(
                 sx, sy, sxy, sx2, sy2, d, new_x, new_y, rettype
             )
-
-
-@njit(cache=True)
-def rolling_mean_online(x: np.ndarray, d: int) -> np.ndarray:
-    """O(n) rolling mean."""
-    n = len(x)
-    result = np.empty(n, dtype=np.float64)
-    result[:d-1] = np.nan
-
-    if n < d:
-        result[:] = np.nan
-        return result
-
-    window_sum = 0.0
-    for j in range(d):
-        if np.isnan(x[j]):
-            window_sum = np.nan
-            break
-        window_sum += x[j]
-
-    result[d-1] = window_sum / d if not np.isnan(window_sum) else np.nan
-
-    for i in range(d, n):
-        if np.isnan(x[i]) or np.isnan(x[i-d]):
-            result[i] = np.nan
-            window_sum = np.nan
-        elif np.isnan(window_sum):
-            result[i] = np.nan
-        else:
-            window_sum += x[i] - x[i-d]
-            result[i] = window_sum / d
-
-    return result
-
-
-@njit(cache=True)
-def rolling_std_online(x: np.ndarray, d: int) -> np.ndarray:
-    """O(n) rolling standard deviation using Welford's algorithm."""
-    n = len(x)
-    result = np.empty(n, dtype=np.float64)
-    result[:d-1] = np.nan
-
-    if n < d:
-        result[:] = np.nan
-        return result
-
-    # Initialize
-    sx = 0.0
-    sx2 = 0.0
-
-    has_nan = False
-    for j in range(d):
-        if np.isnan(x[j]):
-            has_nan = True
-            break
-        sx += x[j]
-        sx2 += x[j] * x[j]
-
-    if has_nan:
-        result[d-1] = np.nan
-    else:
-        var = (sx2 - sx * sx / d) / d
-        result[d-1] = np.sqrt(var) if var > 0 else 0.0
-
-    for i in range(d, n):
-        old_x = x[i-d]
-        new_x = x[i]
-
-        if np.isnan(new_x) or np.isnan(old_x):
-            result[i] = np.nan
-            continue
-
-        sx += new_x - old_x
-        sx2 += new_x * new_x - old_x * old_x
-
-        var = (sx2 - sx * sx / d) / d
-        result[i] = np.sqrt(var) if var > 0 else 0.0
-
-    return result
 
 
 @njit(cache=True)
@@ -662,7 +505,7 @@ def rolling_product_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
 
 @njit(cache=True)
 def norm_inv_cdf(p: float) -> float:
-    """Beasley-Springer-Moro approximation for inverse normal CDF.
+    """Rational approximation of the standard normal quantile.
 
     Returns NaN for p <= 0 or p >= 1.
     """
@@ -712,92 +555,17 @@ def norm_inv_cdf(p: float) -> float:
         return -numer / denom
 
 
-@njit(cache=True)
-def rolling_quantile_gaussian(x: np.ndarray, result: np.ndarray, d: int) -> None:
-    """Rolling quantile transform with Gaussian inverse CDF.
-
-    Computes rolling rank then applies inverse normal CDF.
-    Partial windows allowed. NaN current value propagates NaN.
-    """
-    n = len(x)
-
-    for i in range(n):
-        current = x[i]
-
-        # If current value is NaN, result is NaN
-        if np.isnan(current):
-            result[i] = np.nan
-            continue
-
-        # Define window bounds: [max(0, i-d+1), i]
-        start = max(0, i - d + 1)
-
-        # Count valid values and values less than current
-        valid_count = 0
-        count_less = 0
-
-        for j in range(start, i + 1):
-            val = x[j]
-            if not np.isnan(val):
-                valid_count += 1
-                if val < current:
-                    count_less += 1
-
-        # Compute quantile transform
-        if valid_count == 0:
-            result[i] = np.nan
-        elif valid_count == 1:
-            # Single value -> rank_pct = 0.5 -> inv_norm(0.5) = 0.0
-            result[i] = 0.0
-        else:
-            # rank_pct = (count_less + 0.5) / valid_count
-            # This matches the original: sorted_vals.index(current) + 0.5 / len(sorted_vals)
-            rank_pct = (count_less + 0.5) / valid_count
-            result[i] = norm_inv_cdf(rank_pct)
+RANK, GAUSSIAN_QUANTILE, UNIFORM_QUANTILE = range(3)
 
 
-@njit(cache=True)
-def rolling_quantile_uniform(x: np.ndarray, result: np.ndarray, d: int) -> None:
-    """Rolling quantile transform with uniform distribution (scaled to [-1, 1]).
-
-    Computes rolling rank then scales to [-1, 1] range.
-    Partial windows allowed. NaN current value propagates NaN.
-    """
-    n = len(x)
-
-    for i in range(n):
-        current = x[i]
-
-        # If current value is NaN, result is NaN
-        if np.isnan(current):
-            result[i] = np.nan
-            continue
-
-        # Define window bounds: [max(0, i-d+1), i]
-        start = max(0, i - d + 1)
-
-        # Count valid values and values less than current
-        valid_count = 0
-        count_less = 0
-
-        for j in range(start, i + 1):
-            val = x[j]
-            if not np.isnan(val):
-                valid_count += 1
-                if val < current:
-                    count_less += 1
-
-        # Compute quantile transform
-        if valid_count == 0:
-            result[i] = np.nan
-        elif valid_count == 1:
-            # Single value -> rank_pct = 0.5 -> uniform: 0.5 * 2 - 1 = 0.0
-            result[i] = 0.0
-        else:
-            # rank_pct = (count_less + 0.5) / valid_count
-            rank_pct = (count_less + 0.5) / valid_count
-            # Scale to [-1, 1]: rank_pct * 2 - 1
-            result[i] = rank_pct * 2.0 - 1.0
+@njit(cache=True, inline="always")
+def _rank_score(less: int, valid: int, constant: float, kind: int) -> float:
+    if kind == RANK:
+        return constant + (less / (valid - 1) if valid > 1 else 0.5)
+    if valid == 1:
+        return 0.0
+    probability = (less + 0.5) / valid
+    return norm_inv_cdf(probability) if kind == GAUSSIAN_QUANTILE else 2.0 * probability - 1.0
 
 
 @njit(cache=True)
@@ -844,43 +612,21 @@ def rolling_last_diff(x: np.ndarray, result: np.ndarray, d: int) -> None:
 
 
 @njit(cache=True)
-def rolling_rank(x: np.ndarray, result: np.ndarray, d: int, constant: float) -> None:
-    """Rolling rank scaled to [constant, 1+constant].
-
-    Counts values less than current within the window.
-    Partial windows allowed (min_samples=1). NaN current value propagates NaN.
-    """
-    n = len(x)
-
-    for i in range(n):
+def rolling_rank(x: np.ndarray, result: np.ndarray, d: int, constant: float, kind: int) -> None:
+    """Count strictly smaller non-missing observations in short trailing windows."""
+    for i in range(len(x)):
         current = x[i]
-
-        # If current value is NaN, result is NaN
         if np.isnan(current):
             result[i] = np.nan
             continue
-
-        # Define window bounds: [max(0, i-d+1), i]
-        start = max(0, i - d + 1)
-
-        # Count valid values and values less than current
-        valid_count = 0
-        count_less = 0
-
-        for j in range(start, i + 1):
-            val = x[j]
-            if not np.isnan(val):
-                valid_count += 1
-                if val < current:
-                    count_less += 1
-
-        # Compute rank
-        if valid_count == 0:
-            result[i] = np.nan
-        elif valid_count == 1:
-            result[i] = constant + 0.5
-        else:
-            result[i] = constant + count_less / (valid_count - 1)
+        valid = 0
+        less = 0
+        for j in range(max(0, i - d + 1), i + 1):
+            value = x[j]
+            if not np.isnan(value):
+                valid += 1
+                less += value < current
+        result[i] = _rank_score(less, valid, constant, kind)
 
 
 @njit(cache=True)
@@ -908,7 +654,7 @@ def _update_rank_counts(tree: np.ndarray, pos: int, change: int) -> None:
 
 
 @njit(cache=True)
-def _rolling_rank_indexed(x: np.ndarray, result: np.ndarray, d: int, constant: float) -> None:
+def _rolling_rank_indexed(x: np.ndarray, result: np.ndarray, d: int, constant: float, kind: int) -> None:
     """Use a Fenwick tree to count strictly smaller values in O(log n) per session."""
     codes, distinct = _rank_codes(x)
     tree = np.zeros(distinct + 1, dtype=np.intp)
@@ -928,7 +674,7 @@ def _rolling_rank_indexed(x: np.ndarray, result: np.ndarray, d: int, constant: f
         while pos:
             less += tree[pos]
             pos -= pos & -pos
-        result[i] = constant + (less / (valid - 1) if valid > 1 else 0.5)
+        result[i] = _rank_score(less, valid, constant, kind)
 
 
 # Keep the operation fixed at each entry point so workers reuse the on-disk compiled code.
@@ -958,13 +704,13 @@ def dense_decay_columns(values, d):
 
 
 @njit(cache=True, parallel=True, nogil=True)
-def rank_columns(values, d, constant):
-    return _rolling_columns(values, rolling_rank, (d, constant))
+def rank_columns(values, d, constant, kind):
+    return _rolling_columns(values, rolling_rank, (d, constant, kind))
 
 
 @njit(cache=True, parallel=True, nogil=True)
-def indexed_rank_columns(values, d, constant):
-    return _rolling_columns(values, _rolling_rank_indexed, (d, constant))
+def indexed_rank_columns(values, d, constant, kind):
+    return _rolling_columns(values, _rolling_rank_indexed, (d, constant, kind))
 
 
 @njit(cache=True, parallel=True, nogil=True)
@@ -978,22 +724,7 @@ def covariance_columns(x, y, d):
 
 
 @njit(cache=True, parallel=True, nogil=True)
-def gaussian_quantile_columns(values, d):
-    return _rolling_columns(values, rolling_quantile_gaussian, (d,))
-
-
-@njit(cache=True, parallel=True, nogil=True)
-def uniform_quantile_columns(values, d):
-    return _rolling_columns(values, rolling_quantile_uniform, (d,))
-
-
-@njit(cache=True, parallel=True, nogil=True)
-def regression_columns(y, x, d, rettype):
-    return _rolling_pairs(y, x, rolling_regression_online, (d, rettype))
-
-
-@njit(cache=True, parallel=True, nogil=True)
-def lagged_regression_columns(y, x, d, lag, rettype):
+def regression_columns(y, x, d, lag, rettype):
     return _rolling_pairs(y, x, rolling_regression_online_with_lag, (d, lag, rettype))
 
 
@@ -1088,220 +819,6 @@ def days_since_change_with_null(x: np.ndarray, is_null: np.ndarray) -> np.ndarra
             result[i] = i - last_change_idx
         else:
             last_change_idx = i
-
-    return result
-
-
-# =============================================================================
-# Group Operations - Row-wise with group assignments
-# =============================================================================
-
-
-@njit(cache=True)
-def group_neutralize_row(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
-    """Subtract group mean from each value in a single row.
-
-    Args:
-        values: Row values (1D array)
-        groups: Group assignments (1D array of integers)
-
-    Returns:
-        Neutralized values
-    """
-    n = len(values)
-    result = np.empty(n, dtype=np.float64)
-
-    # Find unique groups and compute means
-    max_group = -1
-    for i in range(n):
-        if not np.isnan(groups[i]) and groups[i] > max_group:
-            max_group = int(groups[i])
-
-    if max_group < 0:
-        result[:] = np.nan
-        return result
-
-    # Allocate arrays for group sums and counts
-    group_sums = np.zeros(max_group + 1, dtype=np.float64)
-    group_counts = np.zeros(max_group + 1, dtype=np.int64)
-
-    # First pass: compute group sums and counts
-    for i in range(n):
-        if not np.isnan(values[i]) and not np.isnan(groups[i]):
-            g = int(groups[i])
-            group_sums[g] += values[i]
-            group_counts[g] += 1
-
-    # Second pass: subtract group mean
-    for i in range(n):
-        if np.isnan(values[i]) or np.isnan(groups[i]):
-            result[i] = np.nan
-        else:
-            g = int(groups[i])
-            if group_counts[g] > 0:
-                result[i] = values[i] - group_sums[g] / group_counts[g]
-            else:
-                result[i] = np.nan
-
-    return result
-
-
-@njit(cache=True)
-def group_zscore_row(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
-    """Z-score within groups for a single row.
-
-    Args:
-        values: Row values (1D array)
-        groups: Group assignments (1D array of integers)
-
-    Returns:
-        Z-scored values
-    """
-    n = len(values)
-    result = np.empty(n, dtype=np.float64)
-
-    max_group = -1
-    for i in range(n):
-        if not np.isnan(groups[i]) and groups[i] > max_group:
-            max_group = int(groups[i])
-
-    if max_group < 0:
-        result[:] = np.nan
-        return result
-
-    # First pass: compute group sums and counts
-    group_sums = np.zeros(max_group + 1, dtype=np.float64)
-    group_sq_sums = np.zeros(max_group + 1, dtype=np.float64)
-    group_counts = np.zeros(max_group + 1, dtype=np.int64)
-
-    for i in range(n):
-        if not np.isnan(values[i]) and not np.isnan(groups[i]):
-            g = int(groups[i])
-            group_sums[g] += values[i]
-            group_sq_sums[g] += values[i] * values[i]
-            group_counts[g] += 1
-
-    # Compute group means and stds
-    group_means = np.zeros(max_group + 1, dtype=np.float64)
-    group_stds = np.zeros(max_group + 1, dtype=np.float64)
-
-    for g in range(max_group + 1):
-        if group_counts[g] > 0:
-            group_means[g] = group_sums[g] / group_counts[g]
-            variance = group_sq_sums[g] / group_counts[g] - group_means[g] ** 2
-            if variance > 0:
-                group_stds[g] = np.sqrt(variance)
-
-    # Second pass: compute z-scores
-    for i in range(n):
-        if np.isnan(values[i]) or np.isnan(groups[i]):
-            result[i] = np.nan
-        else:
-            g = int(groups[i])
-            if group_counts[g] > 0 and group_stds[g] > 0:
-                result[i] = (values[i] - group_means[g]) / group_stds[g]
-            else:
-                result[i] = np.nan
-
-    return result
-
-
-@njit(cache=True)
-def group_scale_row(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
-    """Min-max scale within groups for a single row.
-
-    Args:
-        values: Row values (1D array)
-        groups: Group assignments (1D array of integers)
-
-    Returns:
-        Scaled values in [0, 1]
-    """
-    n = len(values)
-    result = np.empty(n, dtype=np.float64)
-
-    max_group = -1
-    for i in range(n):
-        if not np.isnan(groups[i]) and groups[i] > max_group:
-            max_group = int(groups[i])
-
-    if max_group < 0:
-        result[:] = np.nan
-        return result
-
-    # First pass: find group min/max
-    group_mins = np.full(max_group + 1, np.inf, dtype=np.float64)
-    group_maxs = np.full(max_group + 1, -np.inf, dtype=np.float64)
-
-    for i in range(n):
-        if not np.isnan(values[i]) and not np.isnan(groups[i]):
-            g = int(groups[i])
-            if values[i] < group_mins[g]:
-                group_mins[g] = values[i]
-            if values[i] > group_maxs[g]:
-                group_maxs[g] = values[i]
-
-    # Second pass: scale values
-    for i in range(n):
-        if np.isnan(values[i]) or np.isnan(groups[i]):
-            result[i] = np.nan
-        else:
-            g = int(groups[i])
-            range_val = group_maxs[g] - group_mins[g]
-            if range_val > 0:
-                result[i] = (values[i] - group_mins[g]) / range_val
-            else:
-                result[i] = np.nan  # All same value in group (0/0)
-
-    return result
-
-
-@njit(cache=True)
-def group_rank_row(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
-    """Rank within groups for a single row, normalized to [0, 1].
-
-    Args:
-        values: Row values (1D array)
-        groups: Group assignments (1D array of integers)
-
-    Returns:
-        Rank values in [0, 1], 0.5 for single-member groups
-    """
-    n = len(values)
-    result = np.empty(n, dtype=np.float64)
-
-    max_group = -1
-    for i in range(n):
-        if not np.isnan(groups[i]) and groups[i] > max_group:
-            max_group = int(groups[i])
-
-    if max_group < 0:
-        result[:] = np.nan
-        return result
-
-    # Count valid values per group
-    group_counts = np.zeros(max_group + 1, dtype=np.int64)
-    for i in range(n):
-        if not np.isnan(values[i]) and not np.isnan(groups[i]):
-            group_counts[int(groups[i])] += 1
-
-    # Compute rank for each element
-    for i in range(n):
-        if np.isnan(values[i]) or np.isnan(groups[i]):
-            result[i] = np.nan
-        else:
-            g = int(groups[i])
-            count = group_counts[g]
-            if count <= 1:
-                result[i] = 0.5  # Single member group
-            else:
-                # Count elements in same group that are less than current
-                rank = 0
-                for j in range(n):
-                    if j != i and not np.isnan(values[j]) and not np.isnan(groups[j]):
-                        if int(groups[j]) == g and values[j] < values[i]:
-                            rank += 1
-                result[i] = rank / (count - 1)
 
     return result
 
@@ -1674,13 +1191,7 @@ def group_backfill_kernel(
     d: int,
     std: float,
 ) -> np.ndarray:
-    """Fill NaN with winsorized group mean over d rows lookback.
-
-    Optimized with:
-    1. Pre-aggregated per-row per-group statistics
-    2. Cached winsorized mean per (row, group) - computed once per group with NaNs
-    3. Parallel row processing
-    """
+    """Fill missing values using each group's time-ordered history."""
     n_rows, n_cols = values.shape
     result = values.copy()
 
@@ -1692,30 +1203,37 @@ def group_backfill_kernel(
                 max_gid = groups[i, j]
     n_groups = max_gid + 1
 
-    # Pre-compute per-row, per-group: sum, sum_sq, count
-    row_sum = np.zeros((n_rows, n_groups), dtype=np.float64)
-    row_sum_sq = np.zeros((n_rows, n_groups), dtype=np.float64)
-    row_count = np.zeros((n_rows, n_groups), dtype=np.int32)
-
+    cum_sum = np.zeros((n_rows + 1, n_groups), dtype=np.float64)
+    cum_sum_sq = np.zeros_like(cum_sum)
+    cum_count = np.zeros((n_rows + 1, n_groups), dtype=np.intp)
     for i in range(n_rows):
         for j in range(n_cols):
             gid = groups[i, j]
             val = values[i, j]
             if gid >= 0 and not np.isnan(val):
-                row_sum[i, gid] += val
-                row_sum_sq[i, gid] += val * val
-                row_count[i, gid] += 1
+                cum_sum[i + 1, gid] += val
+                cum_sum_sq[i + 1, gid] += val * val
+                cum_count[i + 1, gid] += 1
+        for gid in range(n_groups):
+            cum_sum[i + 1, gid] = cum_sum[i, gid] + cum_sum[i + 1, gid]
+            cum_sum_sq[i + 1, gid] = cum_sum_sq[i, gid] + cum_sum_sq[i + 1, gid]
+            cum_count[i + 1, gid] += cum_count[i, gid]
 
-    # Pre-compute cumulative sums for O(1) window aggregation
-    cum_sum = np.zeros((n_rows + 1, n_groups), dtype=np.float64)
-    cum_sum_sq = np.zeros((n_rows + 1, n_groups), dtype=np.float64)
-    cum_count = np.zeros((n_rows + 1, n_groups), dtype=np.int32)
-
+    # Prefix counts address a slice within each group. Appending in (row, column) order
+    # keeps the clipping sum in its original order, including when group membership changes.
+    offsets = np.empty(n_groups + 1, dtype=np.intp)
+    offsets[0] = 0
+    for gid in range(n_groups):
+        offsets[gid + 1] = offsets[gid] + cum_count[n_rows, gid]
+    history = np.empty(offsets[-1], dtype=np.float64)
+    next_value = offsets[:-1].copy()
     for i in range(n_rows):
-        for g in range(n_groups):
-            cum_sum[i + 1, g] = cum_sum[i, g] + row_sum[i, g]
-            cum_sum_sq[i + 1, g] = cum_sum_sq[i, g] + row_sum_sq[i, g]
-            cum_count[i + 1, g] = cum_count[i, g] + row_count[i, g]
+        for j in range(n_cols):
+            gid = groups[i, j]
+            val = values[i, j]
+            if gid >= 0 and not np.isnan(val):
+                history[next_value[gid]] = val
+                next_value[gid] += 1
 
     # Process rows in parallel
     for i in prange(n_rows):
@@ -1758,18 +1276,17 @@ def group_backfill_kernel(
             lower = mean - std * std_val
             upper = mean + std * std_val
 
-            # Compute winsorized sum for this group
+            first = offsets[gid] + cum_count[start_row, gid]
+            last = offsets[gid] + cum_count[i + 1, gid]
             clipped_sum = 0.0
-            for row in range(start_row, i + 1):
-                for col in range(n_cols):
-                    if groups[row, col] == gid and not np.isnan(values[row, col]):
-                        v = values[row, col]
-                        if v < lower:
-                            clipped_sum += lower
-                        elif v > upper:
-                            clipped_sum += upper
-                        else:
-                            clipped_sum += v
+            for position in range(first, last):
+                value = history[position]
+                if value < lower:
+                    clipped_sum += lower
+                elif value > upper:
+                    clipped_sum += upper
+                else:
+                    clipped_sum += value
 
             winsorized_mean[gid] = clipped_sum / win_count
 
@@ -1786,69 +1303,6 @@ def group_backfill_kernel(
 # ============================================================================
 # Cross-sectional kernels
 # ============================================================================
-
-
-@njit(cache=True)
-def _inv_norm_approx(p: float) -> float:
-    """Approximate inverse normal CDF (Abramowitz and Stegun).
-
-    Accurate to ~1e-9 for p in (0, 1).
-    """
-    if p <= 0.0:
-        return -np.inf
-    if p >= 1.0:
-        return np.inf
-
-    # Coefficients for rational approximation
-    a = np.array([
-        -3.969683028665376e01,
-        2.209460984245205e02,
-        -2.759285104469687e02,
-        1.383577518672690e02,
-        -3.066479806614716e01,
-        2.506628277459239e00,
-    ])
-    b = np.array([
-        -5.447609879822406e01,
-        1.615858368580409e02,
-        -1.556989798598866e02,
-        6.680131188771972e01,
-        -1.328068155288572e01,
-    ])
-    c = np.array([
-        -7.784894002430293e-03,
-        -3.223964580411365e-01,
-        -2.400758277161838e00,
-        -2.549732539343734e00,
-        4.374664141464968e00,
-        2.938163982698783e00,
-    ])
-    d = np.array([
-        7.784695709041462e-03,
-        3.224671290700398e-01,
-        2.445134137142996e00,
-        3.754408661907416e00,
-    ])
-
-    p_low = 0.02425
-    p_high = 1.0 - p_low
-
-    if p < p_low:
-        # Lower tail
-        q = np.sqrt(-2.0 * np.log(p))
-        return (((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / \
-               ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0)
-    elif p <= p_high:
-        # Central region
-        q = p - 0.5
-        r = q * q
-        return (((((a[0]*r + a[1])*r + a[2])*r + a[3])*r + a[4])*r + a[5]) * q / \
-               (((((b[0]*r + b[1])*r + b[2])*r + b[3])*r + b[4])*r + 1.0)
-    else:
-        # Upper tail
-        q = np.sqrt(-2.0 * np.log(1.0 - p))
-        return -(((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / \
-                ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0)
 
 
 @njit(cache=True, parallel=True)
@@ -1912,7 +1366,7 @@ def quantile_transform_2d(
 
             # Apply inverse CDF
             if driver == 0:  # gaussian
-                transformed = _inv_norm_approx(shifted) * sigma
+                transformed = norm_inv_cdf(shifted) * sigma
             elif driver == 1:  # uniform
                 transformed = (shifted - 0.5) * 2.0 * sigma
             else:  # cauchy

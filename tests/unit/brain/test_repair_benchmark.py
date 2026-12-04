@@ -13,7 +13,8 @@ from alphalab.sim.store import FeatureStore
 from tests.unit.sim.conftest import put_matrix, put_universe, write_calendar
 
 
-def test_repair_benchmark_freezes_selection_and_uses_equal_caps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("holdout_sign", [-1, 1])
+def test_repair_benchmark_freezes_selection_and_uses_equal_caps(tmp_path, monkeypatch, holdout_sign):
     root = tmp_path / "lake" / "alphalab"
     dates = [date(year, month, 4) for year in range(2014, 2024) for month in range(1, 13)]
     holdout = [date(2024, 1, 4), date(2024, 2, 4)]
@@ -43,7 +44,7 @@ def test_repair_benchmark_freezes_selection_and_uses_equal_caps(tmp_path, monkey
         weights = pl.DataFrame({"date": days, **{str(i): [200_000.0] * len(days) for i in range(100)}})
         if "ts_decay_linear" in expr:
             weights = weights.with_columns(pl.lit(2_000_000.0).alias("0"))
-        level = -20_000.0 if not in_sample and settings.decay else 20_000.0
+        level = 20_000.0 * (holdout_sign if not in_sample and settings.decay else 1)
         pnl = pl.DataFrame({"date": days, "pnl": [level + (-1)**i * 15_000.0 for i in range(len(days))]})
         turnover = 0.80 if expr == bad_expr and not settings.decay else 0.40
         counts = pl.Series([50] * len(days))
@@ -61,7 +62,8 @@ def test_repair_benchmark_freezes_selection_and_uses_equal_caps(tmp_path, monkey
     assert shuffled["selected_rule"] == "longer_horizon"
     assert result["summary"]["random"]["rules"]["linear_decay"]["successes"] == 0
     assert result["acceptance"]["beats_random"] is True
-    assert result["acceptance"]["holdout_survival_at_least_control"] is False
+    assert fixed["holdout"]["survived"] is (holdout_sign > 0)
+    assert result["acceptance"]["holdout_survival_at_least_control"] is (holdout_sign > 0)
     assert result["arms"]["no_repair"]["A002"]["holdout"]["survived"]
     assert all(phases[:-3]) and phases[-3:] == [False] * 3
     assert not (root / RepairJournal.RELATIVE_PATH).exists()

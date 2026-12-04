@@ -88,14 +88,23 @@ class TestFundamentalHandler:
         )
         assert result['status'] == 'success'
 
-    def test_process_symbol_without_cik(self, handler, mock_deps):
-        mock_deps['cik_resolver'].get_cik.return_value = '0000320193'
-        mock_deps['data_publishers'].publish_fundamental.return_value = {'status': 'success'}
+    def test_upload_omits_symbols_without_cik(self, handler, mock_deps):
+        mock_deps['universe_manager'].load_symbols_for_year.return_value = ['AAPL', 'NOCIK']
+        mock_deps['cik_resolver'].batch_prefetch_ciks.return_value = {
+            'AAPL': '0000320193',
+            'NOCIK': None,
+        }
+        mock_deps['security_master'].get_security_id.return_value = 100
+        publish = mock_deps['data_publishers'].publish_fundamental
+        publish.return_value = {'status': 'success'}
 
-        result = handler._process_symbol('AAPL', '2020-01-01', '2020-12-31', False, None, 100)
+        result = handler.upload('2020-01-01', '2020-12-31')
 
-        mock_deps['cik_resolver'].get_cik.assert_called_once_with('AAPL', '2020-06-30', year=2020)
-        assert result['status'] == 'success'
+        mock_deps['cik_resolver'].get_cik.assert_not_called()
+        publish.assert_called_once()
+        assert publish.call_args.kwargs['sym'] == 'AAPL'
+        assert publish.call_args.kwargs['cik'] == '0000320193'
+        assert result['success'] == 1
 
     def test_process_symbol_without_security_id(self, handler, mock_deps):
         """Test that _process_symbol skips when security_id is None."""

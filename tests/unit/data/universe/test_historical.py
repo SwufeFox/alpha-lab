@@ -6,6 +6,7 @@ import pytest
 from unittest.mock import Mock, patch
 import polars as pl
 from datetime import date
+from itertools import combinations_with_replacement
 
 
 class TestGetHistUniverseLocal:
@@ -48,6 +49,21 @@ class TestGetHistUniverseLocal:
         # Actually OLDCO is active 2010-2015, so 2012 should return OLDCO
         tickers = result_2012["Ticker"].to_list()
         assert "OLDCO" in tickers
+
+    @pytest.mark.parametrize("year", [2022, 2023, 2024, 2025])
+    def test_year_membership_is_the_inclusive_lifetime_overlap(self, year):
+        """A security can belong to a past universe even after it delists (2a96abb)."""
+        from alphalab.data.universe.historical import get_hist_universe_local
+
+        boundaries = [date(2022, 12, 31), date(2023, 1, 1), date(2023, 12, 31), date(2024, 1, 1)]
+        lifetimes = list(combinations_with_replacement(boundaries, 2))
+        tickers = [f"S{i}" for i in range(len(lifetimes))]
+        master = Mock(master_tb=pl.DataFrame({
+            "symbol": tickers, "company": tickers,
+            "start_date": [start for start, _ in lifetimes], "end_date": [end for _, end in lifetimes],
+        }))
+        expected = {symbol for symbol, (start, end) in zip(tickers, lifetimes, strict=True) if start.year <= year <= end.year}
+        assert set(get_hist_universe_local(year, security_master=master)["Ticker"]) == expected
 
     def test_deduplicates_tickers(self):
         """Test that duplicate tickers are removed."""

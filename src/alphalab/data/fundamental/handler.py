@@ -80,13 +80,13 @@ class FundamentalHandler(BaseHandler):
             task = progress.add_task("", total=total)
 
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {
+                futures = [
                     executor.submit(
                         self._process_symbol, sym, start_date, end_date, overwrite,
-                        cik_map.get(sym), security_id_cache.get(sym)
-                    ): sym
+                        cik_map[sym], security_id_cache.get(sym)
+                    )
                     for sym in symbols_with_cik
-                }
+                ]
 
                 for future in as_completed(futures):
                     result = future.result()
@@ -101,14 +101,10 @@ class FundamentalHandler(BaseHandler):
         start_date: str,
         end_date: str,
         overwrite: bool,
-        cik: Optional[str],
+        cik: str,
         security_id: Optional[int]
     ) -> Dict[str, Any]:
         """Process fundamental data for a single symbol."""
-        if cik is None:
-            reference_year = int(end_date[:4])
-            cik = self.cik_resolver.get_cik(sym, f"{reference_year}-06-30", year=reference_year)
-
         if security_id is None:
             self.logger.debug(f"Skipping {sym}: no security_id")
             return {'symbol': sym, 'status': 'skipped', 'error': 'No security_id'}

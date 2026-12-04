@@ -8,6 +8,12 @@ from alphalab.api.backend import StorageBackend
 from alphalab.api.types import SecurityInfo
 
 
+def _active_on(as_of: date) -> pl.Expr:
+    return (pl.col("start_date") <= as_of) & (
+        pl.col("end_date").is_null() | (pl.col("end_date") >= as_of)
+    )
+
+
 class SecurityMaster:
     """Point-in-time security master lookup.
 
@@ -62,11 +68,7 @@ class SecurityMaster:
         """
         df = self._load()
 
-        pit_filter = None
-        if as_of is not None:
-            pit_filter = (pl.col("start_date") <= as_of) & (
-                pl.col("end_date").is_null() | (pl.col("end_date") >= as_of)
-            )
+        pit_filter = _active_on(as_of) if as_of is not None else None
 
         for col in ["symbol", "security_id", "cik"]:
             if col not in df.columns:
@@ -79,10 +81,7 @@ class SecurityMaster:
                 return self._to_security_info(matches.row(0, named=True))
             # Apply point-in-time filter
             if pit_filter is None:
-                effective = date.today() - timedelta(days=1)
-                pit_filter = (pl.col("start_date") <= effective) & (
-                    pl.col("end_date").is_null() | (pl.col("end_date") >= effective)
-                )
+                pit_filter = _active_on(date.today() - timedelta(days=1))
             pit = matches.filter(pit_filter)
             if len(pit) > 0:
                 return self._to_security_info(pit.row(0, named=True))
@@ -135,13 +134,8 @@ class SecurityMaster:
 
         query_lower = query.lower()
 
-        # Filter by PIT and match
-        pit_filter = (pl.col("start_date") <= as_of) & (
-            pl.col("end_date").is_null() | (pl.col("end_date") >= as_of)
-        )
-
         result = df.filter(
-            pit_filter
+            _active_on(as_of)
             & (
                 pl.col("symbol").str.to_lowercase().str.contains(query_lower)
                 | pl.col("company").str.to_lowercase().str.contains(query_lower)

@@ -15,6 +15,7 @@ from alphalab.brain.repair.report import disagreements
 from alphalab.sim.alpha101 import load_library
 from alphalab.sim.metrics import Metrics
 from alphalab.sim.settings import SimSettings
+from alphalab.sim.store import FeatureStore
 from tests.unit.sim.conftest import put_matrix, put_universe, write_calendar
 
 
@@ -100,22 +101,52 @@ def test_repair_disagreement_matches_the_card_expression_and_settings(tmp_path, 
     pool.set_status(pid, "pooled")
     pool.set_status(pid, "handed_off")
     feedback = tmp_path / "checks.json"
-    feedback.write_text(json.dumps({"sharpe": False}), encoding="utf-8")
+    observed = {"sharpe": False, "turnover": True, "correlation": False}
+    feedback.write_text(json.dumps(observed), encoding="utf-8")
     assert run(monkeypatch, "record", pid, "--pool-root", str(pool.root), "--brain-alpha-id", "abc123",
                "--checks-json", str(feedback), "--status", "brain_checked") == 0
-    assert pool.get(pid).feedback["checks"] == {"sharpe": False}
+    assert pool.get(pid).feedback["checks"] == observed
     assert run(monkeypatch, "record", pid, "--pool-root", str(pool.root), "--status", "submitted") == 0
-    assert pool.get(pid).feedback["checks"] == {"sharpe": False}
+    assert pool.get(pid).feedback["checks"] == observed
     journal = RepairJournal(tmp_path)
-    for i, (expr, conv) in enumerate((("rank ( close );", "current"), ("rank(open)", "current"),
-                                      ("rank(close)", "old"))):
+    attempts = [
+        # rule, expression, calibration, decay, local check, verdict, successful repair
+        ("match", "rank ( close );", "current", 0, "sharpe", True, True),
+        ("match", "rank(close)", "current", 0, "sharpe", False, True),
+        ("agree", "rank(close)", "current", 0, "turnover", True, True),
+        ("wrong-expr", "rank(open)", "current", 0, "sharpe", True, True),
+        ("wrong-settings", "rank(close)", "current", 4, "sharpe", True, True),
+        ("wrong-calibration", "rank(close)", "old", 0, "sharpe", True, True),
+        ("corr-only", "rank(close)", "current", 0, "correlation", True, True),
+        ("failed-repair", "rank(close)", "current", 0, "sharpe", True, False),
+    ]
+    for i, (rule, expr, calibration, decay, check, passed, success) in enumerate(attempts):
         attempt = str(i)
-        journal.begin_repair("card", attempt, budget=3, max_repairs=3, calibration_id=conv,
-                             context_key="key", rule_id=attempt, details={})
-        child = {"expression": expr, "settings": SimSettings().to_brain(),
-                 "checks": {"lines": [{"name": "sharpe", "passed": True}]}}
-        journal.finish_repair("card", attempt, outcome={"child": child}, success=True)
-    assert disagreements(journal, pool, "current") == [("0", 1, 1)]
+        journal.begin_repair("card", attempt, budget=len(attempts), max_repairs=len(attempts),
+                             calibration_id=calibration, context_key="key", rule_id=rule, details={})
+        child = {"expression": expr, "settings": SimSettings(decay=decay).to_brain(),
+                 "checks": {"lines": [{"name": check, "passed": passed}]}}
+        journal.finish_repair("card", attempt, outcome={"child": child}, success=success)
+    assert disagreements(journal, pool, "current") == [("agree", 0, 1), ("match", 1, 1)]
+    assert run(monkeypatch, "record", pid, "--pool-root", str(pool.root), "--status", "submitted",
+               "--brain-alpha-id", "another-id") == 0
+    assert pool.get(pid).feedback["checks"] is None
+    assert disagreements(journal, pool, "current") == []
+
+
+def test_invalid_feedback_file_leaves_handoff_unchanged(tmp_path, monkeypatch, capsys):
+    pool = Pool(tmp_path)
+    pid = _pooled(pool, "rank(close)", 2.0, 1)
+    pool.set_status(pid, "handed_off")
+    before = pool.get(pid)
+    source = tmp_path / "checks.json"
+    for payload in (None, "{bad", "[]", "{}", '{"sharpe": 1}', '{"sharpe": "false"}'):
+        if payload is not None:
+            source.write_text(payload, encoding="utf-8")
+        assert run(monkeypatch, "record", pid, "--pool-root", str(tmp_path), "--status", "submitted",
+                   "--brain-alpha-id", "abc", "--checks-json", str(source)) == 1, payload
+        assert capsys.readouterr().out.startswith("error: ")
+        assert pool.get(pid) == before
 
 
 def test_record_rejects_illegal_transition_without_writing(tmp_path, monkeypatch, capsys):
@@ -137,22 +168,24 @@ def test_add_invalid_settings_json(tmp_path, monkeypatch, capsys):
     assert Pool(tmp_path).members({"candidate", "pooled", "rejected"}) == []
 
 
-def test_add_invalid_expression(tmp_path, monkeypatch, capsys):
-    from unittest import mock
-
-    from alphalab.dsl import AlphaParseError
-
-    class Stub:
-        def sessions(self, a, b):
-            return np.array(["2024-06-28"], dtype="datetime64[D]")
-
-        def as_of(self, end):
-            return self
-
-    with mock.patch("alphalab.sim.store.FeatureStore.from_env", return_value=Stub()),          mock.patch("alphalab.sim.settings.Conventions.load", return_value=object()),          mock.patch("alphalab.brain.pool.export.simulate", side_effect=AlphaParseError("Invalid expression syntax")):
-        assert run(monkeypatch, "add", "--pool-root", str(tmp_path), "--expr", "rank((", "--rationale", "r") == 1
-    assert capsys.readouterr().out.startswith("error: Invalid expression syntax")
-    assert Pool(tmp_path).members({"candidate", "pooled", "rejected"}) == []
+def test_add_invalid_expression_or_simulation_settings(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "lake"
+    days = [date(2023, 12, 29), date(2024, 1, 2)]
+    write_calendar(root, days)
+    put_matrix(root, "close", days, [[1.0], [2.0]], (1,))
+    put_universe(root, "TOP3000", [(day, 1) for day in days])
+    monkeypatch.setattr(FeatureStore, "from_env", lambda: FeatureStore(root))
+    cases = [
+        ("rank((", "{}", "Invalid expression syntax"),
+        ("ops.not_an_operator(close)", "{}", "Unknown operator: ops.not_an_operator"),
+        ("rank(missing_field)", "{}", "Unknown variable: missing_field"),
+        ("rank(close)", '{"delay": -1}', "delay, decay and pnl_lag must be >= 0"),
+    ]
+    for expression, settings, diagnostic in cases:
+        assert run(monkeypatch, "add", "--pool-root", str(tmp_path), "--expr", expression,
+                   "--settings", settings, "--rationale", "r") == 1, (expression, settings)
+        assert capsys.readouterr().out.startswith(f"error: {diagnostic}")
+        assert Pool(tmp_path).members({"candidate", "pooled", "rejected"}) == []
 
 
 def test_calibration_alpha_pool_lifecycle_without_s3(tmp_path, monkeypatch, capsys):

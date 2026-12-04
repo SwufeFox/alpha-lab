@@ -237,13 +237,7 @@ class LocalStorageClient:
         """
         prefix_path = self._key_to_path(Prefix)
 
-        # Handle case where prefix is a directory
-        if prefix_path.is_dir():
-            search_path = prefix_path
-            prefix_filter = ''
-        else:
-            search_path = prefix_path.parent
-            prefix_filter = prefix_path.name
+        search_path = prefix_path if prefix_path.is_dir() else prefix_path.parent
 
         contents: List[Dict[str, Any]] = []
         common_prefixes: List[Dict[str, str]] = []

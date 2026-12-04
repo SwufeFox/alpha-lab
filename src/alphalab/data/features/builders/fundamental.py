@@ -9,6 +9,8 @@ from pathlib import Path
 
 import polars as pl
 
+from alphalab.data.features.registry import _DERIVED_FORMULAS
+
 
 class FundamentalFeatureBuilder:
     """Reads raw fundamental parquet files and produces wide tables with forward-fill."""
@@ -92,47 +94,27 @@ class FundamentalFeatureBuilder:
         return sorted(common)
 
     @staticmethod
-    def _binop(
-        a: pl.DataFrame,
-        b: pl.DataFrame,
-        sids: list[str],
-        op: str,
-    ) -> pl.DataFrame:
-        """Apply a binary operation (+, -, *) across matching security columns."""
-        merged = a.select("Date", *sids).join(
-            b.select("Date", *[pl.col(c).alias(f"{c}_b") for c in sids]),
+    def _binop(a: pl.DataFrame, b: pl.DataFrame, sids: list[str], op: str) -> pl.DataFrame:
+        """Align operands by Date and apply one step of a derived formula."""
+        lhs_suffix, rhs_suffix = ("_num", "_den") if op == "/" else ("", "_b")
+        merged = a.select("Date", *[pl.col(c).alias(f"{c}{lhs_suffix}") for c in sids]).join(
+            b.select("Date", *[pl.col(c).alias(f"{c}{rhs_suffix}") for c in sids]),
             on="Date",
             how="left",
         )
-        ops = {
-            "+": lambda c: (pl.col(c) + pl.col(f"{c}_b")).alias(c),
-            "-": lambda c: (pl.col(c) - pl.col(f"{c}_b")).alias(c),
-            "*": lambda c: (pl.col(c) * pl.col(f"{c}_b")).alias(c),
-        }
-        return merged.select("Date", *[ops[op](c) for c in sids])
 
-    @staticmethod
-    def _safe_div(
-        num_df: pl.DataFrame, den_df: pl.DataFrame, sids: list[str]
-    ) -> pl.DataFrame:
-        """Divide num_df by den_df, returning null where denominator is zero."""
-        merged = num_df.select(
-            "Date", *[pl.col(c).alias(f"{c}_num") for c in sids]
-        ).join(
-            den_df.select("Date", *[pl.col(c).alias(f"{c}_den") for c in sids]),
-            on="Date",
-            how="left",
-        )
-        return merged.select(
-            "Date",
-            *[
-                pl.when(pl.col(f"{c}_den") != 0)
-                .then(pl.col(f"{c}_num") / pl.col(f"{c}_den"))
-                .otherwise(None)
-                .alias(c)
-                for c in sids
-            ],
-        )
+        def expression(sid: str) -> pl.Expr:
+            lhs = pl.col(f"{sid}{lhs_suffix}")
+            rhs = pl.col(f"{sid}{rhs_suffix}")
+            if op == "/":
+                return pl.when(rhs != 0).then(lhs / rhs).otherwise(None)
+            if op == "+":
+                return lhs + rhs
+            if op == "-":
+                return lhs - rhs
+            raise ValueError(f"Unknown derived field operation: {op}")
+
+        return merged.select("Date", *[expression(sid).alias(sid) for sid in sids])
 
     def _empty_wide(self, trading_days: list[date]) -> pl.DataFrame:
         """Return a timestamp-only DataFrame (used when no common sids exist)."""
@@ -149,59 +131,15 @@ class FundamentalFeatureBuilder:
     ) -> pl.DataFrame:
         """Build derived fundamental fields from already-built dependencies."""
 
-        # Simple two-operand formulas: (field, op, left_key, right_key)
-        _TWO_OP = {
-            "debt":               ("+", "debt_lt", "debt_st"),
-            "ebitda":             ("+", "operating_income", "depre_amort"),
-            "working_capital":    ("-", "assets_curr", "liabilities_curr"),
-            "eps":                ("/", "income", "sharesout"),
-            "bookvalue_ps":       ("/", "equity", "sharesout"),
-            "current_ratio":      ("/", "assets_curr", "liabilities_curr"),
-            "return_equity":      ("/", "income", "equity"),
-            "return_assets":      ("/", "income", "assets"),
-            "sales_ps":           ("/", "sales", "sharesout"),
-            "inventory_turnover": ("/", "cogs", "inventory"),
-        }
-
-        if field_name in _TWO_OP:
-            op, left_key, right_key = _TWO_OP[field_name]
-            sids = self._common_sids(security_ids, built[left_key], built[right_key])
+        if field_name in _DERIVED_FORMULAS:
+            dependencies, operations = _DERIVED_FORMULAS[field_name]
+            result, *remaining = (built[key] for key in dependencies)
+            sids = self._common_sids(security_ids, result, *remaining)
             if not sids:
                 return self._empty_wide(trading_days)
-            if op == "/":
-                return self._safe_div(built[left_key], built[right_key], sids)
-            return self._binop(built[left_key], built[right_key], sids, op)
-
-        # a + b - c pattern
-        if field_name == "invested_capital":
-            sids = self._common_sids(security_ids, built["equity"], built["debt_lt"], built["cash"])
-            if not sids:
-                return self._empty_wide(trading_days)
-            return self._binop(
-                self._binop(built["equity"], built["debt_lt"], sids, "+"),
-                built["cash"], sids, "-",
-            )
-
-        if field_name == "enterprise_value":
-            sids = self._common_sids(security_ids, built["cap"], built["debt_lt"], built["cash"])
-            if not sids:
-                return self._empty_wide(trading_days)
-            return self._binop(
-                self._binop(built["cap"], built["debt_lt"], sids, "+"),
-                built["cash"], sids, "-",
-            )
-
-        # a + b + c pattern
-        if field_name == "operating_expense":
-            sids = self._common_sids(
-                security_ids, built["cogs"], built["sga_expense"], built["depre_amort"]
-            )
-            if not sids:
-                return self._empty_wide(trading_days)
-            return self._binop(
-                self._binop(built["cogs"], built["sga_expense"], sids, "+"),
-                built["depre_amort"], sids, "+",
-            )
+            for op, operand in zip(operations, remaining, strict=True):
+                result = self._binop(result, operand, sids, op)
+            return result
 
         # QoQ growth approximation
         if field_name == "sales_growth":

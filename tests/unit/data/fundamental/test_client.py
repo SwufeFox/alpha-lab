@@ -883,6 +883,13 @@ def test_unframed_ytd_and_restated_quarter_use_their_own_filing_dates(concept, t
         ("2025-04-05", "2024-10-01", 45),
     ]
 
+    # Replaying only the disclosures available on each filing date must reproduce that prefix (550ae19).
+    for cutoff in sorted({fact["filed"] for fact in facts}):
+        known = [fact for fact in facts if fact["filed"] <= cutoff]
+        prefix = EDGARDataSource("0001", {"facts": {"us-gaap": {tag: {"units": {"USD": known}}}}})
+        expected = [(row.timestamp, row.start_date, row.value) for row in quarters if str(row.timestamp) <= cutoff]
+        assert [(row.timestamp, row.start_date, row.value) for row in prefix.extract_concept(concept)] == expected
+
 
 class TestEDGARDataSource:
     """Test EDGARDataSource class"""

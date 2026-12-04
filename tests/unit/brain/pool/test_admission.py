@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from itertools import product
 
 import numpy as np
 import pytest
@@ -180,21 +181,40 @@ def test_improvement_negative_other_sharpe():
     assert not correlation_check(_series(a), -0.01, zero).passed
 
 
-@pytest.mark.parametrize("new,other", [(float("nan"), 2.0), (2.0, float("nan")), (float("inf"), float("nan"))])
-def test_nan_sharpe_never_beats(new, other):
-    a = _rand(1)
-    r = correlation_check(_series(a), new, {"P000001": (_series(a), other)})
-    assert not r.passed and r.blocking == ["P000001"]
+@pytest.mark.parametrize(("incumbent", "cutoff"), [(-2.0, -1.8), (0.0, 0.0), (2.0, 2.2)])
+def test_improvement_cutoff_for_each_sharpe_sign(incumbent, cutoff):
+    pnl = _series([-1, 1] * 125)
+    others = {"P000001": (pnl, incumbent)}
+    for delta, passes in [(-0.01, False), (0.0, True), (0.01, True)]:
+        outcome = correlation_check(pnl, cutoff + delta, others)
+        assert outcome.passed is passes
+        assert outcome.blocking == ([] if passes else ["P000001"])
+        assert outcome.max_corr == pytest.approx(1.0)
 
 
-def test_admit_non_candidate_raises_without_writing(tmp_path):
+def test_nonfinite_sharpe_never_earns_the_correlation_exception():
+    pnl = _series([-1, 1] * 125)
+    sharpes = (2.0, float("nan"), float("inf"), -float("inf"))
+    for new, other in product(sharpes, repeat=2):
+        if new == other == 2.0:
+            continue
+        outcome = correlation_check(pnl, new, {"P000001": (pnl, other)})
+        assert not outcome.passed and outcome.blocking == ["P000001"], (new, other)
+
+
+@pytest.mark.parametrize("path", [
+    ("pooled",), ("pooled", "handed_off"), ("pooled", "handed_off", "brain_checked"),
+    ("pooled", "handed_off", "brain_checked", "submitted"), ("rejected",),
+])
+def test_admit_non_candidate_raises_without_writing(tmp_path, path):
     pool = Pool(tmp_path)
-    m = _add(pool, "a", _rand(1))
-    pool.set_status(m, "pooled")
-    pool.set_correlation(m, 0.33, "P000099")
+    member = _add(pool, "a", _rand(1))
+    for status in path:
+        pool.set_status(member, status)
+    pool.set_correlation(member, 0.33, "P000099")
     other = _add(pool, "b", _rand(2))
     pool.set_status(other, "pooled")
-    with pytest.raises(PoolStateError):
-        admit(pool, m)
-    e = pool.get(m)
-    assert (e.max_corr, e.max_corr_id, e.status) == (0.33, "P000099", "pooled")
+    before = pool.get(member)
+    with pytest.raises(PoolStateError, match=f"requires status candidate, got {path[-1]}"):
+        admit(pool, member)
+    assert pool.get(member) == before

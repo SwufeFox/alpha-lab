@@ -21,6 +21,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def _serialize_metadata(metadata: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        key: json.dumps(value) if isinstance(value, (list, dict)) else str(value)
+        for key, value in metadata.items()
+    }
+
+
 class DataPublishers:
     """
     Handles publishing market data to local storage.
@@ -126,12 +133,7 @@ class DataPublishers:
                 'trading_days': str(len(combined_df)),
             }
 
-            s3_metadata_prepared = {
-                k: json.dumps(v) if isinstance(v, (list, dict)) else str(v)
-                for k, v in s3_metadata.items()
-            }
-
-            self.upload_fileobj(buffer, s3_key, s3_metadata_prepared)
+            self.upload_fileobj(buffer, s3_key, _serialize_metadata(s3_metadata))
 
             return {'symbol': sym, 'status': 'success', 'error': None}
 
@@ -251,12 +253,8 @@ class DataPublishers:
                 'latest_filing_date': str(latest_date),
                 'latest_accn': str(latest_accn)
             }
-            s3_metadata_prepared = {
-                k: json.dumps(v) if isinstance(v, (list, dict)) else str(v)
-                for k, v in s3_metadata.items()
-            }
 
-            self.upload_fileobj(buffer, s3_key, s3_metadata_prepared)
+            self.upload_fileobj(buffer, s3_key, _serialize_metadata(s3_metadata))
 
             return {'symbol': sym, 'status': 'success', 'error': None, 'cik': cik}
 
@@ -308,12 +306,8 @@ class DataPublishers:
                 'count': str(len(symbols)),
                 'source': source
             }
-            s3_metadata_prepared = {
-                k: json.dumps(v) if isinstance(v, (list, dict)) else str(v)
-                for k, v in s3_metadata.items()
-            }
 
-            self.upload_fileobj(buffer, s3_key, s3_metadata_prepared)
+            self.upload_fileobj(buffer, s3_key, _serialize_metadata(s3_metadata))
 
             return {
                 'status': 'success',

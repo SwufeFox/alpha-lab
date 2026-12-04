@@ -169,3 +169,30 @@ def test_clear_etag_drops_sidecar(tmp_path):
     clear_etag(p)
     assert not (tmp_path / "x.parquet.etag").exists()
     clear_etag(p)  # missing: no error
+
+
+@pytest.mark.parametrize("size_matches", [False, True])
+def test_mirror_recovers_after_download_leaves_full_size_invalid_bytes(lake, s3, size_matches):
+    key = "alphalab/reports/mirror.json"
+    mirror = lake.local_path(key)
+    mirror.parent.mkdir(parents=True)
+    mirror.write_bytes(b"same" if size_matches else b"a")
+    sidecar = mirror.with_name(mirror.name + ".etag")
+    sidecar.write_text("old" if size_matches else "current")
+    _listing(s3, key, 4, '"current"')
+
+    def interrupted(bucket, key, filename):
+        assert not sidecar.exists()
+        mirror.write_bytes(b"junk")
+        raise OSError("interrupted download")
+
+    s3.download_file.side_effect = interrupted
+    with pytest.raises(OSError, match="interrupted download"):
+        lake.mirror("alphalab/reports/")
+    assert mirror.read_bytes() == b"junk" and not sidecar.exists()
+
+    s3.download_file.side_effect = lambda bucket, key, filename: mirror.write_bytes(b"good")
+    lake.mirror("alphalab/reports/")
+    assert mirror.read_bytes() == b"good" and sidecar.read_text() == "current"
+    lake.mirror("alphalab/reports/")
+    assert s3.download_file.call_count == 2

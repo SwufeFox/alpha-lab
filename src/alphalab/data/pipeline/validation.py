@@ -26,32 +26,20 @@ class Validator:
         :param prefix: Prefix/directory to list (e.g., 'data/fundamental')
         :return: List of full object keys under the prefix
         """
-        if self.storage_client is None:
-            return self._list_local_files_from_env(prefix)
-        return self._list_local_files(prefix)
+        base_path = self._base_path()
+        local_dir = base_path / prefix
+        if not local_dir.exists():
+            return []
+        return [
+            str(path.relative_to(base_path)).replace('\\', '/')
+            for path in local_dir.rglob('*')
+            if path.is_file() and not path.name.startswith('.')
+        ]
 
-    def _list_local_files_from_env(self, prefix: str) -> list[str]:
-        """List all files under a local directory prefix using LOCAL_STORAGE_PATH."""
-        local_path = os.path.expanduser(os.getenv('LOCAL_STORAGE_PATH', ''))
-        files = []
-        local_dir = Path(local_path) / prefix
-        if local_dir.exists():
-            for file_path in local_dir.rglob('*'):
-                if file_path.is_file() and not file_path.name.startswith('.'):
-                    rel_path = file_path.relative_to(Path(local_path))
-                    files.append(str(rel_path).replace('\\', '/'))
-        return files
-
-    def _list_local_files(self, prefix: str) -> list[str]:
-        """List all files under a local directory prefix using storage client."""
-        files = []
-        local_dir = self.storage_client.base_path / prefix
-        if local_dir.exists():
-            for file_path in local_dir.rglob('*'):
-                if file_path.is_file() and not file_path.name.startswith('.'):
-                    rel_path = file_path.relative_to(self.storage_client.base_path)
-                    files.append(str(rel_path).replace('\\', '/'))
-        return files
+    def _base_path(self) -> Path:
+        if self.storage_client is not None:
+            return self.storage_client.base_path
+        return Path(os.path.expanduser(os.getenv('LOCAL_STORAGE_PATH', '')))
 
     def data_exists(
             self,
@@ -82,11 +70,7 @@ class Validator:
         else:
             raise ValueError(f'Expected data_type is ticks or fundamental, got {data_type} instead')
 
-        if self.storage_client is not None:
-            local_file = self.storage_client.base_path / key
-        else:
-            local_path = os.path.expanduser(os.getenv('LOCAL_STORAGE_PATH', ''))
-            local_file = Path(local_path) / key
+        local_file = self._base_path() / key
 
         if not local_file.exists():
             return False
@@ -106,10 +90,4 @@ class Validator:
     def top_3000_exists(self, year: int, month: int) -> bool:
         key = f"data/meta/universe/{year}/{month:02d}/top3000.txt"
 
-        if self.storage_client is not None:
-            local_file = self.storage_client.base_path / key
-        else:
-            local_path = os.path.expanduser(os.getenv('LOCAL_STORAGE_PATH', ''))
-            local_file = Path(local_path) / key
-
-        return local_file.exists()
+        return (self._base_path() / key).exists()

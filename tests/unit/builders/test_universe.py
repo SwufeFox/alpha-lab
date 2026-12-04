@@ -1,5 +1,7 @@
 import datetime as dt
 import json
+from itertools import groupby
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import pytest
@@ -359,3 +361,36 @@ def test_write_universes_drops_stale_sidecars_before_writing(tmp_path):
     lake = Lake()
     write_universes(u, lake, RULE, {}, years=range(2015, 2016))
     assert lake.puts == ["alphalab/universe/top1/year=2015.parquet", "alphalab/universe/top1/year=2015.meta.json"]
+
+
+@pytest.mark.parametrize("rebalance", ["daily", "monthly", "quarterly"])
+def test_membership_provenance_and_ranks_ignore_future_prices(rebalance):
+    cutoff = D(2015, 1, 1) if rebalance == "quarterly" else D(2015, 2, 2)
+    rule = UniverseRule(lookback=2, rebalance=rebalance)
+    baseline = panel({1: (10.0, 100), 2: (5.0, 100), 3: (1.0, 100)})
+    changed = panel({1: (10.0, 100), 2: (lambda d: 5.0 if d < cutoff else 1e6, 100), 3: (1.0, 100)})
+    expected = build_universes(baseline, CAL, sizes=(1, 2), rule=rule)
+    through_cutoff = pl.col("date") <= cutoff
+    actual = build_universes(changed, CAL, sizes=(1, 2), rule=rule)
+    for size in (1, 2):
+        assert actual[size].filter(through_cutoff).equals(expected[size].filter(through_cutoff))
+
+    def period(day):
+        if rebalance == "daily":
+            return day
+        months_per_rebalance = 1 if rebalance == "monthly" else 3
+        return day.year, (day.month - 1) // months_per_rebalance
+
+    zone = ZoneInfo("America/New_York")
+    by_date = {}
+    for _, dates in groupby(CAL, key=period):
+        first = next(dates)
+        if first != CAL[0]:
+            timestamp = dt.datetime.combine(first, dt.time.min, zone).astimezone(dt.timezone.utc)
+            by_date.update((day, timestamp) for day in (first, *dates))
+    for size in (1, 2):
+        assert actual[size].height == size * len(by_date)
+        assert all(
+            source == "alphalab_universe" and available_at == by_date[day]
+            for day, _, source, available_at in actual[size].iter_rows()
+        )

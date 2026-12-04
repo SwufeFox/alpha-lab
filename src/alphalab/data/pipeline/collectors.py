@@ -73,6 +73,14 @@ class TicksDataCollector(DataCollector):
 
         return df
 
+    def _normalize_daily_bars(
+        self, symbols: List[str], symbol_bars: Dict[str, List[dict]]
+    ) -> Dict[str, pl.DataFrame]:
+        return {
+            sym: self._normalize_daily_df(self._bars_to_daily_df(symbol_bars.get(sym, [])))
+            for sym in symbols
+        }
+
     def collect_daily_ticks_year(self, sym: str, year: int) -> pl.DataFrame:
         """
         Fetch daily ticks for entire year from Alpaca and return as Polars DataFrame.
@@ -100,11 +108,7 @@ class TicksDataCollector(DataCollector):
         Always uses Alpaca bulk fetch.
         """
         symbol_bars = self.alpaca_ticks.fetch_daily_year_bulk(symbols, year, adjusted=True)
-        result = {}
-        for sym in symbols:
-            df = self._bars_to_daily_df(symbol_bars.get(sym, []))
-            result[sym] = self._normalize_daily_df(df)
-        return result
+        return self._normalize_daily_bars(symbols, symbol_bars)
 
     def collect_daily_ticks_range_bulk(
         self, symbols: List[str], start: str, end: str
@@ -122,11 +126,7 @@ class TicksDataCollector(DataCollector):
         symbol_bars = self.alpaca_ticks.fetch_daily_range_bulk(
             symbols, start_str, end_str, adjusted=True
         )
-        result = {}
-        for sym in symbols:
-            df = self._bars_to_daily_df(symbol_bars.get(sym, []))
-            result[sym] = self._normalize_daily_df(df)
-        return result
+        return self._normalize_daily_bars(symbols, symbol_bars)
 
     def collect_daily_ticks_month(
         self,
@@ -187,11 +187,7 @@ class TicksDataCollector(DataCollector):
             sleep_time=sleep_time,
             adjusted=True
         )
-        result = {}
-        for sym in symbols:
-            df = self._bars_to_daily_df(symbol_bars.get(sym, []))
-            result[sym] = self._normalize_daily_df(df)
-        return result
+        return self._normalize_daily_bars(symbols, symbol_bars)
 
 
 

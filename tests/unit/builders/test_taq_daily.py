@@ -1,4 +1,5 @@
 import datetime as dt
+from itertools import product
 
 import pyarrow as pa
 import pytest
@@ -80,3 +81,29 @@ def test_zero_volume_gives_null_vwap_not_nan():
     r = one(aggregate_day(bars([("AAA", None, 600, 1, 0, 0.0, 1.0, 1.0), ("AAA", None, 500, 1, 0, 5.0, 1.0, 1.0)])))
     assert r["vol_rth"] == 0 and r["vol_all"] == 0
     assert r["vwap_rth"] is None and r["vwap_all"] is None
+
+
+def test_vwap_matches_volume_weighted_price_at_session_boundaries():
+    # Exhaust all 3**4 volume assignments to one bar at each side of the two RTH boundaries.
+    minutes = (569, 570, 959, 960)
+    prices = (2, 3, 5, 11)
+    by_symbol = {
+        f"S{i}": [(minute, volume, price) for minute, volume, price in zip(minutes, volumes, prices, strict=True)]
+        for i, volumes in enumerate(product((0, 1, 3), repeat=4))
+    }
+    data = bars([
+        (symbol, None, minute, 1, volume, float(volume * price), float(price), float(price))
+        for symbol, trades in by_symbol.items() for minute, volume, price in reversed(trades)
+    ])
+    actual = aggregate_day(data).to_pylist()
+    assert len(actual) == len(by_symbol)
+    for row in actual:
+        trades = by_symbol[row["sym_root"]]
+        for scope, selected in (("all", trades), ("rth", trades[1:3])):
+            volume = sum(v for _, v, _ in selected)
+            dollars = sum(v * price for _, v, price in selected)
+            assert (row[f"vol_{scope}"], row[f"dv_{scope}"]) == (volume, dollars)
+            if volume:
+                assert row[f"vwap_{scope}"] == pytest.approx(dollars / volume)
+            else:
+                assert row[f"vwap_{scope}"] is None

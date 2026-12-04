@@ -191,14 +191,16 @@ class FeatureStore:
         """Per column of ``cols``: the first and the last non-null ``field`` value on the sessions after ``end``
         through the calendar's last session (NaN where there is none)."""
         cal = self._cal()
-        cal_end = cal[-1] if len(cal) else _d64(end)
+        after = cal[np.searchsorted(cal, _d64(end), side="right"):]
         first, last = np.full(len(cols), np.nan), np.full(len(cols), np.nan)
-        for y in range(end.year, cal_end.astype(object).year + 1):
+        if not len(after):
+            return first, last
+        for y in range(end.year, after[-1].astype(object).year + 1):
             yr = self._year(field, y)
             if yr is None:
                 continue
             dates, sec, vals, _ = yr
-            rows = np.flatnonzero((dates > _d64(end)) & (dates <= cal_end))
+            rows = np.flatnonzero(_positions(dates, after)[1])
             ci, cok = _positions(sec, cols)
             csel = np.flatnonzero(cok)
             if not len(rows) or not len(csel):

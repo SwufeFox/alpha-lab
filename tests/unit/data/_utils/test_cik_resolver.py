@@ -6,6 +6,7 @@ import datetime as dt
 from unittest.mock import Mock
 
 import polars as pl
+import pytest
 
 from alphalab.data._utils import CIKResolver
 
@@ -23,18 +24,19 @@ class TestCIKResolver:
             }
         )
 
-    def test_get_cik_primary_date(self):
-        """Uses master table for the primary date."""
+    @pytest.mark.parametrize("raw_cik", [1, "1", 320193, "0000320193", 1234567890])
+    def test_get_cik_primary_date(self, raw_cik):
+        """The normalized CIK always round-trips as ten decimal digits (598a234)."""
         security_master = Mock()
         security_master.get_security_id.return_value = "sid_1"
-        security_master.master_tb = self._make_master_tb("sid_1", 320193)
+        security_master.master_tb = self._make_master_tb("sid_1", raw_cik)
 
         logger = Mock()
         resolver = CIKResolver(security_master=security_master, logger=logger)
 
         cik = resolver.get_cik(symbol="AAPL", date="2024-06-30", year=2024)
 
-        assert cik == "0000320193"
+        assert cik == f"{int(raw_cik):010d}"
         security_master.get_security_id.assert_called_once_with(
             symbol="AAPL",
             day="2024-06-30",

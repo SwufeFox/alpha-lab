@@ -1,4 +1,5 @@
-from dataclasses import fields
+from dataclasses import fields, replace
+from itertools import product
 from pathlib import Path
 
 from alphalab.build.universe import UniverseRule
@@ -22,10 +23,17 @@ def test_roundtrip_brain_json():
 
 
 def test_key_without_dates():
-    s, other = SimSettings(), SimSettings(startDate="2019-01-01", endDate="2020-12-31")
-    assert s.key() != other.key()  # the full key still covers the dates
-    assert s.key(dates=False) == other.key(dates=False)
-    assert SimSettings(decay=3).key(dates=False) != s.key(dates=False)
+    base = SimSettings()
+    changes = {"region": "CHN", "universe": "TOP1000", "delay": 0, "decay": 3, "neutralization": "NONE",
+               "truncation": 0.5, "pasteurization": "OFF", "nanHandling": "ON", "unitHandling": "OFF"}
+    assert set(changes) == set(base.to_brain()) - {"startDate", "endDate"}
+    for settings in (base, *(replace(base, **{field: value}) for field, value in changes.items())):
+        windows = [replace(settings, startDate=start, endDate=end)
+                   for start, end in product(("2017-01-01", "2018-01-01"), ("2021-12-31", "2022-12-31"))]
+        assert {s.key(dates=False) for s in windows} == {settings.key(dates=False)}
+        assert len({s.key() for s in windows}) == len(windows)
+        if settings != base:
+            assert settings.key(dates=False) != base.key(dates=False)
 
 
 def test_ui_block_exact():
@@ -64,7 +72,11 @@ def test_config_paths_resolve_from_any_cwd(tmp_path, monkeypatch):
 
     repo = Path(__file__).resolve().parents[3]
     expected = Conventions.load(repo / "configs" / "sim_conventions.yaml")
-    monkeypatch.chdir(tmp_path)  # no configs/ here
+    decoy = tmp_path / "configs"
+    decoy.mkdir()
+    Conventions(booksize=123.0).dump(decoy / "sim_conventions.yaml")
+    (decoy / "alpha101_brain.yaml").write_text("A001: close\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
     assert Conventions.load() == expected
     assert len(alpha101.load_library()) == 101
     configs = repo / "configs"

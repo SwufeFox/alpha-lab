@@ -5,7 +5,6 @@ All operators preserve the wide table structure:
 - Operations applied column-wise to symbol columns
 """
 
-import math
 from collections.abc import Callable
 
 import numpy as np
@@ -37,155 +36,6 @@ def _rolling_frame(
         paired = other.select(value_cols).to_numpy(order="fortran").astype(np.float64, copy=False).T
         result = kernel(values, paired, d, *args)
     return pl.DataFrame(result.T, schema=columns, orient="row").insert_column(0, frame[date_col])
-
-
-# =============================================================================
-# Module-level helper functions (extracted for testability)
-# =============================================================================
-
-
-def _arg_max_fn(s: pl.Series, d: int) -> float | None:
-    """Find days since max in rolling window.
-
-    Args:
-        s: Series of values
-        d: Window size
-
-    Returns:
-        Days since max (0 = today, d-1 = oldest), None if window incomplete
-    """
-    if len(s) < d:
-        return None
-    idx = s.arg_max()
-    if idx is None:
-        return None
-    # Convert to "days since": 0 = today (newest), d-1 = oldest
-    return float((d - 1) - idx)
-
-
-def _arg_min_fn(s: pl.Series, d: int) -> float | None:
-    """Find days since min in rolling window.
-
-    Args:
-        s: Series of values
-        d: Window size
-
-    Returns:
-        Days since min (0 = today, d-1 = oldest), None if window incomplete
-    """
-    if len(s) < d:
-        return None
-    idx = s.arg_min()
-    if idx is None:
-        return None
-    # Convert to "days since": 0 = today (newest), d-1 = oldest
-    return float((d - 1) - idx)
-
-
-def _find_last_diff(s: pl.Series) -> float | None:
-    """Find last value different from current in series.
-
-    Args:
-        s: Series of values
-
-    Returns:
-        Last different value, None if not found or series too short
-    """
-    if len(s) < 2:
-        return None
-    current = s[-1]
-    for i in range(len(s) - 2, -1, -1):
-        if s[i] != current and s[i] is not None:
-            return float(s[i])
-    return None
-
-
-def _inv_norm(p: float) -> float:
-    """Approximate inverse normal CDF (Abramowitz and Stegun approximation).
-
-    Args:
-        p: Probability value in (0, 1)
-
-    Returns:
-        Inverse normal CDF value
-    """
-    if p <= 0:
-        return float("-inf")
-    if p >= 1:
-        return float("inf")
-    # Abramowitz and Stegun approximation
-    a = [
-        -3.969683028665376e01,
-        2.209460984245205e02,
-        -2.759285104469687e02,
-        1.383577518672690e02,
-        -3.066479806614716e01,
-        2.506628277459239e00,
-    ]
-    b = [
-        -5.447609879822406e01,
-        1.615858368580409e02,
-        -1.556989798598866e02,
-        6.680131188771972e01,
-        -1.328068155288572e01,
-    ]
-    c = [
-        -7.784894002430293e-03,
-        -3.223964580411365e-01,
-        -2.400758277161838e00,
-        -2.549732539343734e00,
-        4.374664141464968e00,
-        2.938163982698783e00,
-    ]
-    d_coef = [
-        7.784695709041462e-03,
-        3.224671290700398e-01,
-        2.445134137142996e00,
-        3.754408661907416e00,
-    ]
-    p_low = 0.02425
-    p_high = 1 - p_low
-    if p < p_low:
-        q = math.sqrt(-2 * math.log(p))
-        return (
-            ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
-        ) / ((((d_coef[0] * q + d_coef[1]) * q + d_coef[2]) * q + d_coef[3]) * q + 1)
-    elif p <= p_high:
-        q = p - 0.5
-        r = q * q
-        return (
-            ((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]
-        ) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
-    else:
-        q = math.sqrt(-2 * math.log(1 - p))
-        return -(
-            ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
-        ) / ((((d_coef[0] * q + d_coef[1]) * q + d_coef[2]) * q + d_coef[3]) * q + 1)
-
-
-def _ts_quantile_transform(s: pl.Series, driver: str) -> float | None:
-    """Transform series values using quantile transform.
-
-    Args:
-        s: Series of values
-        driver: "gaussian" or "uniform"
-
-    Returns:
-        Transformed value, None if current is None, 0.0 if single value
-    """
-    vals = s.to_list()
-    current = vals[-1]
-    if current is None:
-        return None
-    sorted_vals = sorted([v for v in vals if v is not None])
-    if len(sorted_vals) <= 1:
-        return 0.0
-    idx = sorted_vals.index(current)
-    rank_pct = (idx + 0.5) / len(sorted_vals)
-    if driver == "gaussian":
-        return _inv_norm(rank_pct)
-    else:  # uniform
-        return rank_pct * 2 - 1
 
 
 def ts_mean(x: pl.DataFrame, d: int) -> pl.DataFrame:
@@ -566,15 +416,7 @@ def ts_rank(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
         Wide DataFrame with rolling rank values in [constant, 1+constant]
     """
     kernel = kernels.indexed_rank_columns if min(x.height, d) >= 256 else kernels.rank_columns
-    return _rolling_frame(x, kernel, d, float(constant))
-
-
-# Phase 5: Two-Variable Ops
-
-
-def _is_invalid(v) -> bool:
-    """Check if value is None or NaN."""
-    return v is None or (isinstance(v, float) and math.isnan(v))
+    return _rolling_frame(x, kernel, d, float(constant), kernels.RANK)
 
 
 def ts_corr(x: pl.DataFrame, y: pl.DataFrame, d: int) -> pl.DataFrame:
@@ -588,7 +430,7 @@ def ts_covariance(x: pl.DataFrame, y: pl.DataFrame, d: int) -> pl.DataFrame:
 
 
 def ts_quantile(x: pl.DataFrame, d: int, driver: str = "gaussian") -> pl.DataFrame:
-    """Rolling quantile transform: ts_rank + inverse CDF (partial windows allowed).
+    """Transform the current value's trailing-window rank percentile.
 
     Processes security histories in a single compiled call.
 
@@ -600,120 +442,9 @@ def ts_quantile(x: pl.DataFrame, d: int, driver: str = "gaussian") -> pl.DataFra
     Returns:
         Wide DataFrame with quantile-transformed values
     """
-    kernel = kernels.gaussian_quantile_columns if driver == "gaussian" else kernels.uniform_quantile_columns
-    return _rolling_frame(x, kernel, d)
-
-
-# Phase 6: Regression
-
-
-def _is_nan(v) -> bool:
-    """Check if value is NaN (but not None)."""
-    return isinstance(v, float) and math.isnan(v)
-
-
-def _compute_regression_col(
-    y_vals: list, x_vals: list, d: int, lag: int, rettype: int
-) -> list[float | None]:
-    """Compute rolling regression for a single column."""
-    if lag > 0:
-        x_vals = [None] * lag + x_vals[:-lag] if lag < len(x_vals) else [None] * len(x_vals)
-
-    results: list[float | None] = []
-    for i in range(len(y_vals)):
-        start_idx = max(0, i - d + 1)
-        y_win_raw = y_vals[start_idx : i + 1]
-        x_win_raw = x_vals[start_idx : i + 1]
-
-        # If any value in window is NaN, return None (consistent with ts_corr/ts_covariance)
-        if any(_is_nan(v) for v in y_win_raw) or any(_is_nan(v) for v in x_win_raw):
-            results.append(None)
-            continue
-
-        # Filter out None values (backward compatible with original behavior)
-        pairs = [(yv, xv) for yv, xv in zip(y_win_raw, x_win_raw, strict=True)
-                 if yv is not None and xv is not None]
-
-        if len(pairs) < 2:
-            results.append(None)
-            continue
-
-        y_win = [p[0] for p in pairs]
-        x_win = [p[1] for p in pairs]
-        n = len(pairs)
-
-        x_mean = sum(x_win) / n
-        y_mean = sum(y_win) / n
-
-        ss_xx = sum((xv - x_mean) ** 2 for xv in x_win)
-        ss_yy = sum((yv - y_mean) ** 2 for yv in y_win)
-        ss_xy = sum((xv - x_mean) * (yv - y_mean) for xv, yv in zip(x_win, y_win, strict=True))
-
-        if ss_xx == 0:
-            results.append(None)
-            continue
-
-        beta = ss_xy / ss_xx
-        alpha = y_mean - beta * x_mean
-        y_pred = [alpha + beta * xv for xv in x_win]
-        residuals = [yv - yp for yv, yp in zip(y_win, y_pred, strict=True)]
-        ss_res = sum(r**2 for r in residuals)
-
-        # Return based on rettype
-        if rettype == 0:  # residual
-            if _is_invalid(y_vals[i]) or _is_invalid(x_vals[i]):
-                results.append(None)
-            else:
-                results.append(y_vals[i] - (alpha + beta * x_vals[i]))
-        elif rettype == 1:  # beta
-            results.append(beta)
-        elif rettype == 2:  # alpha
-            results.append(alpha)
-        elif rettype == 3:  # predicted
-            if _is_invalid(x_vals[i]):
-                results.append(None)
-            else:
-                results.append(alpha + beta * x_vals[i])
-        elif rettype == 4:  # correlation
-            if ss_yy == 0:
-                results.append(None)
-            else:
-                results.append(ss_xy / math.sqrt(ss_xx * ss_yy))
-        elif rettype == 5:  # r-squared
-            if ss_yy == 0:
-                results.append(None)
-            else:
-                results.append(1 - ss_res / ss_yy)
-        elif rettype == 6:  # t-stat beta
-            if n <= 2 or ss_res == 0:
-                results.append(None)
-            else:
-                mse = ss_res / (n - 2)
-                se_beta = math.sqrt(mse / ss_xx)
-                results.append(beta / se_beta if se_beta != 0 else None)
-        elif rettype == 7:  # t-stat alpha
-            if n <= 2 or ss_res == 0:
-                results.append(None)
-            else:
-                mse = ss_res / (n - 2)
-                se_alpha = math.sqrt(mse * (1 / n + x_mean**2 / ss_xx))
-                results.append(alpha / se_alpha if se_alpha != 0 else None)
-        elif rettype == 8:  # stderr beta
-            if n <= 2:
-                results.append(None)
-            else:
-                mse = ss_res / (n - 2)
-                results.append(math.sqrt(mse / ss_xx))
-        elif rettype == 9:  # stderr alpha
-            if n <= 2:
-                results.append(None)
-            else:
-                mse = ss_res / (n - 2)
-                results.append(math.sqrt(mse * (1 / n + x_mean**2 / ss_xx)))
-        else:
-            results.append(None)
-
-    return results
+    kernel = kernels.indexed_rank_columns if min(x.height, d) >= 256 else kernels.rank_columns
+    kind = kernels.GAUSSIAN_QUANTILE if driver == "gaussian" else kernels.UNIFORM_QUANTILE
+    return _rolling_frame(x, kernel, d, 0.0, kind)
 
 
 def ts_regression(
@@ -755,6 +486,4 @@ def ts_regression(
     if isinstance(rettype, str):
         rettype = rettype_map.get(rettype.lower(), 0)
 
-    if lag == 0:
-        return _rolling_frame(y, kernels.regression_columns, d, rettype, other=x)
-    return _rolling_frame(y, kernels.lagged_regression_columns, d, lag, rettype, other=x)
+    return _rolling_frame(y, kernels.regression_columns, d, 0 if lag == 0 else lag, rettype, other=x)

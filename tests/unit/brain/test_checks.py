@@ -269,3 +269,24 @@ def test_ladder_ten_year_history_unchanged():
     # constant 1.7 over 10 years: walks to N=9 (PASS 1.74 no), passes at N=10 (1.7 > 1.59)
     ln = is_ladder(daily(1.7), IS_END, 0.5, 1)
     assert ln.passed and "N=10" in ln.message and ln.cutoff == 1.59
+
+
+@pytest.mark.parametrize(("mean", "deciding_rung", "pass_cutoff"), [(1.7, 10, 1.59), (2.7, 2, 2.38)])
+def test_ladder_january_grace_boundary_across_one_to_ten_years(mean, deciding_rung, pass_cutoff):
+    for span in range(1, 11):
+        for first_day, counts_first_year in [(1, True), (15, True), (16, False)]:
+            years = range(2024 - span, 2024)
+            days = [day for year in years
+                    for day in [date(year, 1, first_day), *(date(year, 7, i) for i in range(1, 10))]]
+            pnl = pl.DataFrame({"date": days, "pnl": [mean - 1, mean + 1] * (5 * span)})
+            outcome = is_ladder(pnl, IS_END, 0.5, 1, annualization=1, cfg=CFG)
+            # Balanced deviations of ±1 give Sharpe = mean * sqrt((n - 1) / n).
+            # The low mean clears FAIL even at n=10 and misses every PASS before N=10.
+            # The high mean clears PASS whenever the two-year rung is available.
+            available = span if counts_first_year else span - 1
+            assert outcome.passed is (available >= deciding_rung), (span, first_day)
+            n = 10 * (deciding_rung if outcome.passed else span)
+            assert outcome.value == pytest.approx(mean * math.sqrt((n - 1) / n))
+            assert outcome.cutoff == (pass_cutoff if outcome.passed else 1.59)
+            verdict = f"N={deciding_rung}" if outcome.passed else f"insufficient history ({available} whole years)"
+            assert verdict in outcome.message

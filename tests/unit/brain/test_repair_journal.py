@@ -2,6 +2,7 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from itertools import permutations
 from threading import Barrier
 
 import pytest
@@ -144,3 +145,26 @@ def test_concurrent_reservations_grant_one_executor_per_attempt(tmp_path, plan):
         second = executor.submit(reserve)
         assert sorted([first.result(), second.result()]) == [False, True]
     assert journal.usage("card") == (1, 1)
+
+
+def test_reservation_order_and_replay_match_a_finite_budget_model(tmp_path, plan):
+    journal = RepairJournal(tmp_path)
+    repairs = {"repair-a", "repair-b"}
+    plan |= {"budget": 2, "max_repairs": 1}
+    for index, order in enumerate(permutations(("base", "repair-a", "repair-b"))):
+        card = f"card-{index}"
+        accepted = set()
+        # Exhaust all six initial schedules and replay each once against the persisted state.
+        for attempt in order + order:
+            reserve = journal.begin_repair if attempt in repairs else journal.record_evaluation
+            limits = plan if attempt in repairs else {"budget": 2}
+            if attempt in accepted:
+                assert not reserve(card, attempt, **limits), (order, attempt)
+            elif len(accepted) == 2 or (attempt in repairs and accepted & repairs):
+                exhausted = "trial" if len(accepted) == 2 else "repair"
+                with pytest.raises(TrialBudgetError, match=f"{exhausted} budget exhausted"):
+                    reserve(card, attempt, **limits)
+            else:
+                assert reserve(card, attempt, **limits), (order, attempt)
+                accepted.add(attempt)
+            assert journal.usage(card) == (len(accepted), len(accepted & repairs)), (order, attempt)

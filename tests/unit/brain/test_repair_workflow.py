@@ -30,7 +30,7 @@ def _receipt(root, conventions, *, accepted=True):
     return digest
 
 
-@pytest.mark.parametrize("sign_matches", [True, False])
+@pytest.mark.parametrize("sign_matches", [True, False, None], ids=["same-sign", "wrong-sign", "missing-evidence"])
 def test_revision_learns_only_from_the_check_vector_and_robustness(tmp_path, monkeypatch, sign_matches):
     conventions = Conventions()
     dates = [date(year, month, 4) for year in range(2014, 2024) for month in range(1, 13)]
@@ -73,6 +73,8 @@ def test_revision_learns_only_from_the_check_vector_and_robustness(tmp_path, mon
     assert (decay.proposal.rule_id, linear.proposal.rule_id) == ("increase_decay", "linear_decay")
 
     def robustness(child):
+        if sign_matches is None:
+            return None
         window = workflow.evaluate("card", "window", "ts_decay_linear(ts_mean(returns, 60), 5)",
                                    child.settings, budget=budget)
         neutral = workflow.evaluate("card", "neutral", child.expression,
@@ -84,17 +86,18 @@ def test_revision_learns_only_from_the_check_vector_and_robustness(tmp_path, mon
     assert not result.success
     assert workflow.journal.usage("card") == (2, 1)
     result = workflow.revise(linear, "repaired", budget=budget, robustness=robustness)
-    assert result.success is sign_matches
-    assert workflow.journal.usage("card") == (5, 2)
+    assert result.success is (sign_matches is True)
+    expected_trials = 3 if sign_matches is None else 5
+    assert workflow.journal.usage("card") == (expected_trials, 2)
     expected_order = (linear, decay) if sign_matches else (decay, linear)
     assert workflow.plan(parent, context, panel, capabilities=capabilities, budget=budget) == expected_order
     assert workflow.revise(linear, "repaired", budget=budget, robustness=robustness) is None
     broken = True
     with pytest.raises(RuntimeError, match="simulator interrupted"):
         workflow.revise(linear, "interrupted", budget=budget, robustness=robustness)
-    assert workflow.journal.usage("card") == (6, 3)
+    assert workflow.journal.usage("card") == (expected_trials + 1, 3)
     assert workflow.plan(parent, context, panel, capabilities=capabilities, budget=budget) == ()
-    assert workflow.rule_counts() == {"increase_decay": (0, 1), "linear_decay": (int(sign_matches), 1)}
+    assert workflow.rule_counts() == {"increase_decay": (0, 1), "linear_decay": (int(sign_matches is True), 1)}
     _receipt(tmp_path, conventions, accepted=False)
     with pytest.raises(CalibrationEvidenceError, match="failed acceptance"):
         workflow.rule_counts()

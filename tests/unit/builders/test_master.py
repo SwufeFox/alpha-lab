@@ -429,3 +429,68 @@ def test_cusip8_inactive_permno_security_ends_at_last_trading_date():
     assert idm["valid_to"].to_list() == [D(2026, 10, 30), D(2026, 11, 20)]
     # last trading date inside CRSP's range: nothing to add
     assert _permno_cusip_map(_permno_sec("90137F70", False, last=D(2026, 10, 1))).height == 1
+
+
+@pytest.mark.parametrize("start_offset", [-1, 0, 1])
+def test_lake_only_cusip_cannot_backdate_or_share_crsp_cusip(start_offset):
+    boundary = D(2022, 5, 31)
+    lake_first = boundary + dt.timedelta(days=start_offset)
+    idm = _cusip_id_map(boundary, lake_first)
+    m.assert_unique_per_date(idm, "cusip8")
+    lake = idm.filter(pl.col("source") == "lake")
+    assert lake["valid_from"].to_list() == ([lake_first] if start_offset > 0 else [])
+
+
+@pytest.mark.parametrize("end_offset", [-1, 0, 1, 2, None])
+def test_cusip_continuation_is_only_visible_within_inclusive_dates(end_offset):
+    boundary = D(2026, 10, 30)
+    last = None if end_offset is None else boundary + dt.timedelta(days=end_offset)
+    idm = _permno_cusip_map(_permno_sec("90137F80", end_offset is None, last))
+    m.assert_unique_per_date(idm, "cusip8")
+    for offset in range(-2, 4):
+        day = boundary + dt.timedelta(days=offset)
+        current = idm.filter(
+            (pl.col("valid_from") <= day) & (pl.col("valid_to").is_null() | (pl.col("valid_to") >= day))
+        )
+        if offset <= 0:
+            assert current["id_value"].to_list() == ["90137F70"]
+        elif end_offset is None or offset <= end_offset:
+            assert current["id_value"].to_list() == ["90137F80"]
+            assert current["available_at"].to_list() == [dt.datetime(2026, 10, 31, 4, tzinfo=dt.timezone.utc)]
+        else:
+            assert current.is_empty()
+
+
+def test_future_spelling_cannot_replace_earlier_crsp_ticker_form():
+    first, last = D(2020, 11, 30), D(2020, 12, 31)
+    in_range = ("UA", "UA", "C", first, last)
+    future = ("UA", "UA", "", D(2021, 1, 4), D(2021, 12, 31))
+    assert _pick("UA", [future], start=first, end=last) is None
+    assert _pick("UA", [future, in_range], start=first, end=last) == "UA C"
+
+
+def test_predecessor_permno_range_is_bounded_in_emitted_id_map():
+    successor_start = D(2023, 1, 1)
+    names = _crsp_names().with_columns(namedt=pl.Series([D(2008, 1, 1), D(2020, 6, 1)]))
+    lake = _permno_sec("90137F80", True, first=successor_start).with_columns(
+        permno=pl.lit(20, dtype=pl.Int64), cik=pl.lit(None, dtype=pl.String), composite_figi=pl.lit(None, dtype=pl.String),
+    )
+    links = pl.DataFrame({"key_type": ["permno"], "key": ["10"], "sec_id": [40272]})
+    resolved = m.resolve_sec_ids(lake, _perm(20, 10, 10), links)
+    assert resolved.rows() == [(10, 40272, True), (20, 40272, False)]
+    securities = lake.select("sec_id", "permno", pl.lit(1, dtype=pl.Int64).alias("permco"),
+                             pl.col("first_trading_date").alias("first_date"))
+    sec_map = resolved.select("permno", "sec_id")
+    listings = m.build_listings(names.lazy(), _lake_listing(40272, "NEW", successor_start).lazy(), sec_map.lazy())
+    ccm = pl.LazyFrame(schema={"linktype": pl.String, "linkprim": pl.String, "lpermno": pl.Int64,
+                               "gvkey": pl.String, "linkdt": pl.Date, "linkenddt": pl.Date})
+    other_links = {"permno": pl.Int64, "sdate": pl.Date, "edate": pl.Date}
+    ibes = pl.LazyFrame(schema={**other_links, "score": pl.Int64, "ticker": pl.String})
+    optionm = pl.LazyFrame(schema={**other_links, "secid": pl.Int64})
+    taq = pl.LazyFrame(schema={"permno": pl.Int64, "date": pl.Date, "sym_root": pl.String, "sym_suffix": pl.String})
+    idm = m.build_id_map(securities, listings, names.lazy(), lake, ccm, ibes, optionm, taq,
+                         sec_map, resolved.filter(pl.col("predecessor")))
+    assert idm.filter(pl.col("id_type") == "permno").select("sec_id", "id_value", "valid_from", "valid_to", "source").rows() == [
+        (40272, "10", m.HISTORY_START, D(2022, 12, 31), "crsp_ciz+lake_predecessor"),
+        (40272, "20", successor_start, None, "master:securities"),
+    ]

@@ -60,18 +60,25 @@ def test_today_ranks_ties_and_filters(tmp_path):
     assert [e.pool_id for e in export.today(pool, 2)] == [hi, tie1]
     assert all(e.status == "pooled" for e in export.today(pool))  # today() itself does not mark; the CLI does
 
+
 def test_today_penalizes_recent_repairs_on_existing_pool_entries(tmp_path):
     pool = Pool(tmp_path / "pool")
     repaired = _add(pool, "close", sharpe=2.04, card_id="card")
     other = _add(pool, "open", sharpe=2.0)
-    assert [entry.pool_id for entry in export.today(pool)] == [repaired, other]
+    previous = _add(pool, "high", sharpe=1.8, card_id="old", trials=5)
+    same_card = _add(pool, "low", sharpe=1.7, card_id="card", trials=2)
+    assert [entry.pool_id for entry in export.today(pool)] == [repaired, other, previous, same_card]
     journal = RepairJournal(tmp_path)
     journal.record_evaluation("card", "base", budget=4)
+    journal.record_evaluation("old", "base", budget=1)
     for i in range(3):
         journal.begin_repair("card", str(i), budget=4, max_repairs=3, calibration_id="test",
                              context_key="state", rule_id="increase_decay", details={})
     ranked = export.today(pool)
-    assert [(entry.pool_id, entry.trial_count) for entry in ranked] == [(other, 1), (repaired, 4)]
+    assert [(entry.pool_id, entry.trial_count) for entry in ranked] == [
+        (other, 1), (repaired, 4), (previous, 5), (same_card, 4),
+    ]
+    assert pool.get(repaired).trial_count == 1 and pool.get(same_card).trial_count == 2
 
 
 def test_today_penalizes_correlation_with_submitted(tmp_path):
@@ -174,3 +181,37 @@ def test_evaluate_and_add_stores_is_settings(store, tmp_path):
     given = SimSettings(decay=2, startDate="2019-01-01", endDate="2020-06-30")
     pid, _, _ = export.evaluate_and_add("rank(close - open)", given, "why", store, conv, pool)
     assert pool.get(pid).settings == SimSettings(decay=2, startDate="2014-01-01", endDate="2023-12-31")
+
+
+@pytest.mark.parametrize(("os_adjfactor", "os_returns", "expected_os_pnl"), [
+    ([1.0, 1.0], [0.16, 0.04], [8.0, 2.0]),
+    ([4.0, 1.0], [0.20, -0.10], [-10.0, 5.0]),
+])
+def test_pool_is_metrics_are_invariant_to_holdout_pnl_and_split(tmp_path, os_adjfactor, os_returns, expected_os_pnl):
+    days = [date(2023, 12, d) for d in (22, 26, 27, 28, 29)] + [date(2024, 1, d) for d in (2, 3)]
+    ids = (1, 2)
+    write_calendar(tmp_path, days)
+    put_matrix(tmp_path, "close", days, [[10.0, 20.0]] * len(days), ids)
+    put_matrix(tmp_path, "adjfactor", days, [[1.0, 1.0]] * 5 + [os_adjfactor] * 2, ids)
+    put_matrix(tmp_path, "returns", days, [[0.0, value] for value in (0.0, 0.0, 0.02, -0.04, 0.08, *os_returns)], ids)
+    for universe in ("TOP3000", "TOP1000", "TOP500"):
+        put_universe(tmp_path, universe, [(day, sid) for day in days for sid in ids])
+
+    pool = Pool(tmp_path / "pool")
+    settings = SimSettings(truncation=0.0, startDate="2019-01-01", endDate="2020-12-31")
+    conv = Conventions(booksize=100, annualization=4, excluded_windows=())
+    pid, report, _ = export.evaluate_and_add("close", settings, "why", FeatureStore(tmp_path), conv, pool)
+    entry = pool.get(pid)
+    # The delayed market-neutralized IS portfolio holds -$50 and +$50 once established.
+    # Five PnLs sum to $3 with sample variance 4.8, against $100 traded and a $50 side of the book.
+    sharpe = 1.2 / math.sqrt(4.8)
+    assert entry.settings == SimSettings(truncation=0.0)
+    assert pool.pnl(pid, "IS").rows() == list(zip(days[:5], [0.0, 0.0, 1.0, -2.0, 4.0], strict=True))
+    for field, expected in {"sharpe": sharpe, "returns": 0.048, "turnover": 0.2,
+                            "fitness": sharpe * math.sqrt(0.24), "drawdown": 0.04, "margin_bps": 300,
+                            "long_count": 0.8, "short_count": 0.8, "days": 5}.items():
+        assert getattr(entry.is_metrics, field) == pytest.approx(expected), field
+    sub_sharpes = {line.name: line.value for line in report.lines if line.name.startswith("sub_")}
+    assert sub_sharpes == pytest.approx({"sub_TOP1000": sharpe, "sub_TOP500": sharpe})
+    assert pool.pnl(pid, "OS").rows() == list(zip(days[5:], expected_os_pnl, strict=True))
+    assert entry.os_metrics.returns == pytest.approx(sum(expected_os_pnl) / 25)

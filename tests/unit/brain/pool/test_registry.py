@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from datetime import date
+from itertools import product
 
 import polars as pl
 import pytest
@@ -63,11 +68,38 @@ def test_dedup_same_expr_settings(tmp_path):
     assert len(pool.members({"candidate"})) == 2
 
 
-def test_dedup_ignores_start_and_end_dates(tmp_path):
+def test_dedup_ignores_only_date_settings_and_expression_spacing(tmp_path):
     pool = Pool(tmp_path)
-    a = _add(pool, "rank(close)", SimSettings())
-    assert _add(pool, "rank(close)", SimSettings(startDate="2019-01-01", endDate="2020-12-31")) == a
-    assert _add(pool, "rank(close)", SimSettings(decay=2, startDate="2019-01-01")) != a
+    original = SimSettings()
+    pid = _add(pool, settings=original)
+    for start, end, expression in product(
+        ("2014-01-01", "2019-01-01"), ("2023-12-31", "2020-12-31"), ("rank(close)", " rank( close )\n")
+    ):
+        assert _add(pool, expression, replace(original, startDate=start, endDate=end)) == pid
+
+    changes = {"region": "EUR", "universe": "TOP1000", "delay": 0, "decay": 2, "neutralization": "INDUSTRY",
+               "truncation": 0.1, "pasteurization": "OFF", "nanHandling": "ON", "unitHandling": "OFF"}
+    different = [_add(pool, settings=replace(original, startDate="2019-01-01", **{key: value}))
+                 for key, value in changes.items()]
+    different.append(_add(pool, "rank(open)"))
+    assert len(set([pid, *different])) == len(changes) + 2
+    assert pool.get(pid).settings == original
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Pre-e9eee03 keys still include the simulation dates")
+def test_dedup_reuses_a_readable_legacy_pool_row(tmp_path):
+    pool = Pool(tmp_path)
+    settings = SimSettings(startDate="2019-01-01", endDate="2020-12-31")
+    pid = _add(pool, settings=settings)
+    # Restore the exact pre-e9eee03 key on an otherwise unchanged, readable pool row.
+    settings_hash = hashlib.sha1(json.dumps(settings.to_brain(), sort_keys=True).encode()).hexdigest()
+    legacy = hashlib.sha1(f"rank(close){settings_hash}".encode()).hexdigest()
+    with closing(sqlite3.connect(pool.db_path)) as conn, conn:
+        conn.execute("UPDATE alphas SET dedup_key = ?", (legacy,))
+    reopened = Pool(tmp_path)
+    if reopened.get(pid).settings != settings or not reopened.pnl(pid, "IS").equals(_pnl()):
+        pytest.fail("The pre-fix row must remain readable")
+    assert _add(reopened, settings=SimSettings()) == pid
 
 
 def test_illegal_transition_raises(tmp_path):

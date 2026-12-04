@@ -1,3 +1,4 @@
+import tomllib
 from dataclasses import replace
 from datetime import date, timedelta
 
@@ -6,10 +7,12 @@ import pytest
 import yaml
 from polars.testing import assert_frame_equal
 
-from alphalab.brain.checks import CheckLine, CheckReport
+from alphalab.brain.checks import CheckLine, CheckReport, load_config
 from alphalab.brain.repair import RepairCapabilities, RepairContext, load_playbook
+from alphalab.brain.repair.expression import adjacent_window
 from alphalab.brain.repair.playbook import DEFAULT_PLAYBOOK
 from alphalab.dsl import AlphaParseError, compute
+from alphalab.sim import settings as sim_settings
 from alphalab.sim.expr import prepare
 from alphalab.sim.settings import SimSettings
 
@@ -321,3 +324,30 @@ def test_public_catalog_and_schema(playbook, tmp_path):
     malformed.write_text(yaml.safe_dump(raw), encoding="utf-8")
     with pytest.raises(ValueError, match="unknown source IDs"):
         load_playbook(malformed)
+
+
+@pytest.mark.parametrize(("window", "neighbor"), [(5, 20), (20, 60), (60, 120), (120, 252), (252, 120)])
+def test_adjacent_window_changes_only_the_first_eligible_grid_window(window, neighbor):
+    assert adjacent_window(f"ts_corr(close, open, {window}) + ts_mean(returns, 5)") == (
+        f"ts_corr(close, open, {neighbor}) + ts_mean(returns, 5)"
+    )
+
+
+@pytest.mark.parametrize(("name", "loader"), [
+    ("brain_consultant_tests.yaml", load_config), ("repair_playbook.yaml", load_playbook),
+])
+def test_brain_config_paths_resolve_in_checkout_and_wheel_layouts(tmp_path, monkeypatch, name, loader):
+    checkout = sim_settings.CONFIG_DIR.parent
+    project = tomllib.loads((checkout / "pyproject.toml").read_text(encoding="utf-8"))
+    includes = project["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    relative_config = f"configs/{name}"
+    source = checkout / relative_config
+    assert sim_settings.bundled_config(name) == source
+    installed_config = tmp_path / includes[relative_config]
+    installed_config.parent.mkdir(parents=True)
+    installed_config.write_bytes(source.read_bytes())
+    monkeypatch.setattr(sim_settings, "CONFIG_DIR", tmp_path / "missing-checkout" / "configs")
+    monkeypatch.setattr(sim_settings, "__file__", str(tmp_path / "alphalab" / "sim" / "settings.py"))
+    resolved = sim_settings.bundled_config(name)
+    assert resolved == installed_config
+    assert loader(resolved) == loader(source)

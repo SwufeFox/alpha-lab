@@ -4,7 +4,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -450,11 +450,7 @@ class SecurityMaster:
 
         # For each candidate, check if it was active on target date (under ANY symbol)
         active_securities = []
-        null_candidates = 0
         for candidate_sid in candidates['security_id']:
-            if candidate_sid is None:
-                null_candidates += 1
-                continue
             was_active = self.master_tb.filter(
                 pl.col('security_id').eq(candidate_sid),
                 pl.col('start_date').le(date_check),
@@ -472,11 +468,6 @@ class SecurityMaster:
                 'symbol_start': symbol_usage['start_date'][0],
                 'symbol_end': symbol_usage['end_date'][0],
             })
-
-        if null_candidates > 0:
-            self.logger.warning(
-                f"auto_resolve: filtered {null_candidates} null security_id values for symbol='{symbol}'"
-            )
 
         if len(active_securities) == 0:
             self.logger.debug(
@@ -903,9 +894,8 @@ class SecurityMaster:
         crsp_end = dt.datetime.strptime(self.CRSP_LATEST_DATE, '%Y-%m-%d').date()
         updated_rows = []
 
-        for row in self.master_tb.iter_rows(named=True):
-            row_dict = dict(row)
-            symbol_norm = _normalize_ticker(row['symbol'])
+        for row_dict in self.master_tb.iter_rows(named=True):
+            symbol_norm = _normalize_ticker(row_dict['symbol'])
 
             if symbol_norm in still_active:
                 # Convert CRSP symbol to Nasdaq format
@@ -922,9 +912,6 @@ class SecurityMaster:
 
             elif symbol_norm in rebrand_old:
                 # REBRAND (old ticker): freeze end_date
-                for old, new, figi in rebrands:
-                    if old == symbol_norm:
-                        break
                 stats['rebranded'] += 1
 
             elif symbol_norm in disappeared:
@@ -962,13 +949,7 @@ class SecurityMaster:
 
             # Get GICS for rebranded ticker from yfinance
             yf_rebrand = self._fetch_yfinance_metadata([new_ticker])
-            gics = {'sector': None, 'industry': None, 'subindustry': None}
-            yf_key = _normalize_ticker(new_ticker)
-            if yf_key in yf_rebrand:
-                gics = self._map_to_gics(
-                    yf_rebrand[yf_key].get('sector', ''),
-                    yf_rebrand[yf_key].get('industry', ''),
-                )
+            gics = self._ticker_gics(_normalize_ticker(new_ticker), yf_rebrand)
 
             new_row = {
                 'security_id': old_security_id,
@@ -987,38 +968,10 @@ class SecurityMaster:
             updated_rows.append(new_row)
 
         # 11. Add truly new IPOs
-        max_sid: int = self.master_tb['security_id'].max() or 1000  # type: ignore[assignment]
-
-        for ticker_norm in new_ipos:
-            ticker = current_normalized[ticker_norm]
-            figi = figi_mapping.get(ticker_norm)
-            sec_info = sec_lookup.get(ticker_norm, {})
-
-            # Map yfinance → GICS
-            gics = {'sector': None, 'industry': None, 'subindustry': None}
-            if ticker_norm in yf_metadata:
-                gics = self._map_to_gics(
-                    yf_metadata[ticker_norm].get('sector', ''),
-                    yf_metadata[ticker_norm].get('industry', ''),
-                )
-
-            max_sid += 1
-            new_row = {
-                'security_id': max_sid,
-                'permno': None,
-                'symbol': ticker,
-                'company': sec_info.get('company', ''),
-                'cik': sec_info.get('cik'),
-                'share_class_figi': figi,
-                'start_date': today,
-                'end_date': today,
-                'exchange': sec_info.get('exchange'),
-                'sector': gics.get('sector'),
-                'industry': gics.get('industry'),
-                'subindustry': gics.get('subindustry'),
-            }
-            updated_rows.append(new_row)
-            stats['added'] += 1
+        updated_rows.extend(self._new_ipo_rows(
+            new_ipos, current_normalized, today, sec_lookup, figi_mapping, yf_metadata,
+        ))
+        stats['added'] = len(new_ipos)
 
         # 12. Rebuild master_tb
         if updated_rows:
@@ -1049,6 +1002,44 @@ class SecurityMaster:
 
         return stats
 
+    def _ticker_gics(
+        self, ticker_norm: str, yf_metadata: Dict[str, Dict[str, str]]
+    ) -> Dict[str, Optional[str]]:
+        if ticker_norm not in yf_metadata:
+            return {'sector': None, 'industry': None, 'subindustry': None}
+        info = yf_metadata[ticker_norm]
+        return self._map_to_gics(info.get('sector', ''), info.get('industry', ''))
+
+    def _new_ipo_rows(
+        self,
+        ticker_norms: Set[str],
+        current_normalized: Dict[str, str],
+        today: dt.date,
+        sec_lookup: Dict[str, Dict[str, Optional[str]]],
+        figi_mapping: Dict[str, Optional[str]],
+        yf_metadata: Dict[str, Dict[str, str]],
+    ) -> Iterator[dict]:
+        security_id: int = self.master_tb['security_id'].max() or 1000  # type: ignore[assignment]
+        for ticker_norm in ticker_norms:
+            ticker = current_normalized[ticker_norm]
+            sec_info = sec_lookup.get(ticker_norm, {})
+            gics = self._ticker_gics(ticker_norm, yf_metadata)
+            security_id += 1
+            yield {
+                'security_id': security_id,
+                'permno': None,
+                'symbol': ticker,
+                'company': sec_info.get('company', ''),
+                'cik': sec_info.get('cik'),
+                'share_class_figi': figi_mapping.get(ticker_norm),
+                'start_date': today,
+                'end_date': today,
+                'exchange': sec_info.get('exchange'),
+                'sector': gics.get('sector'),
+                'industry': gics.get('industry'),
+                'subindustry': gics.get('subindustry'),
+            }
+
     def _bootstrap_extend(
         self,
         current_nasdaq: Set[str],
@@ -1073,17 +1064,20 @@ class SecurityMaster:
         figi_by_norm = {_normalize_ticker(t): figi for t, figi in figi_mapping.items()}
 
         updated_rows = []
-        for row in self.master_tb.iter_rows(named=True):
-            row_dict = dict(row)
+        extended_norms = set()
+        for row_dict in self.master_tb.iter_rows(named=True):
             row_dict.pop('cusip', None)
-            symbol_norm = _normalize_ticker(row['symbol'])
+            symbol_norm = _normalize_ticker(row_dict['symbol'])
+            is_current = row_dict.get('end_date') == crsp_end
+            if is_current:
+                extended_norms.add(symbol_norm)
 
             # Convert CRSP symbol to Nasdaq format (BRKB -> BRK.B)
             if symbol_norm in current_normalized:
                 row_dict['symbol'] = current_normalized[symbol_norm]
 
                 # Only extend "current" rows (end_date == CRSP latest date)
-                if row_dict.get('end_date') == crsp_end:
+                if is_current:
                     row_dict['end_date'] = today
                     stats['extended'] += 1
                 else:
@@ -1100,11 +1094,6 @@ class SecurityMaster:
             updated_rows.append(row_dict)
 
         # Identify Nasdaq tickers not matched to any "current" row (new IPOs / symbol reuses)
-        extended_norms = set()
-        for row in self.master_tb.iter_rows(named=True):
-            if row.get('end_date') == crsp_end:
-                extended_norms.add(_normalize_ticker(row['symbol']))
-
         unmatched = set(current_normalized.keys()) - extended_norms
         if unmatched:
             self.logger.debug(
@@ -1115,37 +1104,10 @@ class SecurityMaster:
             yf_tickers = [current_normalized[n] for n in unmatched]
             yf_metadata = self._fetch_yfinance_metadata(yf_tickers)
 
-            max_sid: int = self.master_tb['security_id'].max() or 1000  # type: ignore[assignment]
-
-            for ticker_norm in unmatched:
-                ticker = current_normalized[ticker_norm]
-                sec_info = sec_lookup.get(ticker_norm, {})
-
-                # Map yfinance → GICS
-                gics = {'sector': None, 'industry': None, 'subindustry': None}
-                if ticker_norm in yf_metadata:
-                    gics = self._map_to_gics(
-                        yf_metadata[ticker_norm].get('sector', ''),
-                        yf_metadata[ticker_norm].get('industry', ''),
-                    )
-
-                max_sid += 1
-                new_row = {
-                    'security_id': max_sid,
-                    'permno': None,
-                    'symbol': ticker,
-                    'company': sec_info.get('company', ''),
-                    'cik': sec_info.get('cik'),
-                    'share_class_figi': figi_by_norm.get(ticker_norm),
-                    'start_date': today,
-                    'end_date': today,
-                    'exchange': sec_info.get('exchange'),
-                    'sector': gics.get('sector'),
-                    'industry': gics.get('industry'),
-                    'subindustry': gics.get('subindustry'),
-                }
-                updated_rows.append(new_row)
-                stats['added'] += 1
+            updated_rows.extend(self._new_ipo_rows(
+                unmatched, current_normalized, today, sec_lookup, figi_by_norm, yf_metadata,
+            ))
+            stats['added'] = len(unmatched)
 
         if updated_rows:
             self.master_tb = pl.DataFrame(updated_rows).cast({

@@ -21,6 +21,7 @@ import polars as pl
 
 from alphalab.dsl.core import Alpha, _get_value_cols
 from alphalab.dsl.operators.arithmetic import extreme
+from alphalab.dsl.operators.logical import if_else
 from alphalab.dsl.types import AlphaLike, Scalar
 
 
@@ -126,6 +127,7 @@ class SafeEvaluator(ast.NodeVisitor):
     Only allows:
     - Variable references (from provided namespace)
     - Numeric literals
+    - String literals as operator arguments
     - Binary/unary operators
     - Function calls (from ops namespace or builtins)
     - Attribute access (for ops.func style - backward compat)
@@ -184,12 +186,6 @@ class SafeEvaluator(ast.NodeVisitor):
         if isinstance(node.value, (int, float)):
             return node.value
         raise AlphaParseError(f"Unsupported constant type: {type(node.value)}")
-
-    def visit_Num(self, node: ast.Num) -> int | float:  # Python 3.7 compat
-        n = getattr(node, "n", None)
-        if isinstance(n, (int, float)):
-            return n
-        raise AlphaParseError(f"Unsupported number type: {type(n)}")
 
     def visit_Name(self, node: ast.Name) -> AlphaLike:
         name = node.id
@@ -271,86 +267,40 @@ class SafeEvaluator(ast.NodeVisitor):
         """Check if func is an operator function (for Alpha unwrapping)."""
         return id(func) in self._op_funcs
 
-    def _unwrap_for_ops(self, val: Any) -> Any:
-        """Unwrap Alpha to DataFrame for ops functions."""
-        if isinstance(val, Alpha):
-            return val.data
-        return val
+    def _operator_arg(self, node: ast.AST) -> Any:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        value = self.visit(node)
+        return value.data if isinstance(value, Alpha) else value
 
     def visit_Call(self, node: ast.Call) -> Any:
         func = self.visit(node.func)
-        args = [self.visit(arg) for arg in node.args]
-        kwargs = {kw.arg: self.visit(kw.value) for kw in node.keywords if kw.arg}
-
-        # If calling operator function (directly or via ops.*), unwrap Alpha to DataFrame
-        if self._is_ops_func(node.func) or self._is_operator_func(func):
-            args = [self._unwrap_for_ops(a) for a in args]
-            kwargs = {k: self._unwrap_for_ops(v) for k, v in kwargs.items()}
-            if callable(func):
-                result = func(*args, **kwargs)
-                # Wrap result back to Alpha
-                if isinstance(result, pl.DataFrame):
-                    return Alpha(result)
-                return result
-
-        if callable(func):
-            return func(*args, **kwargs)
-        raise AlphaParseError(f"Not callable: {func}")
+        is_operator = self._is_operator_func(func)
+        unwrap = is_operator or self._is_ops_func(node.func)
+        arg = self._operator_arg if is_operator else self.visit
+        args = [arg(node_arg) for node_arg in node.args]
+        kwargs = {kw.arg: arg(kw.value) for kw in node.keywords if kw.arg}
+        if unwrap and not is_operator:
+            args = [a.data if isinstance(a, Alpha) else a for a in args]
+            kwargs = {k: v.data if isinstance(v, Alpha) else v for k, v in kwargs.items()}
+        if not callable(func):
+            raise AlphaParseError(f"Not callable: {func}")
+        result = func(*args, **kwargs)
+        return Alpha(result) if unwrap and isinstance(result, pl.DataFrame) else result
 
     def visit_IfExp(self, node: ast.IfExp) -> Alpha:
-        # Ternary: body if test else orelse
         test = self.visit(node.test)
+        if isinstance(test, Alpha):
+            test = test.data
         body = self.visit(node.body)
         orelse = self.visit(node.orelse)
-        return _if_else(test, body, orelse)
+        if not isinstance(test, pl.DataFrame):
+            raise TypeError(f"Condition must be Alpha/DataFrame, got {type(test)}")
+        return Alpha(if_else(test, body.data if isinstance(body, Alpha) else body,
+                             orelse.data if isinstance(orelse, Alpha) else orelse))
 
     def generic_visit(self, node: ast.AST) -> None:
         raise AlphaParseError(f"Unsupported syntax: {type(node).__name__}")
-
-
-def _if_else(cond: Alpha, if_true: AlphaLike, if_false: AlphaLike) -> Alpha:
-    """Element-wise if-else: if_true where cond != 0, else if_false."""
-    if isinstance(cond, Alpha):
-        cond_df = cond.data
-    elif isinstance(cond, pl.DataFrame):
-        cond_df = cond
-    else:
-        raise TypeError(f"Condition must be Alpha/DataFrame, got {type(cond)}")
-
-    date_col = cond_df.columns[0]
-    value_cols = _get_value_cols(cond_df)
-
-    if isinstance(if_true, (int, float)) and isinstance(if_false, (int, float)):
-        condition = pl.exclude(date_col) != 0
-        result = cond_df.select(pl.first(), pl.when(condition).then(if_true).otherwise(if_false).name.keep())
-        return Alpha(result)
-
-    # Get true/false values
-    if isinstance(if_true, Alpha):
-        true_df = if_true.data
-    elif isinstance(if_true, pl.DataFrame):
-        true_df = if_true
-    else:
-        true_df = None
-        true_scalar = if_true
-
-    if isinstance(if_false, Alpha):
-        false_df = if_false.data
-    elif isinstance(if_false, pl.DataFrame):
-        false_df = if_false
-    else:
-        false_df = None
-        false_scalar = if_false
-
-    exprs = []
-    for c in value_cols:
-        cond_expr = pl.col(c) != 0
-        true_val = true_df[c] if true_df is not None else true_scalar
-        false_val = false_df[c] if false_df is not None else false_scalar
-        exprs.append(pl.when(cond_expr).then(true_val).otherwise(false_val).alias(c))
-
-    result = cond_df.select(pl.col(date_col), *exprs)
-    return Alpha(result)
 
 
 def _evaluate(

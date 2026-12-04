@@ -31,6 +31,23 @@ class FieldSpec:
     depends_on: tuple[str, ...] = ()
 
 
+_DERIVED_FORMULAS = {
+    "debt":               (("debt_lt", "debt_st"), ("+",)),
+    "invested_capital":   (("equity", "debt_lt", "cash"), ("+", "-")),
+    "enterprise_value":  (("cap", "debt_lt", "cash"), ("+", "-")),
+    "ebitda":             (("operating_income", "depre_amort"), ("+",)),
+    "eps":                (("income", "sharesout"), ("/",)),
+    "bookvalue_ps":       (("equity", "sharesout"), ("/",)),
+    "operating_expense":  (("cogs", "sga_expense", "depre_amort"), ("+", "+")),
+    "current_ratio":      (("assets_curr", "liabilities_curr"), ("/",)),
+    "return_equity":      (("income", "equity"), ("/",)),
+    "return_assets":      (("income", "assets"), ("/",)),
+    "sales_ps":           (("sales", "sharesout"), ("/",)),
+    "inventory_turnover": (("cogs", "inventory"), ("/",)),
+    "working_capital":    (("assets_curr", "liabilities_curr"), ("-",)),
+}
+
+
 def _build_registry() -> dict[str, FieldSpec]:
     fields: dict[str, FieldSpec] = {}
 
@@ -132,19 +149,8 @@ def _build_registry() -> dict[str, FieldSpec]:
     _fnd("fnd6_xrent", "rental_expense")
 
     # ── Derived (arithmetic on dependencies) ──
-    _derived("debt", ("debt_lt", "debt_st"))
-    _derived("invested_capital", ("equity", "debt_lt", "cash"))
-    _derived("enterprise_value", ("cap", "debt_lt", "cash"))
-    _derived("ebitda", ("operating_income", "depre_amort"))
-    _derived("eps", ("income", "sharesout"))
-    _derived("bookvalue_ps", ("equity", "sharesout"))
-    _derived("operating_expense", ("cogs", "sga_expense", "depre_amort"))
-    _derived("current_ratio", ("assets_curr", "liabilities_curr"))
-    _derived("return_equity", ("income", "equity"))
-    _derived("return_assets", ("income", "assets"))
-    _derived("sales_ps", ("sales", "sharesout"))
-    _derived("inventory_turnover", ("cogs", "inventory"))
-    _derived("working_capital", ("assets_curr", "liabilities_curr"))
+    for name, (deps, _) in _DERIVED_FORMULAS.items():
+        _derived(name, deps)
     _derived("sales_growth", ("sales",))
 
     # ── Group masks ──

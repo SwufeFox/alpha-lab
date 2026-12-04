@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import date
+from math import isfinite
 
 import numpy as np
 import polars as pl
@@ -9,6 +10,7 @@ import pytest
 
 from alphalab.dsl import AlphaParseError, compute
 from alphalab.sim.engine import SimResult, simulate
+from alphalab.sim.metrics import metrics, yearly
 from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
 from tests.unit.sim.conftest import put_matrix, put_universe, write_calendar
@@ -299,6 +301,35 @@ def test_rank_ties_flat_book_under_market(make):
     assert W(res, 3) == approx([-50, 0, 0, 50])  # ranks [0, .5, .5, 1]: the tied pair sits at the mean
 
 
+@pytest.mark.parametrize("delay", [0, 1])
+def test_rank_positions_match_pairwise_oracle_across_pasteurization_modes(make, delay):
+    signal = [[1, 1, 2, 3], [4, N, -np.inf, 4], [0, 2, 2, np.inf],
+              [2, 0, 2, N], [N, 1, N, -np.inf], [0, 0, 0, 0]]
+    members = [{1, 2, 4}, {2, 3, 4}, {1, 3}, {2, 4}, {1, 2, 3, 4}, {1, 2, 3}]
+    store = make({"sig": signal}, universe={"top1000": [(d, s) for d, row in zip(D, members) for s in row]})
+    for pasteurization in ("ON", "OFF"):
+        for pasteurize_inputs in (True, False):
+            settings = S(delay=delay, pasteurization=pasteurization)
+            mask_inputs = pasteurization == "ON" and pasteurize_inputs
+            conv = replace(CONV, pasteurize_inputs=pasteurize_inputs)
+            result = simulate("rank(sig)", settings, store, conv, universe_override="TOP1000")
+            for i, current in enumerate(members):
+                src = signal[i - delay] if i >= delay else [N] * len(SECS)
+                pool = {s: v for s, v in zip(SECS, src, strict=True)
+                        if v is not None and isfinite(v) and (not mask_inputs or s in current)}
+                ranks = []
+                for sec in SECS:
+                    rank = 0.0
+                    if sec in current and sec in pool:
+                        v = pool[sec]
+                        # The common rank denominator cancels when position weights scale to gross exposure.
+                        rank = sum((p < v) + 0.5 * (p == v) for s, p in pool.items() if s != sec)
+                    ranks.append(rank)
+                gross = sum(ranks)
+                expected = [B * rank / gross for rank in ranks] if gross else [0.0] * len(SECS)
+                assert W(result, i) == approx(expected), (i, delay, pasteurization, pasteurize_inputs)
+
+
 def test_universe_override(make):
     store = make({"sig": [[1, 2, 3, 4]] * 6}, universe={"top1000": [(d, s) for d in D for s in (1, 2)]})
     res = simulate("sig", S(neutralization="MARKET"), store, CONV, universe_override="TOP1000")
@@ -358,6 +389,42 @@ def test_inf_returns_earn_nothing(make, lag):
     want = simulate("sig", s, make({"sig": ALT, "returns": zero}), conv)
     assert np.isfinite(got.pnl_extended["pnl"].to_numpy()).all()
     assert got.pnl_extended["pnl"].to_list() == approx(want.pnl_extended["pnl"].to_list())
+
+
+@pytest.mark.parametrize("lag", [0, 1, 3, 7])
+def test_lagged_pnl_and_turnover_match_scalar_oracles_with_missing_returns(make, lag):
+    # Sec 4 joins TOP3000 on the preview day, so lag zero has to realign the preview returns.
+    signal = [[1, -1, 0, 2], [1, 1, 0, 2], [2, -1, 0, 2],
+              [-1, -1, 0, 2], [1, 0, 0, 2], [0, 1, 0, 1]]
+    ret = [[0.02, 0.01, 1.0, -0.01], [np.inf, 0.01, 1.0, 1.0], [0.02, -np.inf, 1.0, 1.0],
+           [0.02, 0.01, 1.0, 1.0], [0.01, np.nan, 1.0, 1.0], [0.02, None, 1.0, 0.09]]
+    members = [(d, s) for d in D for s in SECS if s != 4 or d == D[-1]]
+    store = make({"sig": signal, "returns": ret}, universe={"top3000": members})
+    settings = S(startDate=D[1].isoformat(), endDate=D[4].isoformat())
+    conv = replace(CONV, pnl_lag=lag, excluded_windows=((D[3].isoformat(), D[3].isoformat()),))
+    result = simulate("sig", settings, store, conv)
+
+    targets = []
+    for i, row in enumerate(signal):
+        member_scores = row if i == len(D) - 1 else [*row[:-1], 0]
+        gross = sum(map(abs, member_scores))
+        targets.append([B * value / gross for value in member_scores])
+    pnl = []
+    for i, row in enumerate(ret):
+        held = targets[i - lag] if i >= lag else [0.0] * len(SECS)
+        pnl.append(sum(w * r for w, r in zip(held, row, strict=True) if r is not None and isfinite(r)))
+
+    assert result.dates == [D[1], D[2], D[4]]
+    assert result.pnl_extended["date"].to_list() == [*result.dates, D[5]]
+    assert result.pnl["pnl"].to_list() == approx([pnl[i] for i in (1, 2, 4)])
+    assert result.pnl_extended["pnl"].to_list() == approx([pnl[i] for i in (1, 2, 4, 5)])
+    # Warm-up targets may earn returns, but trading starts from zero on D[1]. Excluded D[3] still precedes D[4].
+    expected_traded = [sum(abs(x - y) for x, y in zip(targets[i], previous, strict=True))
+                       for i, previous in ((1, [0.0] * len(SECS)), (2, targets[1]), (4, targets[3]))]
+    assert result.traded.to_list() == approx(expected_traded)
+    in_window = simulate("sig", settings, store, conv, include_next_session=False)
+    assert metrics(result, extended=False) == metrics(in_window)
+    assert yearly(result).equals(yearly(in_window))
 
 
 def test_delisted_position_goes_flat(make):

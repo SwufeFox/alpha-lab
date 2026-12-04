@@ -1,8 +1,10 @@
 from datetime import date
+from itertools import combinations_with_replacement, product
 
 import polars as pl
 import pytest
 
+from alphalab.build.universe import UniverseRule
 from alphalab.sim.store import FeatureStore
 from tests.unit.sim.conftest import put_field as _put
 from tests.unit.sim.conftest import put_universe as _universe
@@ -116,6 +118,79 @@ def test_anchor_reads_factors_after_window(root):
     assert out["1"].to_list() == [50.0, 50.0]
 
 
+def test_backadjusted_fields_match_scalar_oracle_for_every_small_window(tmp_path):
+    # One security per factor history. Exhaust all 3^4 histories and all ten nonempty windows.
+    histories = dict(enumerate(product((None, 1.0, 2.0), repeat=len(D)), start=100))
+    shares = {sec: factors[::-1] for sec, factors in histories.items()}
+    write_calendar(tmp_path, D)
+    _universe(tmp_path, "top3000", [(day, sec) for day in D for sec in histories])
+    for name, series in (("adjfactor", histories), ("_cumfacshr", shares)):
+        _put(tmp_path, name, [(day, sec, value) for sec, values in series.items()
+                              for day, value in zip(D, values, strict=True) if value is not None])
+
+    store = FeatureStore(tmp_path)
+    for scale, (field, factors, is_price) in enumerate([
+        ("close", histories, True), ("dividend", histories, True),
+        ("volume", shares, False), ("sharesout", shares, False),
+        ("cap", {}, False), ("returns", {}, False),
+    ], start=1):
+        raw = {(day, sec): float(scale * (sec + i)) for i, day in enumerate(D) for sec in histories
+               if (sec + i) % 7 != 0}
+        _put(tmp_path, field, [(day, sec, value) for (day, sec), value in raw.items()])
+        observed = {sec: [(day, value) for day, value in zip(D, values, strict=True) if value is not None]
+                    for sec, values in factors.items()}
+        for lo, hi in combinations_with_replacement(D, 2):
+            days = [day for day in D if lo <= day <= hi]
+            expected = {}
+            for sec in histories:
+                eligible = [(day, value) for day, value in observed.get(sec, ()) if day >= lo]
+                values = []
+                for day in days:
+                    value = raw.get((day, sec))
+                    if value is not None and eligible:
+                        prior = [factor for seen, factor in eligible if seen <= day]
+                        local = prior[-1] if prior else eligible[0][1]
+                        anchor = eligible[-1][1]
+                        value *= anchor / local if is_price else local / anchor
+                    values.append(value)
+                expected[str(sec)] = values
+            frame = store.load(field, lo, hi, adjust="backadjusted")
+            assert frame.to_dict(as_series=False) == {"date": days, **expected}, (field, lo, hi)
+
+
+def test_fixed_adjustment_anchor_does_not_make_window_start_invariant(root):
+    _put(root, "close", [(day, 1, 80.0) for day in D])
+    _put(root, "adjfactor", [(D[0], 1, 4.0), (D[2], 1, 1.0)])
+    store = FeatureStore(root)
+    wide = store.load("close", D[0], D[3], adjust="backadjusted")
+    narrow = store.load("close", D[1], D[3], adjust="backadjusted")
+    # Both have anchor 1. The wide load carries 4 into D[1], while the narrow load fills from D[2].
+    assert wide["date"][1] == narrow["date"][0] == D[1]
+    assert wide["1"][1] == 20.0
+    assert narrow["1"][0] == 80.0
+
+
+def test_off_calendar_factors_do_not_change_back_adjusted_windows(root):
+    _put(root, "close", [(day, sec, 80.0) for day in D for sec in (1, 2)])
+    _put(root, "sharesout", [(day, sec, 10.0) for day in D for sec in (1, 2)])
+    valid = [(D[2], 1, 2.0), (D[3], 1, 1.0), (D[1], 2, 3.0)]
+    fields = {"close": "adjfactor", "sharesout": "_cumfacshr"}
+    for factor in fields.values():
+        _put(root, factor, valid)
+    clean = FeatureStore(root)
+    windows = list(combinations_with_replacement(D, 2))
+    expected = {(field, lo, hi): clean.load(field, lo, hi, adjust="backadjusted")
+                for field in fields for lo, hi in windows}
+
+    # The holiday used to replace sec 1's leading fill and sec 2's anchor for some window ends.
+    holiday = date(2021, 1, 1)
+    for factor in fields.values():
+        _put(root, factor, [*valid, (holiday, 1, 4.0), (holiday, 2, 6.0)])
+    dirty = FeatureStore(root)
+    for (field, lo, hi), frame in expected.items():
+        assert dirty.load(field, lo, hi, adjust="backadjusted").equals(frame), (field, lo, hi)
+
+
 def test_leading_null_factor_backfilled_from_after_window(root):
     # no factor until D[2]: the leading nulls take the first later factor even when the window ends before it
     _put(root, "close", [(d, 1, 100.0) for d in D])
@@ -202,27 +277,30 @@ def test_with_universes_rejects_unknown_name(root):
         FeatureStore(root).with_universes({"TOP999": _members([(D[0], 1)])})
 
 
-def test_universe_rule_checked_against_file_meta(root):
-    from alphalab.build.universe import UniverseRule
-
-    s = FeatureStore(root)
-    assert s.universe("TOP1000", D[0], D[3], rule=UniverseRule())["1"].to_list() == [True] * 4  # meta matches
-    with pytest.raises(ValueError, match=r"TOP1000.*rebalance.*quarterly.*alab build universe"):
-        s.universe("TOP1000", D[0], D[3], rule=UniverseRule(rebalance="quarterly"))
-    assert s.universe("TOP1000", D[0], D[3])["1"].to_list() == [True] * 4  # no rule given: not checked
+@pytest.mark.parametrize("changed_day", [D[0], D[2]])
+@pytest.mark.parametrize("change", [
+    {"rebalance": "quarterly"}, {"metric": "cap"}, {"lookback": 60},
+    {"eligible_subtypes": frozenset({"COM", "ADR"})},
+])
+def test_universe_rule_checked_for_every_partition_even_after_unchecked_read(root, changed_day, change):
+    changed_rule = UniverseRule(**change)
+    _universe(root, "top1000", [(d, 1) for d in D if d.year == changed_day.year], rule=changed_rule)
+    store = FeatureStore(root)
+    assert store.universe("TOP1000", D[0], D[-1])["1"].to_list() == [True] * 4
+    with pytest.raises(ValueError, match=rf"TOP1000.*year={changed_day.year}.*alab build universe"):
+        store.universe("TOP1000", D[0], D[-1], rule=UniverseRule())
+    assert store.universe("TOP1000", changed_day, changed_day, rule=changed_rule)["1"].to_list() == [True]
+    other_day = next(day for day in D if day.year != changed_day.year)
+    assert store.universe("TOP1000", other_day, other_day, rule=UniverseRule())["1"].to_list() == [True]
 
 
 def test_universe_file_without_meta_fails_the_rule_check(root):
-    from alphalab.build.universe import UniverseRule
-
     (root / "universe" / "top1000" / "year=2021.meta.json").unlink()
     with pytest.raises(ValueError, match=r"TOP1000.*year=2021.*no recorded rule"):
         FeatureStore(root).universe("TOP1000", D[0], D[3], rule=UniverseRule())
 
 
 def test_in_memory_universe_exempt_from_rule_check(root):
-    from alphalab.build.universe import UniverseRule
-
     view = FeatureStore(root).with_universes({"TOP3000": _members([(d, 1) for d in D])})
     m = view.universe("TOP3000", D[0], D[3], rule=UniverseRule(rebalance="quarterly"))
     assert m["1"].to_list() == [True] * 4
