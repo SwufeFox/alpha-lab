@@ -19,6 +19,7 @@ within the security: forward-filled across the window, then leading nulls take t
 from __future__ import annotations
 
 import json
+import os
 from collections import OrderedDict
 from datetime import date
 from pathlib import Path
@@ -118,8 +119,11 @@ class FeatureStore:
         return view
 
     def fields(self) -> set[str]:
-        d = self.root / "features"
-        return {p.name for p in d.iterdir() if p.is_dir()} if d.exists() else set()
+        try:
+            with os.scandir(self.root / "features") as entries:
+                return {entry.name for entry in entries if entry.is_dir()}
+        except FileNotFoundError:
+            return set()
 
     # --- internals ---
     def _cal(self) -> np.ndarray:
@@ -218,7 +222,7 @@ class FeatureStore:
         sessions, cols = self._window(start, end)
 
         def make():
-            out = np.full((len(sessions), len(cols)), np.nan)
+            out = np.full((len(sessions), len(cols)), np.nan, order="F")
             dtype = None
             for y in range(start.year, end.year + 1):
                 yr = self._year(field, y)
@@ -234,6 +238,25 @@ class FeatureStore:
             return out, dtype or pl.Float64
 
         return self._arrays.lookup((field, start, end), make)
+
+    def _raw_numeric(
+        self, field: str, start: date, end: date, cols: list[str] | None = None, *, last_row: bool = False,
+    ) -> np.ndarray:
+        """Aligned raw values for the numeric engine. The caller treats the returned array as read-only."""
+        if field not in self.fields():
+            raise KeyError(f"unknown field {field!r}")
+        arr, dtype = self._array(field, start, end)
+        if dtype != pl.Float64:
+            frame = self._frame(arr, start, end, dtype)
+            arr = frame.select(pl.exclude("date").cast(pl.Float64)).to_numpy()
+        if last_row:
+            arr = arr[-1:]
+        if cols is not None:
+            names = self.columns(start, end)
+            if cols != names:
+                index = {name: i for i, name in enumerate(names)}
+                arr = arr[:, [index[name] for name in cols]]
+        return arr
 
     def _frame(self, arr: np.ndarray, start: date, end: date, dtype) -> pl.DataFrame:
         sessions, cols = self._window(start, end)
@@ -314,7 +337,7 @@ class FeatureStore:
 
         def make():
             sessions, cols = self._window(start, end)
-            mask = np.zeros((len(sessions), len(cols)), dtype=bool)
+            mask = np.zeros((len(sessions), len(cols)), dtype=bool, order="F")
             for y in range(start.year, end.year + 1):
                 u = self._uyear(key, y)
                 if u is None:

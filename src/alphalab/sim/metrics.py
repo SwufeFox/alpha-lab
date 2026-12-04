@@ -67,6 +67,23 @@ def pct(x: float) -> float:
     return 100.0 * x
 
 
+def _sharpe(pnl: np.ndarray, mean: float, annualization: int) -> float:
+    sd = float(pnl.std(ddof=1)) if len(pnl) > 1 else 0.0
+    return math.sqrt(annualization) * mean / sd if sd > 0 else 0.0
+
+
+def _pnl_stats(
+    pnl: np.ndarray, traded: np.ndarray, booksize: float, annualization: int,
+) -> tuple[float, float, float, float]:
+    """Sharpe, returns, turnover and fitness for the aligned daily series."""
+    mean = float(pnl.mean())
+    sharpe = _sharpe(pnl, mean, annualization)
+    returns = mean * annualization / (booksize / 2)
+    turnover = float(traded.mean()) / booksize
+    fitness = sharpe * math.sqrt(abs(returns) / max(turnover, FITNESS_TURNOVER_FLOOR))
+    return sharpe, returns, turnover, fitness
+
+
 def compute_metrics(
     pnl: pl.DataFrame,
     traded: pl.Series,
@@ -91,18 +108,14 @@ def compute_metrics(
     if len(e) < n:
         raise ValueError(f"pnl_extended ({len(e)} rows) is shorter than pnl ({n} rows)")
     half = booksize / 2
-    mean = float(e.mean())
-    sd = float(e.std(ddof=1)) if len(e) > 1 else 0.0
-    sharpe = math.sqrt(annualization) * mean / sd if sd > 0 else 0.0
-    returns = mean * annualization / half
-    turnover = float(t.mean()) / booksize
+    sharpe, returns, turnover, fitness = _pnl_stats(e, t, booksize, annualization)
     cum = np.cumsum(e)
     total_traded = float(t.sum())
     return Metrics(
         sharpe=sharpe,
         returns=returns,
         turnover=turnover,
-        fitness=sharpe * math.sqrt(abs(returns) / max(turnover, FITNESS_TURNOVER_FLOOR)),
+        fitness=fitness,
         drawdown=float((np.maximum.accumulate(cum) - cum).max()) / half,
         margin_bps=float(e.sum()) / total_traded * 1e4 if total_traded > 0 else 0.0,
         long_count=float(long_count.cast(pl.Float64).mean()),

@@ -127,21 +127,21 @@ def rank(x: pl.DataFrame, rate: int = 2) -> pl.DataFrame:
     """
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
 
     # Extract values as numpy array (rows × symbols)
     values = finite_values(x, value_cols)
 
     # Row chunks are independent, so the parallel result is identical to the serial one
-    if len(values):
+    if values.size >= 100_000:
         chunks = np.array_split(values, min(_RANK_MAX_WORKERS, len(values)))
-        with ThreadPoolExecutor(max_workers=_RANK_MAX_WORKERS) as executor:
-            values = np.vstack(list(executor.map(_rank_rows, chunks)))
+        with ThreadPoolExecutor(max_workers=len(chunks)) as executor:
+            ranked = np.vstack(list(executor.map(_rank_rows, chunks)))
+    else:
+        ranked = _rank_rows(values)
 
-    # Rebuild DataFrame efficiently
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: values[:, j] for j, col in enumerate(value_cols)}
-    })
+    return pl.DataFrame(np.asfortranarray(ranked), schema=value_cols, orient="row").insert_column(0, x[date_col])
 
 
 def zscore(x: pl.DataFrame) -> pl.DataFrame:

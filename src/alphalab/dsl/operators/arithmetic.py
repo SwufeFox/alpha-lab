@@ -36,11 +36,7 @@ def abs(x: Any) -> Any:
     """
     if isinstance(x, pl.DataFrame):
         date_col = x.columns[0]
-        value_cols = _get_value_cols(x)
-        return x.select(
-            pl.col(date_col),
-            *[pl.col(c).abs().alias(c) for c in value_cols],
-        )
+        return x.select(pl.first(), pl.exclude(date_col).abs())
     # Fallback to Python built-in
     return builtins.abs(x)
 

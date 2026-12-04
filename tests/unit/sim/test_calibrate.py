@@ -188,12 +188,17 @@ def synth(tmp_path):
     return root, calib, res
 
 
-def test_load_brain_synthetic(synth):
+@pytest.mark.parametrize("legacy_column_order", [False, True])
+def test_load_brain_synthetic(synth, legacy_column_order):
     root, calib, res = synth
+    if legacy_column_order:
+        path = calib / "pnl" / "A2.csv"
+        pl.read_csv(path).select("pnl", "date").write_csv(path)
     b = load_brain(calib)
     assert list(b) == [f"A{i}" for i in range(1, 9)] and b["A3"].expression == "rank(vwap - sig)"
     assert b["A1"].settings == SETTINGS
     assert b["A1"].pnl["pnl"].to_list() == pytest.approx(res.pnl["pnl"].to_list())  # cumulative -> daily
+    assert b["A2"].pnl["pnl"].to_numpy() == pytest.approx(-res.pnl["pnl"].to_numpy())
     assert b["A1"].yearly_sharpe == dict(zip(*yearly(res).select("year", "sharpe")))
 
 
@@ -291,6 +296,29 @@ def test_worker_task_uses_rule_universe_file(synth, tmp_path):
     assert fits != evaluate(CONV, FeatureStore(root), calib, ids=["A1"])  # 4-name universe differs from the file
     with pytest.raises(ValueError, match="quarterly"):  # the files record the monthly rule: only views may differ
         evaluate(conv, FeatureStore(root), calib, ids=["A1"])
+
+
+def test_grouped_replay_matches_independent_simulations_and_checkpoints(synth, tmp_path):
+    root, calib, _ = synth
+    close = np.arange(len(SECS), dtype=float) + 20
+    put_matrix(root, "close", DAYS, [close.tolist()] * len(DAYS), SECS)
+    put_matrix(root, "vwap", DAYS, [(close + (i % 3 - 1) * 0.2).tolist() for i in range(len(DAYS))], SECS)
+    conv = replace(CONV, pnl_lag=0)
+    convs = [conv, replace(conv, execution_price="vwap"), replace(conv, truncation_mode="clip_before_neutralize"),
+             replace(conv, pnl_lag=1, execution_price="vwap")]
+    ids = ["A1", "A2"]
+    expected = [(c, evaluate(c, FeatureStore(root), calib, ids)) for c in convs]
+    brain = load_brain(calib, DAYS)
+    membership = root / "universe" / "top3000"
+    united = tmp_path / "members.parquet"
+    pl.read_parquet(sorted(membership.glob("*.parquet"))).write_parquet(united)
+    files = {conv.universe_rule: {"TOP3000": str(united)}}
+    finished = {(conv_key(conv), "A1"): expected[0][1][0]}
+    checkpoint = tmp_path / "run.jsonl"
+    actual, _ = calibrate.run_grid(convs, ids, root, files, calib, 1, done=finished, checkpoint=checkpoint,
+                                    brain=brain, executor=_threads([]))
+    assert actual == expected
+    assert finished | load_checkpoint(checkpoint) == {(conv_key(c), fit.id): fit for c, fits in expected for fit in fits}
 
 
 # --- finish(): ranking, acceptance, conventions yaml (unless dry run), report locally + upload ---

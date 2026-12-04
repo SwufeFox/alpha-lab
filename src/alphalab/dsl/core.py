@@ -17,6 +17,7 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
 
 _COMPARE = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "==": operator.eq,
             "!=": operator.ne}
+_FRAME_ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul}
 
 
 def _num(e: pl.Expr) -> pl.Expr:
@@ -57,12 +58,6 @@ def _scalar_expr(col: str, op: str, right: int | float) -> pl.Expr:
 def _df_expr(col: str, op: str, right_col: pl.Series) -> pl.Expr:
     """Build expression for DataFrame binary operation."""
     c = pl.col(col)
-    if op == "+":
-        return c + right_col
-    if op == "-":
-        return c - right_col
-    if op == "*":
-        return c * right_col
     if op == "/":
         return c / right_col
     if op == "**":
@@ -96,7 +91,10 @@ def _apply_binary_op(left: Alpha, right: AlphaLike, op: str) -> Alpha:
     right_df = right.data if isinstance(right, Alpha) else right
     _validate_alignment(left_df, right_df)
 
-    exprs = [_df_expr(c, op, right_df[c]) for c in value_cols]
+    if value_cols and op in _FRAME_ARITHMETIC:
+        result = _FRAME_ARITHMETIC[op](left_df.drop(date_col), right_df.drop(date_col))
+        return Alpha(result.insert_column(0, left_df[date_col]))
+    exprs = [_df_expr(c.name, op, c) for c in right_df.get_columns()[1:]]
     return Alpha(left_df.select(pl.col(date_col), *exprs))
 
 
@@ -201,20 +199,12 @@ class Alpha:
 
     def __neg__(self) -> Alpha:
         date_col = self._data.columns[0]
-        value_cols = _get_value_cols(self._data)
-        result = self._data.select(
-            pl.col(date_col),
-            *[-pl.col(c) for c in value_cols],
-        )
+        result = self._data.select(pl.first(), -pl.exclude(date_col))
         return Alpha(result)
 
     def __abs__(self) -> Alpha:
         date_col = self._data.columns[0]
-        value_cols = _get_value_cols(self._data)
-        result = self._data.select(
-            pl.col(date_col),
-            *[pl.col(c).abs() for c in value_cols],
-        )
+        result = self._data.select(pl.first(), pl.exclude(date_col).abs())
         return Alpha(result)
 
     # Comparison operators (return 0.0/1.0 for False/True; null if either operand is null or NaN)

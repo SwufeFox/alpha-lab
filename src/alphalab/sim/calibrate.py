@@ -19,8 +19,9 @@ The batch-two search prefers a passing result and otherwise diagnoses the best-s
 mirror and uploads it unless ``--local-only`` is set. Non-dry full and batch-two runs also record the verdict
 in ``acceptance.json`` beside the report.
 
-Parallel run: one task = one convention × a share of the alphas, in a ``spawn`` process pool; the universes are
-built first in a short-lived process. Each worker keeps one FeatureStore (year cache plus one view's window caches):
+Parallel run: a task replays one alpha across conventions sharing its universe and expression inputs.
+The universes are built first in a short-lived process. Each worker shares the parsed BRAIN export and keeps
+one FeatureStore (year cache plus one view's window caches):
 measured on the smoke run (2017-10 → 2024-01 window), ~5.0 GB peak RSS and ~6.2 GB peak commit per worker. The
 default worker count (``default_workers``) keeps the pool under 20 GB and under the memory available now;
 polars/numba threads per worker = cores // workers. Every finished (conventions, alpha) pair is appended to a local
@@ -41,6 +42,7 @@ import multiprocessing
 import os
 import tempfile
 import time
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
@@ -56,9 +58,9 @@ from alphalab.build.universe import DEFAULT_SIZES, UniverseRule, build_universes
 from alphalab.data.features.registry import VALID_FIELD_NAMES
 from alphalab.lake.client import clear_etag
 from alphalab.sim.calibration_evidence import conventions_json, write_calibration_receipt
-from alphalab.sim.engine import WARMUP_SESSIONS, _validate, simulate
+from alphalab.sim.engine import WARMUP_SESSIONS, _Simulation, _simulate_variants, _validate
 from alphalab.sim.expr import _check_missing_expression, referenced_fields
-from alphalab.sim.metrics import metrics, yearly
+from alphalab.sim.metrics import _pnl_stats, _sharpe
 from alphalab.sim.settings import CONFIG_DIR, CONVENTIONS_PATH, Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
 
@@ -172,6 +174,28 @@ def _check_gap_steps(aid: str, daily: pl.DataFrame, sessions: np.ndarray) -> Non
             )
 
 
+def _pnl_exports(paths: list[Path]) -> dict[str, pl.DataFrame]:
+    """Read BRAIN PnL in one scan, with each file's cumulative series differenced independently."""
+    try:
+        daily = (
+            pl.scan_csv(paths, try_parse_dates=True, schema_overrides={"pnl": pl.Float64},
+                        include_file_paths="file", glob=False)
+            .select("file", pl.col("date").cast(pl.Date), "pnl")
+            .sort("file", "date", maintain_order=True)
+            .with_columns(pl.col("pnl").diff().over("file").fill_null(pl.col("pnl")))
+            .collect()
+        )
+    except pl.exceptions.PolarsError:
+        # Older exports can have different column order or extra columns in individual CSVs.
+        out = {}
+        for path in paths:
+            cum = pl.read_csv(path, try_parse_dates=True)
+            cum = cum.select(pl.col("date").cast(pl.Date), pl.col("pnl").cast(pl.Float64)).sort("date")
+            out[path.name] = cum.select("date", pnl=pl.col("pnl").diff().fill_null(pl.col("pnl")))
+        return out
+    return {Path(file).name: part for (file,), part in daily.partition_by("file", as_dict=True, include_key=False).items()}
+
+
 def load_brain(calib_dir: Path = CALIB_DIR, sessions: Sequence[date] | np.ndarray | None = None
                ) -> dict[str, BrainAlpha]:
     """The calibration alphas by id (sorted): expression, BRAIN settings, overall/yearly stats and daily PnL.
@@ -180,31 +204,45 @@ def load_brain(calib_dir: Path = CALIB_DIR, sessions: Sequence[date] | np.ndarra
     after a holiday are checked too.
     """
     calib_dir = Path(calib_dir)
-    summary = pl.read_csv(calib_dir / "summary.csv")
-    by_year = pl.read_csv(calib_dir / "yearly.csv")
-    matched = pl.read_csv(calib_dir / "matched.csv")
+    summary = pl.read_csv(calib_dir / "summary.csv").sort("id").rows(named=True)
+    matched = defaultdict(list)
+    for row in pl.read_csv(calib_dir / "matched.csv").iter_rows(named=True):
+        matched[row["id"]].append(row)
+    ids = list(dict.fromkeys(s["id"] for s in summary))
+    yearly_sharpe = defaultdict(dict)
+    by_year = (
+        pl.read_csv(calib_dir / "yearly.csv")
+        .filter(pl.col("id").is_in(ids))
+        .select("id", "year", pl.col("sharpe").cast(pl.Float64))
+    )
+    for aid, year, sharpe in by_year.iter_rows():
+        yearly_sharpe[aid][year] = sharpe
+
+    paths = []
+    for aid in ids:
+        if len(matched[aid]) != 1:
+            raise ValueError(f"{aid}: {len(matched[aid])} rows in matched.csv, expected 1")
+        paths.append(calib_dir / "pnl" / f"{aid}.csv")
+    if not paths:
+        return {}
+    series = _pnl_exports(paths)
+    empty = pl.DataFrame(schema={"date": pl.Date, "pnl": pl.Float64})
+    cal = None if sessions is None else np.sort(np.asarray(sessions, dtype="datetime64[D]"))
     out: dict[str, BrainAlpha] = {}
-    for s in summary.sort("id").iter_rows(named=True):
+    for s in summary:
         aid = s["id"]
-        m = matched.filter(pl.col("id") == aid)
-        if m.height != 1:
-            raise ValueError(f"{aid}: {m.height} rows in matched.csv, expected 1")
-        brain_settings = {k.removeprefix("settings."): v for k, v in m.row(0, named=True).items()
-                          if k.startswith("settings.")}
-        cum = pl.read_csv(calib_dir / "pnl" / f"{aid}.csv", try_parse_dates=True)
-        cum = cum.select(pl.col("date").cast(pl.Date), pl.col("pnl").cast(pl.Float64)).sort("date")
-        daily = cum.select("date", pnl=pl.col("pnl").diff().fill_null(pl.col("pnl")))  # gap step = one day's PnL
-        if sessions is None:
+        daily = series.get(f"{aid}.csv", empty)
+        if cal is None:
             span = np.arange(np.datetime64(daily["date"].min(), "D"), np.datetime64(daily["date"].max(), "D") + 1)
-            cal = span[np.is_busday(span)]
+            _check_gap_steps(aid, daily, span[np.is_busday(span)])
         else:
-            cal = np.sort(np.asarray(sessions, dtype="datetime64[D]"))
-        _check_gap_steps(aid, daily, cal)
-        y = by_year.filter(pl.col("id") == aid)
+            _check_gap_steps(aid, daily, cal)
+        brain_settings = {k.removeprefix("settings."): v for k, v in matched[aid][0].items()
+                          if k.startswith("settings.")}
         out[aid] = BrainAlpha(
             id=aid, expression=s["expression"], settings=SimSettings.from_brain(brain_settings),
             sharpe=float(s["sharpe"]), turnover=float(s["turnover_pct"]) / 100, fitness=float(s["fitness"]),
-            yearly_sharpe=dict(zip(y["year"].to_list(), y["sharpe"].cast(pl.Float64).to_list(), strict=True)),
+            yearly_sharpe=yearly_sharpe[aid],
             pnl=daily,
         )
     return out
@@ -226,6 +264,7 @@ def _missing_fields(b: BrainAlpha, conv: Conventions, store: FeatureStore) -> tu
     """Referenced fields absent from the store or with no value in [startDate, endDate]."""
     lo, _ = _sim_window(store, b.settings)
     start, end = date.fromisoformat(b.settings.startDate), date.fromisoformat(b.settings.endDate)
+    offset = int(np.searchsorted(store.sessions(lo, end), np.datetime64(start, "D")))
     available = store.fields()
     fields = referenced_fields(b.expression, available | _CALIBRATION_FIELDS)
     out = []
@@ -234,8 +273,8 @@ def _missing_fields(b: BrainAlpha, conv: Conventions, store: FeatureStore) -> tu
         if src not in available:
             out.append(f)
             continue
-        body = store.load(src, lo, end, adjust=conv.price_adjustment).filter(pl.col("date") >= start).drop("date")
-        if body.width == 0 or not any(body.select(pl.all().is_not_null().any()).row(0)):
+        body = store.load(src, lo, end, adjust=conv.price_adjustment).slice(offset)
+        if not any(column.null_count() < body.height for column in body.get_columns()[1:]):
             out.append(f)
     if out:
         _check_missing_expression(b.expression, fields)
@@ -253,23 +292,41 @@ def _fit(b: BrainAlpha, conv: Conventions, store: FeatureStore) -> AlphaFit:
     missing = _missing_fields(b, conv, store)
     if missing:
         return AlphaFit(b.id, math.nan, math.nan, math.nan, math.nan, 0, missing)
-    res = simulate(b.expression, b.settings, store, conv)
-    m, y = metrics(res), yearly(res)
-    both = res.pnl.join(b.pnl, on="date", how="inner", suffix="_brain")
-    signs = sum(int(np.sign(s) == np.sign(b.yearly_sharpe[yr]))
-                for yr, s in zip(y["year"], y["sharpe"], strict=True) if yr in b.yearly_sharpe)
+    sim = next(_simulate_variants(b.expression, b.settings, store, (conv,)))
+    return _compare_fit(b, sim, conv)
+
+
+def _compare_fit(b: BrainAlpha, sim: _Simulation, conv: Conventions) -> AlphaFit:
+    if not len(sim.pnl):
+        raise ValueError("empty pnl series")
+    sharpe, _, turnover, fitness = _pnl_stats(sim.pnl_extended, sim.traded, conv.booksize, conv.annualization)
+
+    brain_days = b.pnl["date"].to_numpy()
+    rows = np.searchsorted(sim.dates, brain_days)
+    source = np.flatnonzero(rows < len(sim.dates))
+    rows = rows[source]
+    same_day = sim.dates[rows] == brain_days[source]
+    pnl_corr = _pearson(sim.pnl[rows[same_day]], b.pnl["pnl"].to_numpy()[source[same_day]])
+
+    years = sim.dates.astype("datetime64[Y]").astype(np.int32) + 1970
+    signs = 0
+    for year in np.unique(years):
+        if year in b.yearly_sharpe:
+            pnl = sim.pnl[years == year]
+            sign = np.sign(_sharpe(pnl, float(pnl.mean()), conv.annualization))
+            signs += int(sign == np.sign(b.yearly_sharpe[year]))
     if b.turnover:
-        turnover_error = m.turnover / b.turnover - 1
+        turnover_error = turnover / b.turnover - 1
     else:
-        turnover_error = 0.0 if m.turnover == 0 else math.inf
+        turnover_error = 0.0 if turnover == 0 else math.inf
     return AlphaFit(
         id=b.id,
-        pnl_corr=_pearson(both["pnl"].to_numpy(), both["pnl_brain"].to_numpy()),
-        sharpe_err=m.sharpe - b.sharpe,
+        pnl_corr=pnl_corr,
+        sharpe_err=sharpe - b.sharpe,
         turnover_rel_err=turnover_error,
-        fitness_err=m.fitness - b.fitness,
+        fitness_err=fitness - b.fitness,
         yearly_sign_match=signs,
-        local_turnover=m.turnover,
+        local_turnover=turnover,
     )
 
 
@@ -494,9 +551,10 @@ def _spawn_pool(**kw) -> ProcessPoolExecutor:
     return ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn"), **kw)
 
 
-def _init_worker(root: str, files: dict[UniverseRule, dict[str, str]], calib_dir: str) -> None:
+def _init_worker(root: str, files: dict[UniverseRule, dict[str, str]], calib_dir: str,
+                 brain: dict[str, BrainAlpha] | None = None) -> None:
     _WORKER.clear()
-    _WORKER.update(store=FeatureStore(Path(root)), files=files, calib=Path(calib_dir), view=(None, None))
+    _WORKER.update(store=FeatureStore(Path(root)), files=files, calib=Path(calib_dir), brain=brain, view=(None, None))
 
 
 def _peak_memory_mb() -> tuple[float | None, float | None]:
@@ -516,16 +574,46 @@ def _peak_memory_mb() -> tuple[float | None, float | None]:
         return None, None
 
 
-def _evaluate_task(i: int, conv: Conventions, ids: list[str]):
-    """Worker: fits of ``ids`` under grid entry ``i``, on the store view serving ``conv``'s universe rule."""
-    t0 = time.monotonic()
+def _worker_inputs(conv: Conventions) -> tuple[FeatureStore, dict[str, BrainAlpha]]:
     rule, view = _WORKER["view"]
     if rule != conv.universe_rule:  # one view at a time: its window caches go with it
         rule = conv.universe_rule
         view = _WORKER["store"].with_universes({n: pl.read_parquet(p) for n, p in _WORKER["files"][rule].items()})
         _WORKER["view"] = (rule, view)
-    fits = evaluate(conv, view, _WORKER["calib"], ids)
+    brain = _WORKER["brain"]
+    if brain is None:
+        brain = load_brain(_WORKER["calib"], view.sessions(date.min, date.max))
+        _WORKER["brain"] = brain
+    return view, brain
+
+
+def _evaluate_task(i: int, conv: Conventions, ids: list[str]):
+    """Worker entry point for one convention and a list of alphas."""
+    t0 = time.monotonic()
+    view, brain = _worker_inputs(conv)
+    fits = [_fit(brain[aid], conv, view) for aid in ids]
     return i, list(ids), fits, _peak_memory_mb(), time.monotonic() - t0, os.getpid()
+
+
+def _evaluate_job(job: list[tuple[int, Conventions, list[str]]], task: Callable):
+    if len(job) == 1:
+        i, _, fits, peak, elapsed, pid = task(*job[0])
+        return [(i, fits)], peak, elapsed, pid
+
+    t0 = time.monotonic()
+    first = job[0][1]
+    view, brain = _worker_inputs(first)
+    alpha = brain[job[0][2][0]]
+    for _, conv, _ in job:
+        _validate(alpha.settings, conv)
+    missing = _missing_fields(alpha, first, view)
+    if missing:
+        fit = AlphaFit(alpha.id, math.nan, math.nan, math.nan, math.nan, 0, missing)
+        fits = [(i, [fit]) for i, _, _ in job]
+    else:
+        simulations = _simulate_variants(alpha.expression, alpha.settings, view, [conv for _, conv, _ in job])
+        fits = [(i, [_compare_fit(alpha, res, conv)]) for (i, conv, _), res in zip(job, simulations, strict=True)]
+    return fits, _peak_memory_mb(), time.monotonic() - t0, os.getpid()
 
 
 def default_workers() -> int:
@@ -624,10 +712,36 @@ def _checkpoint(path: Path | None, conv: Conventions, fits: list[AlphaFit]) -> N
                                 "fit": asdict(fit)}) + "\n")
 
 
+def _grid_jobs(
+    convs: list[Conventions], ids: list[str], finished: dict[int, dict[str, AlphaFit]], workers: int, *, grouped: bool,
+) -> list[list[tuple[int, Conventions, list[str]]]]:
+    if not grouped:
+        chunks = max(1, min(len(ids), math.ceil(2 * workers / len(convs))))
+        jobs = []
+        for i, conv in enumerate(convs):
+            todo = [aid for aid in ids if aid not in finished[i]]
+            jobs.extend([(i, conv, todo[j::chunks])] for j in range(min(chunks, len(todo))))
+        return jobs
+
+    groups = defaultdict(list)
+    for i, conv in enumerate(convs):
+        inputs = conv.universe_rule, conv.price_adjustment, conv.vwap_source, conv.pasteurize_inputs
+        groups[inputs].append((i, conv))
+    jobs = []
+    for variants in groups.values():
+        variants.sort(key=lambda pair: pair[1].truncation_mode)
+        for aid in ids:
+            job = [(i, conv, [aid]) for i, conv in variants if aid not in finished[i]]
+            if job:
+                jobs.append(job)
+    return jobs
+
+
 def run_grid(convs: list[Conventions], ids: list[str], root: Path, files: dict[UniverseRule, dict[str, str]],
              calib_dir: Path, workers: int, *, done: dict[tuple[str, str], AlphaFit] | None = None,
              checkpoint: Path | None = None, task: Callable = _evaluate_task,
              executor: Callable = _spawn_pool,
+             brain: dict[str, BrainAlpha] | None = None,
              ) -> tuple[list[tuple[Conventions, list[AlphaFit]]], dict[int, tuple]]:
     """Evaluate every convention on every alpha in a process pool: (results in grid order,
     {worker pid: (peak RSS, peak commit) MiB}).
@@ -639,14 +753,9 @@ def run_grid(convs: list[Conventions], ids: list[str], root: Path, files: dict[U
     done = done or {}
     keys = [conv_key(c) for c in convs]
     by_conv = {i: {a: done[(keys[i], a)] for a in ids if (keys[i], a) in done} for i in range(len(convs))}
-    chunks = max(1, min(len(ids), math.ceil(2 * workers / len(convs))))  # keep every worker busy on small grids
-    tasks = []
-    for i, c in enumerate(convs):
-        todo = [a for a in ids if a not in by_conv[i]]
-        tasks += [(i, c, todo[j::chunks]) for j in range(chunks) if todo[j::chunks]]
+    tasks = _grid_jobs(convs, ids, by_conv, workers, grouped=task is _evaluate_task)
     order = {r: k for k, r in enumerate(files)}
-    # lag 0 (~2.5x the cost) first; then by universe rule so a worker's consecutive tasks share its view
-    tasks.sort(key=lambda t: (t[1].pnl_lag != 0, order.get(t[1].universe_rule, 0)))
+    tasks.sort(key=lambda job: (all(c.pnl_lag != 0 for _, c, _ in job), order.get(job[0][1].universe_rule, 0)))
     peaks: dict[int, tuple] = {}
     failures: dict[int, int] = {}
     fatal: tuple[str, BaseException] | None = None
@@ -657,17 +766,21 @@ def run_grid(convs: list[Conventions], ids: list[str], root: Path, files: dict[U
         while pending and fatal is None:
             retry = []
             with executor(max_workers=min(workers, len(pending)), initializer=_init_worker,
-                          initargs=(str(root), files, str(calib_dir))) as ex:
-                futures = {ex.submit(task, *tasks[t]): t for t in pending}
+                          initargs=(str(root), files, str(calib_dir), brain)) as ex:
+                futures = {ex.submit(_evaluate_job, tasks[t], task): t for t in pending}
                 for fut in as_completed(futures):
                     if fut.cancelled():
                         continue
                     t = futures[fut]
-                    i, conv, part = tasks[t]
+                    job = tasks[t]
+                    i, conv, part = job[0]
                     knobs = _knobs(conv, batch2=True)
-                    what = f"#{i} {', '.join(f'{k}={v}' for k, v in knobs.items())} [{', '.join(part)}]"
+                    if len(job) == 1:
+                        what = f"#{i} {', '.join(f'{k}={v}' for k, v in knobs.items())} [{', '.join(part)}]"
+                    else:
+                        what = f"#{','.join(str(k) for k, _, _ in job)} [{part[0]}]"
                     try:
-                        _, _, fits, peak, secs, pid = fut.result()
+                        batch, peak, secs, pid = fut.result()
                     except Exception as e:  # noqa: BLE001 - any task failure (incl. a broken pool) gets one retry
                         failures[t] = failures.get(t, 0) + 1
                         if failures[t] > 1:
@@ -678,11 +791,13 @@ def run_grid(convs: list[Conventions], ids: list[str], root: Path, files: dict[U
                             print(f"{what} failed ({e!r}); retrying once in a fresh worker", flush=True)
                             retry.append(t)
                         continue
-                    by_conv[i].update({f.id: f for f in fits})
-                    _checkpoint(checkpoint, conv, fits)
+                    for i, fits in batch:
+                        by_conv[i].update({f.id: f for f in fits})
+                        _checkpoint(checkpoint, convs[i], fits)
                     peaks[pid] = tuple(max(a or 0.0, b or 0.0) for a, b in zip(peaks.get(pid, (0.0, 0.0)), peak))
                     n_done += 1
-                    print(f"[{n_done}/{len(tasks)}] {what}: {len(part)} alphas in {secs:.0f} s", flush=True)
+                    print(f"[{n_done}/{len(tasks)}] {what}: {sum(len(fits) for _, fits in batch)} fits in {secs:.0f} s",
+                          flush=True)
             pending = retry
     finally:
         for k, v in saved.items():
@@ -726,14 +841,18 @@ def run(grid_size: GridSize = "full", dry_run: bool = False, workers: int | None
             raise ValueError(f"Batch-two execution data missing: {', '.join(sorted(missing))}. Build pv1 with TAQ VWAP.")
     run_file = open_run_file(client.local_path(REPORT_PREFIX.rstrip("/")), grid_size, resume, input_key=input_key)
     done = load_checkpoint(run_file)
+    pending = [conv for conv, key in zip(convs, map(conv_key, convs), strict=True)
+               if any((key, aid) not in done for aid in brain)]
     print(f"calibrating {len(convs)} conventions x {len(brain)} alphas on {workers} workers; run file {run_file}"
           f" ({len(done)} finished pairs reused)", flush=True)
     with tempfile.TemporaryDirectory(prefix="alab-calibrate-") as tmp:
-        with _spawn_pool(max_workers=1) as ex:  # short-lived: the panel scan's memory leaves with it
-            files = ex.submit(write_rule_universes, root, convs, [a.settings for a in brain.values()],
-                              Path(tmp)).result()
+        files = {}
+        if pending:
+            with _spawn_pool(max_workers=1) as ex:  # the panel scan's memory leaves with the process
+                files = ex.submit(write_rule_universes, root, pending, [a.settings for a in brain.values()],
+                                  Path(tmp)).result()
         results, peaks = run_grid(convs, list(brain), root, files, calib_dir, workers, done=done,
-                                  checkpoint=run_file)
+                                  checkpoint=run_file, brain=brain)
     if _checkpoint_inputs(calib_dir, root) != input_key:
         raise RuntimeError("calibration inputs changed during the run; start a fresh calibration")
     elapsed = time.monotonic() - t0

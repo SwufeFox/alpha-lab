@@ -175,11 +175,7 @@ def ts_mean(x: pl.DataFrame, d: int) -> pl.DataFrame:
         Wide DataFrame with rolling mean values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).rolling_mean(window_size=d, min_samples=1).alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), pl.exclude(date_col).rolling_mean(window_size=d, min_samples=1))
 
 
 def ts_sum(x: pl.DataFrame, d: int) -> pl.DataFrame:
