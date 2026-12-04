@@ -21,7 +21,7 @@ import polars as pl
 
 from alphalab.dsl.core import Alpha, _get_value_cols
 from alphalab.dsl.operators.arithmetic import extreme
-from alphalab.dsl.types import AlphaLike
+from alphalab.dsl.types import AlphaLike, Scalar
 
 
 class AlphaParseError(Exception):
@@ -354,6 +354,7 @@ def _evaluate(
     ops: Any | None = None,
     *,
     inspect_assignment: Callable[[str, Any], None] | None = None,
+    broadcast_scalar: Callable[[Scalar], pl.DataFrame] | None = None,
 ) -> Alpha:
     """Internal: evaluate expression (single or multi-line).
 
@@ -364,6 +365,7 @@ def _evaluate(
         expr: Expression string
         variables: Variable mappings
         ops: Operator module
+        broadcast_scalar: Optional conversion of a final numeric or boolean scalar to a wide frame
 
     Returns:
         Alpha with computed result
@@ -391,6 +393,8 @@ def _evaluate(
         return result
     if isinstance(result, pl.DataFrame):
         return Alpha(result)
+    if broadcast_scalar is not None and isinstance(result, (int, float)):
+        return Alpha(broadcast_scalar(result))
     raise AlphaParseError(f"Expression did not return Alpha/DataFrame: {type(result)}")
 
 

@@ -11,10 +11,11 @@ Commands:
     alab lake verify            Check raw data pulls in the lake (exit 1 on FAIL)
     alab build master           Build alphalab master from lake + CRSP, upload to alphalab/master/
     alab build equity-daily     Build equity_daily panel (CRSP CIZ + TAQ vwap), upload to alphalab/panel/
+    alab build check-vwap       Check local TOP3000 coverage and pv1 consistency
     alab build universe         Build TOPN universes from equity_daily, upload to alphalab/universe/
     alab build features         Build pv1 or model51 wide features and upload to alphalab/features/
     alab pool add|today|show|record  Private factor pool: evaluate and admit, daily BRAIN-UI export, inspect, record feedback
-    alab sim calibrate         Grid-search simulator conventions against BRAIN ([--grid-size smoke] [--dry-run] [--resume]); exit 1 on FAIL
+    alab sim calibrate         Search BRAIN conventions ([--grid-size batch2] [--dry-run] [--resume])
     alab sim alpha101           Simulate the 101 Formulaic Alphas, write/upload alphalab/reports/alpha101_baseline_<date>.parquet ([--smoke]); exit 1 unless all run and trade
     alab sim repair-benchmark  Compare fixed-priority, random and unrepaired Alpha101 results locally
     alab sim repair-report     Show local repair rule success rates for the accepted calibration
@@ -146,7 +147,11 @@ def _download(args, logger) -> None:
 def _cmd_lake_verify(args) -> int:
     from alphalab.lake import verify
 
-    return verify.cli_verify()
+    return verify.cli_verify(upload=not args.local_report)
+
+
+def _configure_lake_verify(parser) -> None:
+    parser.add_argument("--local-report", action="store_true", help="Save the audit locally without uploading it")
 
 
 def _cmd_build_master(args) -> int:
@@ -180,6 +185,30 @@ def _cmd_build_equity_daily(args) -> int:
     return 0
 
 
+def _configure_check_vwap(parser) -> None:
+    parser.add_argument("--years", help="Year or inclusive range (default: local TOP3000 years)")
+
+
+def _cmd_check_vwap(args) -> int:
+    import polars as pl
+
+    from alphalab.build.vwap_coverage import check_vwap
+
+    try:
+        root = _get_local_storage_path() / "lake" / "alphalab"
+        checks = check_vwap(root, _parse_years(args.years) if args.years else None)
+    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    for check in checks:
+        print(f"[{check.status}] {check.name}: {check.detail}")
+    return int(any(check.status == "FAIL" for check in checks))
+
+
+def _configure_build_universe(parser) -> None:
+    parser.add_argument("--local-only", action="store_true", help="Build from the existing mirror without uploading")
+
+
 def _cmd_build_universe(args) -> int:
     import logging
 
@@ -191,7 +220,7 @@ def _cmd_build_universe(args) -> int:
     rule = Conventions.load().universe_rule  # the calibrated rule the simulator checks universe files against
     print(f"universe rule (configs/sim_conventions.yaml): {rule_meta(rule)}")
     client = LakeClient.from_env()
-    universes, paths = build_universe(client, rule=rule)
+    universes, paths = build_universe(client, rule=rule, local_only=args.local_only)
     for n, df in universes.items():
         print(f"top{n}: {df.height:,} rows, {df['date'].n_unique():,} sessions")
     print(f"{len(paths)} files written")
@@ -234,20 +263,29 @@ def _cmd_build_features(args) -> int:
 
 
 def _configure_sim_calibrate(parser) -> None:
-    parser.add_argument("--grid-size", choices=["full", "smoke"], default="full",
-                        help="full: 64 combinations; smoke: pnl_lag x price_adjustment (4)")
+    parser.add_argument("--grid-size", choices=["full", "smoke", "batch2"], default="full",
+                        help="full: original 64 combinations; smoke: 4; batch2: execution, truncation and universe probes")
     parser.add_argument("--dry-run", action="store_true",
                         help="Do not write configs/sim_conventions.yaml (the report is still written)")
     parser.add_argument("--workers", type=int, default=None,
                         help="Worker processes (default: as many as fit min(20 GB, available memory) at ~6.5 GB each)")
     parser.add_argument("--resume", action="store_true",
                         help="Continue the latest run file, skipping (conventions, alpha) pairs already finished")
+    parser.add_argument("--calib-dir", type=Path, help="Directory of private BRAIN exports (default: configs/brain_calibration)")
+    parser.add_argument("--local-only", action="store_true", help="Run from the mirror without uploading the report")
 
 
 def _cmd_sim_calibrate(args) -> int:
-    from alphalab.sim.calibrate import run
+    from botocore.exceptions import BotoCoreError, ClientError
 
-    return run(grid_size=args.grid_size, dry_run=args.dry_run, workers=args.workers, resume=args.resume)
+    from alphalab.sim.calibrate import CALIB_DIR, run
+
+    try:
+        return run(grid_size=args.grid_size, dry_run=args.dry_run, workers=args.workers, resume=args.resume,
+                   calib_dir=args.calib_dir or CALIB_DIR, upload=not args.local_only)
+    except (OSError, ValueError, BotoCoreError, ClientError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _configure_sim_alpha101(parser) -> None:
@@ -399,11 +437,13 @@ def _cmd_serve(args) -> int:
 # Subcommand groups. To add `alab <group> <name>`: add a handler above and one entry here:
 # {group: {name: (help, handler(args) -> int | None)}} or (help, handler, configure(parser)) to add arguments.
 SUBCOMMANDS = {
-    "lake": {"verify": ("Check raw data pulls in the lake", _cmd_lake_verify)},
+    "lake": {"verify": ("Check raw data pulls in the lake", _cmd_lake_verify, _configure_lake_verify)},
     "build": {
         "master": ("Build alphalab security master + calendar", _cmd_build_master),
         "equity-daily": ("Build equity_daily panel (CRSP CIZ + TAQ vwap)", _cmd_build_equity_daily),
-        "universe": ("Build TOP3000/2000/1000/500/200 universes", _cmd_build_universe),
+        "check-vwap": ("Check local TOP3000 TAQ VWAP coverage and pv1 consistency", _cmd_check_vwap,
+                       _configure_check_vwap),
+        "universe": ("Build TOP3000/2000/1000/500/200 universes", _cmd_build_universe, _configure_build_universe),
         "features": ("Build pv1 or model51 wide features", _cmd_build_features, _configure_build_features),
     },
     "sim": {

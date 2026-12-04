@@ -12,8 +12,10 @@ from alphalab.brain.checks import CheckLine, CheckReport
 from alphalab.brain.pool.registry import Pool
 from alphalab.brain.repair.journal import RepairJournal
 from alphalab.brain.repair.report import disagreements
+from alphalab.sim.alpha101 import load_library
 from alphalab.sim.metrics import Metrics
 from alphalab.sim.settings import SimSettings
+from tests.unit.sim.conftest import put_matrix, put_universe, write_calendar
 
 
 def _m(sharpe=2.0) -> Metrics:
@@ -144,7 +146,38 @@ def test_add_invalid_expression(tmp_path, monkeypatch, capsys):
         def sessions(self, a, b):
             return np.array(["2024-06-28"], dtype="datetime64[D]")
 
+        def as_of(self, end):
+            return self
+
     with mock.patch("alphalab.sim.store.FeatureStore.from_env", return_value=Stub()),          mock.patch("alphalab.sim.settings.Conventions.load", return_value=object()),          mock.patch("alphalab.brain.pool.export.simulate", side_effect=AlphaParseError("Invalid expression syntax")):
         assert run(monkeypatch, "add", "--pool-root", str(tmp_path), "--expr", "rank((", "--rationale", "r") == 1
     assert capsys.readouterr().out.startswith("error: Invalid expression syntax")
     assert Pool(tmp_path).members({"candidate", "pooled", "rejected"}) == []
+
+
+def test_calibration_alpha_pool_lifecycle_without_s3(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LOCAL_STORAGE_PATH", str(tmp_path))
+    monkeypatch.setenv("ALPHALAB_S3_PROFILE", "no-s3-profile-for-local-pool")
+    root = tmp_path / "lake" / "alphalab"
+    dates = [date(year, month, 4) for year in range(2013, 2025) for month in range(1, 13)]
+    ids = tuple(range(1, 129))
+    ranks = (np.arange(len(ids)) + 10 * np.arange(len(dates))[:, None]) % len(ids)
+    amount = 0.002 + (np.arange(len(dates)) % 3 - 1) * 0.0006
+    returns = np.where(np.roll(ranks, 2, axis=0) < 64, amount[:, None], -amount[:, None])
+    write_calendar(root, dates)
+    for field, array in {"open": 99.0 + ranks / 100.0, "close": np.full_like(ranks, 101.0),
+                         "vwap": np.full_like(ranks, 100.0), "returns": returns}.items():
+        put_matrix(root, field, dates, array.tolist(), ids)
+    members = [(day, sid) for day in dates for sid in ids]
+    for universe in ("TOP3000", "TOP1000", "TOP500"):
+        put_universe(root, universe, members)
+    expr = load_library()["A005"]
+    assert run(monkeypatch, "add", "--expr", expr, "--rationale", "Calibration acceptance fixture") == 0
+    out = capsys.readouterr().out
+    pid = out.splitlines()[0]
+    assert "Checks: PASS" in out and "Status: pooled" in out
+    assert run(monkeypatch, "today") == 0
+    assert f"\n{expr}\n" in capsys.readouterr().out
+    assert run(monkeypatch, "record", pid, "--status", "brain_checked", "--sharpe", "2") == 0
+    entry = Pool(root / "pool").get(pid)
+    assert entry.status == "brain_checked" and entry.feedback["sharpe"] == 2.0

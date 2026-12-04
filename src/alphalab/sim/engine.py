@@ -10,7 +10,7 @@ Steps 4-12 run as numpy operations on the aligned sessions × sec_id matrix (the
  3. Evaluate ``prepare(expr)`` with the DSL. With pasteurization ON and ``conv.pasteurize_inputs``, every
     non-group input (not in ``GROUP_INPUTS``) is first nulled outside the universe mask of its (shifted) row, so
     cross-sectional operators see only members; group fields are never masked. This input mask is the only thing
-    ``settings.pasteurization`` controls.
+    ``settings.pasteurization`` controls. Scalar numeric and boolean results broadcast to universe members.
  4. +-inf -> null.
  5. Universe mask, always applied: null outside ``universe_override`` or else ``settings.universe``, so positions
     exist only in universe members (also with pasteurization OFF and in sub-universe runs). A file-backed universe
@@ -21,18 +21,25 @@ Steps 4-12 run as numpy operations on the aligned sessions × sec_id matrix (the
     weights, which are then scaled again).
  7. Neutralize: MARKET subtracts the row mean of non-null values; SECTOR/INDUSTRY/SUBINDUSTRY subtract the group
     mean using the group field (a null group code -> null); NONE does nothing.
+    The opt-in ``clip_before_neutralize`` candidate first scales the raw signal to the gross book and clips it
+    once (after any before-neutralization decay), preserving nulls. Later decay stages retain their usual order.
  8. Scale each row to sum|w| = booksize; an all-null or all-zero row gets weights 0. Null -> weight 0 from here
     on (nanHandling OFF).
  9. Truncate at cap = truncation × booksize (truncation <= 0: off). "clip_rescale_iter" clips and rescales to
     booksize until max|w| <= cap + 1e-9, at most 50 times; when the cap cannot be met (fewer than 1/truncation
     names) the row is left clipped (max|w| <= cap) with sum|w| < booksize. "clip_once" clips without rescaling.
+    ``clip_before_neutralize`` skips this later clip. Neutralization and book scaling can lift weights above cap.
 10. pnl_t = sum_i w_{t-pnl_lag,i} · returns_{t,i}, ``returns`` unshifted and unadjusted, null and +-inf returns -> 0.
+    This is the default close execution. The opt-in VWAP candidate uses ``w[t-lag-1]`` for the reported
+    close-to-close total return and ``w[t-lag] - w[t-lag-1]`` for the trade at the current session's raw VWAP.
+    Trade dollars at fill earn ``raw_close / raw_vwap - 1`` through that session's close. If either price is
+    missing or invalid, the trade is treated as a close fill with zero intraday PnL, preserving reported
+    PnL on incoming holdings, including return-only delisting rows. A wholly unavailable VWAP feed raises.
 11. traded_t = sum|w_t - w_{t-1}|, with the first in-window portfolio built from zero after warm-up.
 12. Trim to [startDate, endDate] and drop ``conv.excluded_windows`` (inclusive): rows removed, PnL not carried.
 13. ``pnl_extended`` = ``pnl`` plus the first calendar session after endDate (BRAIN's overall IS stats include
-    it), unless that session is excluded or the calendar ends at endDate. Its PnL is the held weights times that
-    session's returns: the in-window weights row ``pnl_lag`` sessions back, or for ``pnl_lag = 0`` the session's own
-    weights from a second pass of steps 1-9 through it (so a ``pnl_lag = 0`` run costs about 2.5x a lag-1 run).
+    it), unless that session is excluded or the calendar ends at endDate. The same PnL formula applies there.
+    For ``pnl_lag = 0`` it uses the session's own weights from a second pass of steps 1-9 through it.
     Inputs for the in-window rows are still loaded through endDate only; back-adjustment is anchored at the
     store's last calendar session (``FeatureStore`` docstring), not at the window end, so every in-window row is
     exactly what it was and the same whatever endDate is.
@@ -49,7 +56,7 @@ from datetime import date, timedelta
 import numpy as np
 import polars as pl
 
-from alphalab.dsl import Alpha, compute, operators
+from alphalab.dsl import Alpha, Scalar, operators
 from alphalab.dsl.parser import _evaluate
 from alphalab.sim.expr import prepare, referenced_fields
 from alphalab.sim.settings import Conventions, SimSettings
@@ -63,7 +70,7 @@ GROUP_FIELDS = {"SECTOR": "sector", "INDUSTRY": "industry", "SUBINDUSTRY": "subi
 GROUP_INPUTS = frozenset({"sector", "industry", "subindustry", "exchange", "market", "country", "currency"})
 NEUTRALIZATIONS = ("NONE", "MARKET", *GROUP_FIELDS)
 DECAY_STAGES = ("before_neutralize", "after_neutralize", "after_scale")
-TRUNCATION_MODES = ("clip_rescale_iter", "clip_once")
+TRUNCATION_MODES = ("clip_rescale_iter", "clip_once", "clip_before_neutralize")
 VWAP_SOURCES = ("rth", "all")
 
 
@@ -89,6 +96,7 @@ def _validate(s: SimSettings, c: Conventions) -> None:
         ("decay_stage", c.decay_stage, DECAY_STAGES),
         ("truncation_mode", c.truncation_mode, TRUNCATION_MODES),
         ("vwap_source", c.vwap_source, VWAP_SOURCES),
+        ("execution_price", c.execution_price, ("close", "vwap")),
         ("region", s.region, ("USA",)),
     ]:
         if val not in ok:
@@ -116,6 +124,14 @@ def _matrix(df: pl.DataFrame, cols: list[str]) -> np.ndarray:
 def _finite_or_zero(a: np.ndarray) -> np.ndarray:
     """Null, NaN and +-inf -> 0 (a non-finite return earns nothing)."""
     return np.where(np.isfinite(a), a, 0.0)
+
+def _vwap_pnl(
+    incoming: np.ndarray, target: np.ndarray, ret: np.ndarray, close: np.ndarray, vwap: np.ndarray,
+) -> np.ndarray:
+    """Dollar PnL at close, with each signed trade sized in dollars at its fill."""
+    valid = np.isfinite(close) & (close > 0) & np.isfinite(vwap) & (vwap > 0)
+    trade_ret = np.divide(close, vwap, out=np.ones_like(close), where=valid) - 1.0
+    return np.einsum("ij,ij->i", incoming, ret) + np.einsum("ij,ij->i", target - incoming, trade_ret)
 
 
 def _decay(a: np.ndarray, n: int) -> np.ndarray:
@@ -195,15 +211,21 @@ def _weights(
 
     source = prepare(expr)
     inputs = {f: field(f) for f in sorted(referenced_fields(expr, store.fields()))}
-    if inspect_output is None:
-        out = compute(source, **inputs)
-    else:
-        def observe_assignment(name, value):
-            frame = value.data if isinstance(value, Alpha) else value
-            if isinstance(frame, pl.DataFrame) and frame.shape == member.shape and frame.columns == member.columns:
-                inspect_output(name, frame, member)
 
-        out = _evaluate(source, inputs, ops=operators, inspect_assignment=observe_assignment).data
+    def observe_assignment(name: str, value: object) -> None:
+        frame = value.data if isinstance(value, Alpha) else value
+        if (inspect_output is not None and isinstance(frame, pl.DataFrame)
+                and frame.shape == member.shape and frame.columns == member.columns):
+            inspect_output(name, frame, member)
+
+    def broadcast(value: Scalar) -> pl.DataFrame:
+        scalar = pl.lit(float(value))
+        return member.select("date", *(pl.when(pl.col(c)).then(scalar).alias(c) for c in cols))
+
+    out = _evaluate(
+        source, inputs, ops=operators, broadcast_scalar=broadcast,
+        inspect_assignment=observe_assignment if inspect_output is not None else None,
+    ).data
     if out.height != rows or out.columns[1:] != cols:
         raise ValueError(f"expression output {out.shape} is not aligned with the store window ({rows} rows)")
     if inspect_output is not None:
@@ -215,6 +237,11 @@ def _weights(
     n, stage, neut = settings.decay, conv.decay_stage, settings.neutralization
     if stage == "before_neutralize":
         a = _decay(a, n)
+    cap = settings.truncation * book
+    early_clip = conv.truncation_mode == "clip_before_neutralize"
+    if early_clip and cap > 0:
+        a = _scale(a, book)
+        np.clip(a, -cap, cap, out=a)
     if neut != "NONE":
         group = GROUP_FIELDS.get(neut)
         a = _neutralize(a, _matrix(_shift(store.load(group, lo, hi), delay), cols) if group else None)
@@ -224,7 +251,7 @@ def _weights(
     if stage == "after_scale" and n > 0:
         w = _scale(_decay(w, n), book)
     w = np.nan_to_num(w, copy=False, nan=0.0)
-    return cols, _truncate(w, settings.truncation * book, book, conv.truncation_mode)
+    return cols, w if early_clip else _truncate(w, cap, book, conv.truncation_mode)
 
 
 def simulate(
@@ -257,22 +284,50 @@ def simulate(
     cols, w = _weights(expr, settings, store, conv, universe, lo, end, inspect_output)
 
     nxt = store.sessions(end + timedelta(days=1), date.max)[:1] if include_next_session else sess[:0]
-    rets = store.load("returns", lo, nxt[0].item() if len(nxt) else end)  # unadjusted: in-window rows as through end
+    next_end = nxt[0].item() if len(nxt) else end
+    rets = store.load("returns", lo, next_end)
     ret = _finite_or_zero(_matrix(rets, cols))
     held = np.zeros_like(w)
     if lag < len(w):
         held[lag:] = w[: len(w) - lag]
-    pnl = np.einsum("ij,ij->i", held, ret[: len(sess)])
+
+    vwap_execution = conv.execution_price == "vwap"
+    if vwap_execution:
+        vwap_field = "_vwap_all" if conv.vwap_source == "all" else "vwap"
+        close = _matrix(store.load("close", lo, end), cols)
+        vwap = _matrix(store.load(vwap_field, lo, end), cols)
+        if not (np.isfinite(close) & (close > 0)).any():
+            raise ValueError("VWAP execution requires positive finite 'close' data in the simulation window")
+        if not (np.isfinite(vwap) & (vwap > 0)).any():
+            raise ValueError(f"VWAP execution requires positive finite {vwap_field!r} data in the simulation window")
+        pnl = np.empty(len(held))
+        pnl[:1] = _vwap_pnl(np.zeros_like(held[:1]), held[:1], ret[:1], close[:1], vwap[:1])
+        pnl[1:] = _vwap_pnl(held[:-1], held[1:], ret[1:len(sess)], close[1:], vwap[1:])
+        del close, vwap
+    else:
+        pnl = np.einsum("ij,ij->i", held, ret[: len(sess)])
     traded = np.abs(np.diff(w[warmup:], axis=0, prepend=0.0)).sum(axis=1)
 
     keep = _kept(sess, start, conv.excluded_windows)
     ext_days, ext_pnl = sess[keep], pnl[keep]
     if len(nxt) and _kept(nxt, start, conv.excluded_windows)[0]:
         if lag == 0:  # the next session's own weights: steps 1-9 through it
-            cols_n, w_n = _weights(expr, settings, store, conv, universe, lo, nxt[0].item())
-            extra = float(w_n[-1] @ _finite_or_zero(_matrix(rets, cols_n)[-1]))
+            cols_n, w_n = _weights(expr, settings, store, conv, universe, lo, next_end)
+            target = w_n[-1:]
         else:
-            extra = float(w[len(w) - lag] @ ret[-1]) if lag <= len(w) else 0.0
+            cols_n = cols
+            target = w[len(w) - lag : len(w) - lag + 1] if lag <= len(w) else np.zeros((1, len(cols)))
+        extra_ret = _finite_or_zero(_matrix(rets.tail(1), cols_n)) if lag == 0 else ret[-1:]
+        if vwap_execution:
+            old = held[-1:]
+            if cols_n != cols:
+                by_col = dict(zip(cols, old[0], strict=True))
+                old = np.array([[by_col.get(col, 0.0) for col in cols_n]])
+            close_n = _matrix(store.load("close", lo, next_end).tail(1), cols_n)
+            vwap_n = _matrix(store.load(vwap_field, lo, next_end).tail(1), cols_n)
+            extra = _vwap_pnl(old, target, extra_ret, close_n, vwap_n).item()
+        else:
+            extra = float(target[0] @ extra_ret[0])
         ext_days, ext_pnl = np.append(ext_days, nxt), np.append(ext_pnl, extra)
     w, days = w[keep], pl.Series("date", sess[keep])
     return SimResult(

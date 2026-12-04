@@ -126,6 +126,8 @@ def store(tmp_path):
     for name, mat in {"close": px, "open": px * (1 + rng.normal(0, 0.003, px.shape)),
                       "returns": rng.normal(0, 0.01, px.shape)}.items():
         put_matrix(root, name, d, mat.tolist(), secs)
+    put_matrix(root, "adjfactor", d, [[1.0 if day.year < 2024 else 1.0 + sid / 10 for sid in secs]
+                                     for day in d], secs)
     for u in ("top3000", "top1000", "top500"):
         put_universe(root, u, [(x, s) for x in d for s in secs])
     return FeatureStore(root)
@@ -145,15 +147,17 @@ def test_evaluate_and_add_end_to_end(store, tmp_path):
     assert os_pnl["date"].min() == date(2024, 1, 1) and os_pnl["date"].max() == date(2024, 6, 28)
     assert e.is_metrics.days == is_pnl.height and e.os_metrics.days == os_pnl.height
     assert corr.max_corr is None and e.max_corr is None  # empty pool
-    # IS selection never sees the OS: the IS metrics cover in-window days only (not BRAIN's next session, 2024-01-01)
+    # IS metrics ignore the next session and use only corporate actions through 2023.
     from alphalab.sim.engine import simulate
     from alphalab.sim.metrics import metrics
 
-    is_res = simulate("rank(close - open)", SimSettings(), store, conv)
-    assert is_res.pnl_extended.height == is_res.pnl.height + 1  # the store has the next session
-    assert e.is_metrics == metrics(is_res, extended=False) != metrics(is_res)
+    with_future = simulate("rank(close - open)", SimSettings(), store, conv)
+    assert with_future.pnl_extended.height == with_future.pnl.height + 1
+    is_store = store.as_of(date(2023, 12, 31))
+    is_res = simulate("rank(close - open)", SimSettings(), is_store, conv, include_next_session=False)
+    assert e.is_metrics == metrics(is_res) != metrics(with_future, extended=False)
     sub = next(ln for ln in report.lines if ln.name == "sub_TOP1000")
-    assert sub.value == metrics(simulate("rank(close - open)", SimSettings(), store, conv,
+    assert sub.value == metrics(simulate("rank(close - open)", SimSettings(), is_store, conv,
                                          universe_override="TOP1000"), extended=False).sharpe
     # re-adding the same expression+settings returns the existing id without re-admitting
     again, _, _ = export.evaluate_and_add("rank(close - open)", SimSettings(), "again", store, conv, pool)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import boto3
@@ -61,9 +62,10 @@ class LakeClient:
                 raise ValueError("LOCAL_STORAGE_PATH environment variable required")
             mirror_root = Path(os.path.expanduser(base)) / "lake"
         self.mirror_root = Path(mirror_root)
-        self._s3 = boto3.Session(profile_name=self.profile).client(
-            "s3", endpoint_url=self.endpoint
-        )
+
+    @cached_property
+    def _s3(self):
+        return boto3.Session(profile_name=self.profile).client("s3", endpoint_url=self.endpoint)
 
     @classmethod
     def from_env(cls) -> LakeClient:

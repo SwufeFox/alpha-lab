@@ -17,6 +17,10 @@ uv run alab [OPTIONS]
 | `--top-3000` | Download monthly top 3000 universe snapshots |
 | `--features` | Build feature wide tables from raw data |
 | `--translate EXPR` | Print a local expression in BRAIN FASTEXPR |
+| `build check-vwap` | Check TOP3000 TAQ VWAP coverage, null-close rows and the rebuilt pv1 feature in the local mirror |
+| `sim calibrate --grid-size batch2 --local-only` | Compare batch-two simulator conventions and save the private report locally |
+| `build universe --local-only` | Rebuild TOPN membership in the local mirror using the saved calibration rule |
+| `lake verify --local-report` | Audit the lake with read access and save the results locally |
 | `sim repair-report` | Print private local repair success rates after full simulator calibration passes |
 | `sim alpha101 --verify-repeats` | Run the full Alpha101 library twice after calibration acceptance and compare PnL hashes and runtime |
 | `sim repair-benchmark --capabilities PATH` | Compare repair policies on Alpha101 and save the held-out results locally |

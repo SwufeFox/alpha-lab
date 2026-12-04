@@ -38,7 +38,8 @@ def test_ui_block_exact():
 
 
 def test_conventions_yaml_roundtrip(tmp_path):
-    c = Conventions(pnl_lag=2, pasteurize_inputs=False,
+    c = Conventions(pnl_lag=2, pasteurize_inputs=False, execution_price="vwap",
+                    truncation_mode="clip_before_neutralize",
                     universe_rule=UniverseRule(metric="cap", eligible_subtypes=frozenset({"COM", "ETF"})))
     p = tmp_path / "c.yaml"
     c.dump(p)
@@ -55,6 +56,7 @@ def test_committed_yaml_has_every_convention():
     committed = yaml.safe_load(Path("configs/sim_conventions.yaml").read_text(encoding="utf-8"))
     assert set(committed) == {f.name for f in fields(Conventions)}
     assert Conventions.load().pasteurize_inputs is True
+    assert Conventions.load().execution_price == "close"
 
 
 def test_config_paths_resolve_from_any_cwd(tmp_path, monkeypatch):

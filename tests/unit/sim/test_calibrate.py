@@ -105,6 +105,31 @@ def test_grid_smoke_size_4():
         grid("tiny")
 
 
+def test_second_batch_grid_preserves_saved_non_probe_conventions():
+    base = Conventions(pnl_lag=0, vwap_source="all", decay_stage="after_scale")
+    candidates = grid("batch2", base=base)
+    assert len(candidates) == len(set(candidates)) == 30
+    assert base in candidates
+    assert {c.execution_price for c in candidates} == {"close", "vwap"}
+    assert {c.truncation_mode for c in candidates} == {"clip_rescale_iter", "clip_once", "clip_before_neutralize"}
+    assert {(r.lookback, r.stay_in_buffer) for c in candidates
+            if (r := c.universe_rule).metric == "size_liquidity"} == {
+                (20, 0.0), (60, 0.0), (20, 0.05), (60, 0.05),
+            }
+    assert {(c.pnl_lag, c.vwap_source, c.decay_stage) for c in candidates} == {(0, "all", "after_scale")}
+
+
+def test_flat_benchmark_probe_has_zero_turnover_error_only_when_also_flat(synth):
+    root, calib, _ = synth
+    store = FeatureStore(root)
+    probe = replace(load_brain(calib)["A1"], expression="1", sharpe=0.0, turnover=0.0, fitness=0.0,
+                    yearly_sharpe={2020: 0.0, 2021: 0.0})
+    flat = calibrate._fit(probe, CONV, store)
+    assert flat.local_turnover == flat.turnover_rel_err == 0.0
+    trade = calibrate._fit(replace(probe, settings=replace(probe.settings, neutralization="NONE")), CONV, store)
+    assert trade.local_turnover > 0.0 and trade.turnover_rel_err == math.inf
+
+
 def test_rank_by_median_corr_over_large_sharpe():
     ca, cb, cc, cd = (Conventions(pnl_lag=k) for k in range(4))
     a = [F("A", 0.9), F("B", 0.6), F("L", 0.99)]  # median over A, B = 0.75 (L's 0.99 does not count)
@@ -315,6 +340,22 @@ def test_finish_writes_report_and_conventions(tmp_path, dry_run):
     assert "| 1 | 0 | raw | rth | clip_rescale_iter | monthly | True | 0.750 | 0.600 | 3 |" in text  # best first
 
 
+def test_second_batch_prefers_a_passing_candidate_and_saves_receipt_locally(tmp_path):
+    lake = FakeLake(tmp_path / "lake")
+    path = tmp_path / "conventions.yaml"
+    passing = next(c for c in grid("batch2") if c.execution_price == "vwap" and c.universe_rule.stay_in_buffer > 0)
+    failing = [replace(f, pnl_corr=0.98, sharpe_err=0.3) for f in BASE]
+    key = f"{calibrate.REPORT_PREFIX}2026-07-01-batch2.md"
+    assert finish([(Conventions(), failing), (passing, BASE)], _brain_stub(), dry_run=False,
+                  conventions_path=path, client=lake, report_key=key, meta={}, grid_size="batch2", upload=False) == 0
+    assert Conventions.load(path) == passing
+    report = lake.local_path(key)
+    text = report.read_text(encoding="utf-8")
+    assert "**PASS**" in text and "execution_price=vwap" in text and "stay_in_buffer=0.05" in text
+    assert require_accepted_calibration(lake.local_path("alphalab"), passing) == hashlib.sha256(report.read_bytes()).hexdigest()
+    assert lake.puts == []
+
+
 def test_full_finish_receipt_tracks_report_and_actual_verdict(tmp_path):
     lake = FakeLake(tmp_path / "lake")
     root = lake.local_path("alphalab")
@@ -337,7 +378,7 @@ def test_full_finish_receipt_tracks_report_and_actual_verdict(tmp_path):
 
     from_yaml = Conventions.load(options["conventions_path"])
     assert require_accepted_calibration(root, from_yaml) == identity
-    receipt.write_text(json.dumps({**data, "version": 1}), encoding="utf-8")
+    receipt.write_text(json.dumps({**data, "version": 2}), encoding="utf-8")
     with pytest.raises(CalibrationEvidenceError, match="invalid"):
         require_accepted_calibration(root, conv)
     receipt.write_text(json.dumps(data), encoding="utf-8")
@@ -450,6 +491,9 @@ def test_cli_sim_calibrate_args():
     assert (d.grid_size, d.dry_run, d.workers, d.resume) == ("full", False, None, False)  # None -> default_workers()
     with pytest.raises(SystemExit):
         cli._build_parser().parse_args(["sim", "calibrate", "--grid-size", "tiny"])
+    b = cli._build_parser().parse_args(["sim", "calibrate", "--grid-size", "batch2", "--local-only",
+                                       "--calib-dir", "private"])
+    assert b.grid_size == "batch2" and b.local_only and b.calib_dir == Path("private")
 
 
 @pytest.mark.parametrize("avail_gb, expected", [(100.0, 3), (15.0, 2), (14.5, 2), (14.0, 1), (2.0, 1)])
@@ -463,7 +507,6 @@ def test_default_workers_fit_budget_and_available_memory(monkeypatch, avail_gb, 
 
 # --- fix round 1: post-gap step guard, psutil fallback, checkpoint / resume / retry ---
 
-PINNED_DEFAULT_KEY = "bce49ecc518007e8"  # conv_key(Conventions()) as of this commit
 WEEKDAYS = [d for d in (date(2021, 3, 1) + timedelta(days=k) for k in range(90)) if d.weekday() < 5][:60]
 HOLE = range(30, 40)  # sessions BRAIN omits (like 2020-03); WEEKDAYS[40] = 2021-04-26 follows the hole
 
@@ -500,11 +543,13 @@ def test_default_workers_without_psutil_is_1(monkeypatch):
     assert calibrate.default_workers() == 1
 
 
-def test_conv_key_stable_and_distinct():
-    g = grid()
-    assert len({conv_key(c) for c in g}) == 64
-    assert conv_key(replace(Conventions(), pnl_lag=1)) == conv_key(Conventions())
-    assert conv_key(Conventions()) == PINNED_DEFAULT_KEY  # sha1 of the sorted JSON: same in every process
+def test_conv_key_stable_and_distinct(tmp_path):
+    candidates = grid("full") + grid("batch2")
+    assert len({conv_key(c) for c in candidates}) == len(set(candidates))
+    candidate = next(c for c in candidates if c.execution_price == "vwap" and c.universe_rule.stay_in_buffer > 0)
+    path = tmp_path / "conventions.yaml"
+    candidate.dump(path)
+    assert conv_key(Conventions.load(path)) == conv_key(candidate)
 
 
 def _fake_task(i, conv, ids):

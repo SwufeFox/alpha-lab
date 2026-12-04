@@ -47,6 +47,14 @@ The smoke run evaluates `A001`, `A012`, and `A101` for 2019 and keeps the report
 
 The release acceptance thresholds and required checks are tracked in [issue #54](https://github.com/dafu-zhu/alpha-lab/issues/54).
 
+## Simulator acceptance
+
+Check the local TOP3000 VWAP rebuild with `uv run alab build check-vwap`. Use the complete BRAIN calibration export for `uv run alab sim calibrate --grid-size batch2 --local-only`. Pass `--calib-dir PATH` if the private CSV files are outside `configs/brain_calibration`.
+
+The second-round grid starts from the saved conventions. It tries close and VWAP execution, three truncation modes, and daily size/liquidity ranking on 20 and 60 sessions. The ranking uses the prior session's cap and trailing dollar volume. Both lookbacks test no buffer and a 5% incumbent buffer. These combinations must meet the existing PnL, Sharpe, turnover, fitness, and yearly-sign thresholds before using the accepted rule. If the rule changes, run `uv run alab build universe --local-only` to rebuild the mirror before Alpha101 or pool acceptance.
+
+For pool acceptance, add the A005 calibration expression with `uv run alab pool add`, confirm the check output and status, then run `uv run alab pool today` and record the observed feedback with `uv run alab pool record`. The pool evaluates its 2014–2023 in-sample window. Use the calibration report for comparisons on the exported BRAIN dates. Complete the lake audit with `uv run alab lake verify --local-report` after the final ThetaData pull.
+
 Run `uv run alab sim alpha101 --verify-repeats` after calibration passes. Both runs must cover all 101 alphas, trade, have matching daily PnL hashes, and finish within 30 seconds per alpha at the median. The command keeps both reports in the local mirror.
 
 ## Alpha101 repair benchmark

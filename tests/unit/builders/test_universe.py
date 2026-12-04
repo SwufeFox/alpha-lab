@@ -1,6 +1,8 @@
 import datetime as dt
+import json
 
 import polars as pl
+import pytest
 
 from alphalab.build.universe import UniverseRule, build_universes
 
@@ -103,6 +105,160 @@ def test_daily_rebalance_reranks_each_session():
     assert members(u, D(2015, 2, 3)) == {2}
 
 
+def test_size_liquidity_uses_both_prior_inputs_and_breaks_ties_by_sec_id():
+    shock = D(2015, 2, 2)
+    next_session = D(2015, 2, 3)
+    p = panel({
+        1: (10.0, 10),
+        2: (lambda d: 1.0 if d < shock else 1000.0, 10),
+        3: (1.0, 10),
+        4: (1000.0, 10),
+        5: (100000.0, 10),
+    }, subtype={5: "ETF"}).with_columns(
+        pl.when(pl.col("sec_id").is_in([1, 2])).then(100.0)
+        .when((pl.col("sec_id") == 3) & (pl.col("date") >= next_session)).then(100000.0)
+        .otherwise(1.0).alias("cap")
+    )
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily")
+    out = build_universes(p, CAL, sizes=(1, 2), rule=rule)
+    assert members(out[1], shock) == {1}  # tied with 4 before security 2's volume shock
+    assert members(out[2], shock) == {1, 4}
+    assert members(out[1], next_session) == {2}  # observes 2's shock and precedes use of 3's cap shock
+    assert members(out[1], D(2015, 2, 4)) == {3}
+    assert set(out[1].filter(pl.col("date") == shock)["available_at"]) == {
+        dt.datetime(2015, 2, 2, 5, tzinfo=dt.timezone.utc)
+    }
+
+
+@pytest.mark.parametrize("lookback", [20, 60])
+def test_size_liquidity_rolls_over_calendar_sessions(lookback):
+    pulse = CAL[5]
+    last_in_window = 5 + lookback
+    missing = CAL[6:6 + lookback // 2]
+    p = (
+        panel({1: (10.0, 1), 2: (lambda d: 10000.0 if d == pulse else 1.0, 1)})
+        .filter(~((pl.col("sec_id") == 2) & pl.col("date").is_in(missing)))
+        .collect().sample(fraction=1.0, shuffle=True, seed=53).lazy()
+    )
+    rule = UniverseRule(metric="size_liquidity", lookback=lookback, rebalance="daily")
+    u = build_universes(p, CAL, sizes=(1,), rule=rule)[1]
+    assert members(u, CAL[last_in_window]) == {2}
+    assert members(u, CAL[last_in_window + 1]) == {1}
+
+
+def test_size_liquidity_requires_half_window_and_finite_positive_scores():
+    rebalance = D(2015, 2, 2)
+    start = CAL[CAL.index(rebalance) - 9]
+    p = panel({i: (10.0 if i != 7 else 0.0, 100) for i in range(1, 8)}).filter(
+        (pl.col("sec_id") != 2) | (pl.col("date") >= start)
+    ).with_columns(
+        pl.when(pl.col("sec_id") == 3).then(float("inf"))
+        .when(pl.col("sec_id") == 4).then(float("nan"))
+        .when(pl.col("sec_id") == 5).then(-1.0)
+        .when(pl.col("sec_id") == 6).then(0.0)
+        .otherwise(pl.col("cap")).alias("cap")
+    )
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily")
+    u = build_universes(p, CAL, sizes=(7,), rule=rule)[7]
+    assert members(u, rebalance) == {1}
+    assert members(u, D(2015, 2, 3)) == {1, 2}
+
+
+def test_size_liquidity_buffer_retains_incumbents_in_nested_universes():
+    change = D(2015, 2, 2)
+    p = panel({i: (1.0, 1) for i in range(1, 5)}).with_columns(
+        pl.when(pl.col("date") < change).then(5 - pl.col("sec_id"))
+        .when(pl.col("date") == change).then(pl.col("sec_id").replace([1, 2, 3, 4], [3, 2, 4, 1]))
+        .when(pl.col("date") == D(2015, 2, 3)).then(pl.col("sec_id").replace([1, 2, 3, 4], [2, 3, 4, 1]))
+        .otherwise(pl.col("sec_id").replace([1, 2, 3, 4], [1, 2, 4, 3])).alias("cap")
+    )
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily", stay_in_buffer=0.5)
+    out = build_universes(p, CAL, sizes=(2, 1), rule=rule)
+    assert members(out[1], D(2015, 2, 3)) == {1}  # inclusive rank 2 = 1 + ceil(1 * 0.5)
+    assert members(out[2], D(2015, 2, 3)) == {1, 2}
+    assert members(out[1], D(2015, 2, 4)) == {2}  # 1 is global rank 3 and 3 is outside the parent
+    assert members(out[2], D(2015, 2, 4)) == {1, 2}  # 1 is still within the larger cutoff of 3
+    assert members(out[2], D(2015, 2, 5)) == {2, 3}  # 2 stays at rank 3, 3 fills from rank 1
+    assert members(out[1], D(2015, 2, 5)) == {3}
+    assert all(members(out[1], day) <= members(out[2], day) for day in CAL)
+
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily")
+    out = build_universes(p, CAL, sizes=(1, 2), rule=rule)
+    assert members(out[1], D(2015, 2, 5)) == {3}
+    assert members(out[2], D(2015, 2, 5)) == {3, 4}
+    assert all(members(out[1], day) <= members(out[2], day) for day in CAL)
+
+
+def test_size_liquidity_fills_slots_even_if_all_parent_members_exceed_child_cutoff():
+    change = D(2015, 2, 2)
+    p = panel({i: (1.0, 1) for i in range(1, 5)}).with_columns(
+        pl.when(pl.col("date") < change).then(5 - pl.col("sec_id"))
+        .otherwise(pl.col("sec_id").replace([1, 2, 3, 4], [2, 1, 4, 3])).alias("cap")
+    )
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily", stay_in_buffer=0.75)
+    out = build_universes(p, CAL, sizes=(2, 1), rule=rule)
+    assert members(out[2], D(2015, 2, 3)) == {1, 2}  # retained at global ranks 3 and 4
+    assert members(out[1], D(2015, 2, 3)) == {1}  # rank 3 can fill the vacancy from within the parent
+
+
+def test_size_liquidity_does_not_use_future_rows_to_keep_securities_active():
+    delisting = D(2015, 2, 2)
+    gap = D(2015, 2, 3)
+    p = panel(
+        {1: (lambda d: None if d == delisting else 100.0, 10), 2: (10.0, 10), 3: (1.0, 10)},
+        last={1: delisting},
+    ).filter(
+        ~((pl.col("sec_id") == 2) & (pl.col("date") == gap))
+    )
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily", stay_in_buffer=0.05)
+    u = build_universes(p, CAL, sizes=(1,), rule=rule)[1]
+    assert members(u, delisting) == {1}  # a return-only delisting row remains part of the panel
+    assert members(u, gap) == {3}
+    assert members(u, D(2015, 2, 4)) == {3}  # 2 still has no previous-session cap
+
+    before_future = p.filter(pl.col("date") <= gap)
+    prefix = build_universes(before_future, CAL[:CAL.index(gap) + 1], sizes=(1,), rule=rule)[1]
+    assert prefix.equals(u.filter(pl.col("date") <= gap))
+
+
+@pytest.mark.parametrize("local_only", [False, True])
+def test_build_universe_writes_size_liquidity_metadata(tmp_path, local_only):
+    from alphalab.build.universe import CALENDAR_KEY, PANEL_PREFIX, build_universe
+
+    class Lake:
+        def local_path(self, key):
+            return tmp_path / key
+
+        def mirror(self, prefix):
+            assert not local_only
+            return self.local_path(prefix)
+
+        def put_file(self, local, key):
+            assert not local_only
+            assert local == self.local_path(key) and local.exists()
+
+    lake = Lake()
+    cal_file = lake.local_path(CALENDAR_KEY)
+    cal_file.parent.mkdir(parents=True)
+    pl.DataFrame({"date": CAL}).write_parquet(cal_file)
+    panel_dir = lake.local_path(PANEL_PREFIX)
+    panel_dir.mkdir(parents=True)
+    trades = panel({1: (10.0, 10)}).collect()
+    for year in (2014, 2015):
+        trades.filter(pl.col("date").dt.year() == year).write_parquet(panel_dir / f"year={year}.parquet")
+
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily", stay_in_buffer=0.05)
+    out, paths = build_universe(lake, rule, (1,), local_only=local_only)
+    assert members(out[1], D(2015, 2, 2)) == {1}
+    for year, path in zip((2014, 2015), paths, strict=True):
+        assert pl.read_parquet(path).equals(out[1].filter(pl.col("date").dt.year() == year))
+        meta = json.loads(path.with_suffix(".meta.json").read_text())
+        assert meta["rule"] == {
+            "metric": "size_liquidity", "lookback": 20, "rebalance": "daily",
+            "eligible_subtypes": ["COM"], "stay_in_buffer": 0.05,
+        }
+
+
 def test_cli_build_universe_uses_conventions_rule(monkeypatch):
     from alphalab import cli
     from alphalab.build import universe as u
@@ -128,6 +284,8 @@ def test_rule_meta_round_trip():
 
     r = UniverseRule(metric="cap", eligible_subtypes=frozenset({"ETF", "COM"}))
     assert rule_meta(r) == {"metric": "cap", "lookback": 20, "rebalance": "monthly", "eligible_subtypes": ["COM", "ETF"]}
+    candidate = UniverseRule(metric="size_liquidity", rebalance="daily")
+    assert "stay_in_buffer" not in rule_meta(candidate)
 
 
 def test_outputs_carry_source_and_available_at():

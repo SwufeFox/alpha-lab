@@ -1,4 +1,4 @@
-"""Grid search of the simulator's ``Conventions`` against the 20 BRAIN calibration alphas (2019-2023).
+"""Grid search of the simulator's ``Conventions`` against a private BRAIN calibration export.
 
 Inputs (local only, git-ignored): ``configs/brain_calibration/`` with ``summary.csv`` (id, expression, sharpe,
 turnover_pct, fitness), ``yearly.csv`` (id, year, sharpe), ``matched.csv`` (id, ``settings.*`` = BRAIN settings) and
@@ -10,16 +10,14 @@ correlation of daily PnL on the dates both series have; ``yearly_sign_match`` co
 An alpha referencing an unavailable field or one with no value in [startDate, endDate] is not evaluable:
 its numbers are nan, its ``missing`` names the fields, and acceptance ignores it.
 
-Grid (``grid``): pnl_lag × price_adjustment × vwap_source × truncation_mode × universe rebalance ×
-pasteurize_inputs = 64 combinations ("smoke": pnl_lag × price_adjustment = 4); every other convention stays at its
-default. Universe variants are built in memory with ``build_universes`` from the equity_daily panel and served to
-the simulator through ``FeatureStore.with_universes`` (the default monthly rule reproduces the TOP3000 files).
-Ranking (``rank``): median ``pnl_corr`` over evaluable alphas with |BRAIN Sharpe| >= 0.5 (a nan correlation counts
-as -1); ties keep grid order. Acceptance (``accept``, spec §6.2) on the best combination; ``finish`` writes it to
-``configs/sim_conventions.yaml`` (not with ``--dry-run``) and a report to the mirror + S3
-``alphalab/reports/calibration/<date>.md`` (``<date>-smoke.md`` for the smoke grid and ``<date>-dry-run.md``
-for a full dry run). The report carries BRAIN numbers and is never committed. A non-dry full run records
-its verdict in a local ``acceptance.json`` next to the report.
+``full`` runs the original 64-combination search. ``smoke`` varies PnL lag and price adjustment (4 runs).
+``batch2`` varies execution price, truncation order and the daily size/liquidity rule around saved conventions.
+Universe variants are built from the equity_daily panel and served through ``FeatureStore.with_universes``.
+Ranking uses median daily PnL correlation on evaluable alphas with |BRAIN Sharpe| >= 0.5, with ties in grid order.
+The batch-two search prefers a passing result and otherwise diagnoses the best-scoring candidate.
+``finish`` saves the winning conventions unless ``--dry-run`` is set. It writes a private Markdown report to the
+mirror and uploads it unless ``--local-only`` is set. Non-dry full and batch-two runs also record the verdict
+in ``acceptance.json`` beside the report.
 
 Parallel run: one task = one convention × a share of the alphas, in a ``spawn`` process pool; the universes are
 built first in a short-lived process. Each worker keeps one FeatureStore (year cache plus one view's window caches):
@@ -54,7 +52,7 @@ import numpy as np
 import polars as pl
 
 from alphalab.build.features_pv1 import FIELDS as PV1_FIELDS
-from alphalab.build.universe import UniverseRule, build_universes
+from alphalab.build.universe import DEFAULT_SIZES, UniverseRule, build_universes
 from alphalab.data.features.registry import VALID_FIELD_NAMES
 from alphalab.lake.client import clear_etag
 from alphalab.sim.calibration_evidence import conventions_json, write_calibration_receipt
@@ -92,6 +90,8 @@ FULL_GRID = {
 }
 SMOKE_GRID = {"pnl_lag": (0, 1), "price_adjustment": ("raw", "backadjusted")}
 _KNOBS = tuple(FULL_GRID)
+_BATCH2_KNOBS = (*_KNOBS, "execution_price", "universe_metric", "universe_lookback", "stay_in_buffer")
+GridSize = Literal["full", "smoke", "batch2"]
 
 
 @dataclass(frozen=True)
@@ -105,6 +105,7 @@ class AlphaFit:
     fitness_err: float
     yearly_sign_match: int
     missing: tuple[str, ...] = ()
+    local_turnover: float | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -119,10 +120,20 @@ class BrainAlpha:
     pnl: pl.DataFrame  # date, pnl: daily dollars
 
 
-def grid(size: Literal["full", "smoke"] = "full") -> list[Conventions]:
+def grid(size: GridSize = "full", *, base: Conventions | None = None) -> list[Conventions]:
+    if size == "batch2":
+        base = Conventions() if base is None else base
+        rules = dict.fromkeys([
+            base.universe_rule,
+            *(replace(base.universe_rule, metric="size_liquidity", rebalance="daily", lookback=days,
+                      stay_in_buffer=buffer) for days, buffer in itertools.product((20, 60), (0.0, 0.05))),
+        ])
+        return [replace(base, universe_rule=rule, truncation_mode=truncation, execution_price=execution)
+                for rule, truncation, execution in itertools.product(
+                    rules, ("clip_rescale_iter", "clip_once", "clip_before_neutralize"), ("close", "vwap"))]
     knobs = {"full": FULL_GRID, "smoke": SMOKE_GRID}.get(size)
     if knobs is None:
-        raise ValueError(f"grid size must be 'full' or 'smoke', got {size!r}")
+        raise ValueError(f"grid size must be 'full', 'smoke' or 'batch2', got {size!r}")
     base, out = Conventions(), []
     for values in itertools.product(*knobs.values()):
         kw = dict(zip(knobs, values, strict=True))
@@ -131,9 +142,12 @@ def grid(size: Literal["full", "smoke"] = "full") -> list[Conventions]:
     return out
 
 
-def _knobs(c: Conventions) -> dict:
-    """The grid knobs of ``c`` in ``_KNOBS`` order."""
-    return {k: c.universe_rule.rebalance if k == "rebalance" else getattr(c, k) for k in _KNOBS}
+def _knobs(c: Conventions, *, batch2: bool = False) -> dict:
+    values = {k: c.universe_rule.rebalance if k == "rebalance" else getattr(c, k) for k in _KNOBS}
+    if batch2:
+        values.update(execution_price=c.execution_price, universe_metric=c.universe_rule.metric,
+                      universe_lookback=c.universe_rule.lookback, stay_in_buffer=c.universe_rule.stay_in_buffer)
+    return values
 
 
 def _check_gap_steps(aid: str, daily: pl.DataFrame, sessions: np.ndarray) -> None:
@@ -244,13 +258,18 @@ def _fit(b: BrainAlpha, conv: Conventions, store: FeatureStore) -> AlphaFit:
     both = res.pnl.join(b.pnl, on="date", how="inner", suffix="_brain")
     signs = sum(int(np.sign(s) == np.sign(b.yearly_sharpe[yr]))
                 for yr, s in zip(y["year"], y["sharpe"], strict=True) if yr in b.yearly_sharpe)
+    if b.turnover:
+        turnover_error = m.turnover / b.turnover - 1
+    else:
+        turnover_error = 0.0 if m.turnover == 0 else math.inf
     return AlphaFit(
         id=b.id,
         pnl_corr=_pearson(both["pnl"].to_numpy(), both["pnl_brain"].to_numpy()),
         sharpe_err=m.sharpe - b.sharpe,
-        turnover_rel_err=m.turnover / b.turnover - 1 if b.turnover else math.nan,
+        turnover_rel_err=turnover_error,
         fitness_err=m.fitness - b.fitness,
         yearly_sign_match=signs,
+        local_turnover=m.turnover,
     )
 
 
@@ -324,7 +343,8 @@ def _f(x: float, spec: str) -> str:
 
 
 def render_report(ranked: list[tuple[Conventions, list[AlphaFit], float]], brain: dict[str, BrainAlpha],
-                  best_yaml: str, *, dry_run: bool, conventions_path: Path, meta: dict[str, str]) -> str:
+                  best_yaml: str, *, dry_run: bool, conventions_path: Path, meta: dict[str, str],
+                  batch2: bool = False) -> str:
     """Markdown report: verdict, not-evaluable alphas, failures, best conventions, per-alpha fits, grid ranking."""
     best, fits, score = ranked[0]
     sharpes = {k: v.sharpe for k, v in brain.items()}
@@ -336,7 +356,8 @@ def render_report(ranked: list[tuple[Conventions, list[AlphaFit], float]], brain
         "",
         f"- verdict: **{'FAIL' if fails else 'PASS'}** on {len(evaluable)} evaluable of {len(fits)} alphas"
         + (f"; not evaluable (missing data): {gaps}" if missing else ""),
-        f"- best: {', '.join(f'{k}={v}' for k, v in _knobs(best).items())} (median pnl_corr {_f(score, '.3f')})",
+        f"- best: {', '.join(f'{k}={v}' for k, v in _knobs(best, batch2=batch2).items())} "
+        f"(median pnl_corr {_f(score, '.3f')})",
         f"- conventions: {'dry run, ' + str(conventions_path) + ' not written' if dry_run else 'written to ' + str(conventions_path)}",
         *[f"- {k}: {v}" for k, v in meta.items()],
         "",
@@ -375,35 +396,39 @@ def render_report(ranked: list[tuple[Conventions, list[AlphaFit], float]], brain
             lines.append(f"| {f.id} | {b.sharpe:.2f} | not evaluable (missing data: {', '.join(f.missing)}) "
                          "| | | | | | | | | |")
             continue
+        local_turnover = f.local_turnover if f.local_turnover is not None else b.turnover * (1 + f.turnover_rel_err)
         lines.append(
             f"| {f.id} | {b.sharpe:.2f} | {b.sharpe + f.sharpe_err:.2f} | {_f(f.pnl_corr, '.3f')} "
-            f"| {f.sharpe_err:+.2f} | {100 * b.turnover:.2f} | {100 * b.turnover * (1 + f.turnover_rel_err):.2f} "
+            f"| {f.sharpe_err:+.2f} | {100 * b.turnover:.2f} | {100 * local_turnover:.2f} "
             f"| {f.turnover_rel_err:+.1%} | {b.fitness:.2f} | {b.fitness + f.fitness_err:.2f} "
             f"| {f.fitness_err:+.2f} | {f.yearly_sign_match}/{len(b.yearly_sharpe)} |"
         )
     lines += [
         "",
-        f"## Grid ranking (median pnl_corr over evaluable alphas with |BRAIN Sharpe| >= {MIN_ABS_SHARPE})",
+        "## Grid ranking (median pnl_corr over evaluable alphas with "
+        f"|BRAIN Sharpe| >= {MIN_ABS_SHARPE})",
         "",
-        f"| rank | {' | '.join(_KNOBS)} | median corr | min corr | failed checks |",
-        "|---|" + "---|" * (len(_KNOBS) + 3),
+        f"| rank | {' | '.join(_BATCH2_KNOBS if batch2 else _KNOBS)} | median corr | min corr | failed checks |",
+        "|---|" + "---|" * (len(_BATCH2_KNOBS if batch2 else _KNOBS) + 3),
     ]
     for i, (c, cfits, sc) in enumerate(ranked, 1):
         corrs = _corrs(cfits, sharpes)
-        lines.append(f"| {i} | {' | '.join(str(v) for v in _knobs(c).values())} | {_f(sc, '.3f')} "
+        values = " | ".join(str(v) for v in _knobs(c, batch2=batch2).values())
+        lines.append(f"| {i} | {values} | {_f(sc, '.3f')} "
                      f"| {_f(min(corrs) if corrs else math.nan, '.3f')} | {len(_failures(cfits, sharpes))} |")
     return "\n".join(lines) + "\n"
 
 
 def finish(results: list[tuple[Conventions, list[AlphaFit]]], brain: dict[str, BrainAlpha], *, dry_run: bool,
            conventions_path: Path, client, report_key: str, meta: dict[str, str],
-           grid_size: Literal["full", "smoke"] = "full") -> int:
-    """Rank, accept the best, write its conventions (unless ``dry_run``) and report (mirror then upload).
-
-    A non-dry full run also records the local acceptance receipt. Exit code: 0 when acceptance passes, else 1.
-    """
+           grid_size: GridSize = "full", upload: bool = True) -> int:
+    """Rank the fits and record the winning convention, receipt and private report."""
     sharpes = {k: v.sharpe for k, v in brain.items()}
     ranked = rank(results, sharpes)
+    batch2 = grid_size == "batch2"
+    if batch2:
+        # Keep median correlation as the order among results with the same acceptance outcome.
+        ranked.sort(key=lambda r: bool(_failures(r[1], sharpes)))
     best, fits, _ = ranked[0]
     ok, _ = accept(fits, sharpes)
     with tempfile.TemporaryDirectory() as tmp:
@@ -414,12 +439,14 @@ def finish(results: list[tuple[Conventions, list[AlphaFit]]], brain: dict[str, B
     path = Path(client.local_path(report_key))
     path.parent.mkdir(parents=True, exist_ok=True)
     clear_etag(path)
-    report = render_report(ranked, brain, best_yaml, dry_run=dry_run, conventions_path=conventions_path, meta=meta)
+    report = render_report(ranked, brain, best_yaml, dry_run=dry_run, conventions_path=conventions_path, meta=meta,
+                           batch2=batch2)
     report_bytes = report.replace("\n", os.linesep).encode("utf-8")
     path.write_bytes(report_bytes)
-    if not dry_run and grid_size == "full":
+    if not dry_run and grid_size != "smoke":
         write_calibration_receipt(path, hashlib.sha256(report_bytes).hexdigest(), best, accepted=ok)
-    client.put_file(path, report_key)
+    if upload:
+        client.put_file(path, report_key)
     return 0 if ok else 1
 
 
@@ -432,21 +459,28 @@ def write_rule_universes(root: Path, convs: list[Conventions], settings: Iterabl
     over the simulation windows of the store at ``root``, and park them as parquet in ``out_dir`` for the workers:
     {rule: {"TOP3000": path}}."""
     store, settings = FeatureStore(Path(root)), list(settings)
-    sizes = tuple(sorted({int(s.universe.upper().removeprefix("TOP")) for s in settings}, reverse=True))
+    sizes = {3000} | {int(s.universe.upper().removeprefix("TOP")) for s in settings}
     windows = [_sim_window(store, s) for s in settings]
     lo, hi = min(w[0] for w in windows), max(w[1] for w in windows)
-    calendar = store.sessions(lo - timedelta(days=400), hi + timedelta(days=40)).tolist()  # ranking look-back
+    calendar = store.sessions(date.min, hi + timedelta(days=40)).tolist()
+    narrow = [day for day in calendar if day >= lo - timedelta(days=400)]
     panel = (
         pl.scan_parquet(str(store.root / "panel" / "equity_daily" / "year=*.parquet"))
         .select("date", "sec_id", "close", "volume", "cap", "security_subtype")
-        .filter(pl.col("date").is_between(calendar[0], calendar[-1]))
+        .filter(pl.col("date") <= calendar[-1])
     )
     files: dict[UniverseRule, dict[str, str]] = {}
     for k, rule in enumerate(dict.fromkeys(c.universe_rule for c in convs)):
         files[rule] = {}
-        for n, df in build_universes(panel, calendar, sizes, rule).items():
+        # Buffered membership is path-dependent. Replay from the same origin and
+        # with the same intermediate parent universes as the production build.
+        build_sizes = sizes if not rule.stay_in_buffer else sizes | {n for n in DEFAULT_SIZES if n >= min(sizes)}
+        days = calendar if rule.stay_in_buffer else narrow
+        universes = build_universes(panel.filter(pl.col("date") >= days[0]), days,
+                                    tuple(sorted(build_sizes, reverse=True)), rule)
+        for n in sorted(sizes, reverse=True):
             path = Path(out_dir) / f"rule{k}_top{n}.parquet"
-            df.filter(pl.col("date").is_between(lo, hi)).write_parquet(path)
+            universes[n].filter(pl.col("date").is_between(lo, hi)).write_parquet(path)
             files[rule][f"TOP{n}"] = str(path)
     return files
 
@@ -511,7 +545,7 @@ def conv_key(c: Conventions) -> str:
 
 def _checkpoint_inputs(calib_dir: Path, root: Path) -> str:
     """Identify the BRAIN export and the local files that can affect fits or universe construction."""
-    digest = hashlib.sha256(b"calibration-inputs-v2\0")
+    digest = hashlib.sha256(b"calibration-inputs-v3\0")
     brain_files = [calib_dir / f"{name}.csv" for name in ("summary", "matched", "yearly")]
     brain_files.extend(sorted((calib_dir / "pnl").glob("*.csv")))
     for path in brain_files:
@@ -630,7 +664,8 @@ def run_grid(convs: list[Conventions], ids: list[str], root: Path, files: dict[U
                         continue
                     t = futures[fut]
                     i, conv, part = tasks[t]
-                    what = f"#{i} {', '.join(f'{k}={v}' for k, v in _knobs(conv).items())} [{', '.join(part)}]"
+                    knobs = _knobs(conv, batch2=True)
+                    what = f"#{i} {', '.join(f'{k}={v}' for k, v in knobs.items())} [{', '.join(part)}]"
                     try:
                         _, _, fits, peak, secs, pid = fut.result()
                     except Exception as e:  # noqa: BLE001 - any task failure (incl. a broken pool) gets one retry
@@ -661,8 +696,9 @@ def run_grid(convs: list[Conventions], ids: list[str], root: Path, files: dict[U
     return [(c, [by_conv[i][a] for a in ids]) for i, c in enumerate(convs)], peaks
 
 
-def run(grid_size: Literal["full", "smoke"] = "full", dry_run: bool = False, workers: int | None = None,
-        calib_dir: Path = CALIB_DIR, conventions_path: Path = CONVENTIONS_PATH, resume: bool = False) -> int:
+def run(grid_size: GridSize = "full", dry_run: bool = False, workers: int | None = None,
+        calib_dir: Path = CALIB_DIR, conventions_path: Path = CONVENTIONS_PATH, resume: bool = False, *,
+        upload: bool = True) -> int:
     """``alab sim calibrate``: grid search, acceptance, outputs. Exit code 0 when acceptance passes, else 1.
 
     Finished (conventions, alpha) pairs go to the run file ``alphalab/reports/calibration/<date>-<grid>.jsonl``
@@ -679,8 +715,15 @@ def run(grid_size: Literal["full", "smoke"] = "full", dry_run: bool = False, wor
     client = LakeClient.from_env()
     root = client.local_path("alphalab")
     input_key = _checkpoint_inputs(calib_dir, root)
-    brain = load_brain(calib_dir, FeatureStore(root).sessions(date.min, date.max))
-    convs = grid(grid_size)
+    store = FeatureStore(root)
+    brain = load_brain(calib_dir, store.sessions(date.min, date.max))
+    base = Conventions.load(conventions_path) if grid_size == "batch2" and Path(conventions_path).is_file() else None
+    convs = grid(grid_size, base=base)
+    if grid_size == "batch2":
+        feed = "_vwap_all" if convs[0].vwap_source == "all" else "vwap"
+        missing = {"close", feed} - store.fields()
+        if missing:
+            raise ValueError(f"Batch-two execution data missing: {', '.join(sorted(missing))}. Build pv1 with TAQ VWAP.")
     run_file = open_run_file(client.local_path(REPORT_PREFIX.rstrip("/")), grid_size, resume, input_key=input_key)
     done = load_checkpoint(run_file)
     print(f"calibrating {len(convs)} conventions x {len(brain)} alphas on {workers} workers; run file {run_file}"
@@ -706,11 +749,12 @@ def run(grid_size: Literal["full", "smoke"] = "full", dry_run: bool = False, wor
             "/".join(f"{sum(v[k] for v in peaks.values()) + parent[k]:.0f}" for k in (0, 1)),
         "git commit": _git_commit(),
     }
-    suffix = f"-{grid_size}" if grid_size != "full" else "-dry-run" if dry_run else ""
+    suffix = (f"-{grid_size}" if grid_size != "full" else "") + ("-dry-run" if dry_run and grid_size != "smoke" else "")
     key = f"{REPORT_PREFIX}{date.today().isoformat()}{suffix}.md"
     code = finish(results, brain, dry_run=dry_run, conventions_path=Path(conventions_path), client=client,
-                  report_key=key, meta=meta, grid_size=grid_size)
-    print(f"{'PASS' if code == 0 else 'FAIL'}; report {client.local_path(key)} (uploaded to {key}); "
+                  report_key=key, meta=meta, grid_size=grid_size, upload=upload)
+    location = f" (uploaded to {key})" if upload else " (local only)"
+    print(f"{'PASS' if code == 0 else 'FAIL'}; report {client.local_path(key)}{location}; "
           f"{'dry run: conventions not written' if dry_run else f'conventions written to {conventions_path}'}; "
           f"{elapsed:.0f} s")
     return code

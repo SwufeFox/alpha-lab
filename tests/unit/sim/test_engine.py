@@ -7,6 +7,7 @@ import numpy as np
 import polars as pl
 import pytest
 
+from alphalab.dsl import AlphaParseError, compute
 from alphalab.sim.engine import SimResult, simulate
 from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
@@ -82,6 +83,23 @@ def test_truncation_caps_weights(make):
     assert W(once, 0) == approx([10, 10, 10, 40])  # clipped, not rescaled
     off = simulate("sig", S(truncation=0.0), store, CONV)
     assert W(off, 0) == approx([10, 10, 10, 70])  # truncation 0 = off
+
+
+def test_clip_before_neutralize_preserves_nulls_and_final_book(make):
+    store = make({"sig": [[1, 2, 7, N]] * 6, "sector": [[10, 10, 10, 10]] * 6})
+    conv = replace(CONV, truncation_mode="clip_before_neutralize")
+    for neutralization in ("MARKET", "SECTOR"):
+        res = simulate("sig", S(neutralization=neutralization, truncation=0.3), store, conv)
+        # Scale [1,2,7] to [10,20,70], clip to [10,20,30], subtract 20, then rescale to the book.
+        assert W(res, 0) == approx([-50, 0, 50, 0])
+
+
+def test_clip_before_neutralize_uses_decayed_signal(make):
+    store = make({"sig": [[1, 2, 7, N], [7, 2, 1, N]] * 3})
+    conv = replace(CONV, truncation_mode="clip_before_neutralize")
+    res = simulate("sig", S(decay=2, neutralization="MARKET", truncation=0.3), store, conv)
+    # Decay gives [5,2,3], scale and clip to [30,20,30], then neutralize and scale to the book.
+    assert W(res, 1) == approx([25, -50, 25, 0])
 
 
 def test_truncation_unreachable_cap_stays_clipped(make):
@@ -366,6 +384,63 @@ def test_vwap_source_all(make):
     store = make({"vwap": [[1, 2, 3, 4]] * 6, "_vwap_all": [[4, 3, 2, 1]] * 6})
     assert W(simulate("vwap", S(), store, CONV), 0) == approx([10, 20, 30, 40])
     assert W(simulate("vwap", S(), store, replace(CONV, vwap_source="all")), 0) == approx([40, 30, 20, 10])
+
+
+@pytest.mark.parametrize(("expr", "value", "weights"), [
+    ("x = -2; x / 2", -1.0, [-50, 0, -50, 0]),
+    ("true", 1.0, [50, 0, 50, 0]),
+    ("false", 0.0, [0, 0, 0, 0]),
+])
+def test_scalar_result_uses_member_mask_and_preview(make, expr, value, weights):
+    store = make({}, universe={"top3000": [(d, s) for d in D for s in (1, 3)] + [(D[5], 2), (D[5], 4)]})
+    preview = []
+    actual = simulate(expr, S(delay=1, pasteurization="OFF"), store, CONV,
+                      inspect_output=lambda name, frame, member: preview.append((name, frame)))
+    ordinary = simulate(expr, S(delay=1, pasteurization="OFF"), store, CONV)
+    assert ordinary.weights.equals(actual.weights)
+    assert W(actual, 0) == approx(weights)
+    assert len(preview) == 1 and preview[0][0] == "Expression output"
+    assert preview[0][1].row(0)[1:] == (value, None, value, None)
+    with pytest.raises(AlphaParseError, match="did not return Alpha/DataFrame"):
+        compute(str(value))
+
+
+@pytest.mark.parametrize(("lag", "expected"), [(0, [10, -9, -23, 1, 13, -9]), (1, [0, 10, 27, 3, -9, 13])])
+def test_vwap_execution_uses_incoming_total_return_and_same_session_fills(make, lag, expected):
+    close = [[110, 90, N, N]] * 6
+    close[2] = [110, N, N, N]  # return-only delisting observation
+    vwap = [[100, 100, N, N]] * 6
+    vwap[3] = [100, 0, N, N]  # genuine missing execution price with a valid close
+    returns = [[0.04, 0.02, N, N]] * 6
+    returns[2] = [0.04, -0.5, N, N]
+    store = make({"sig": ALT, "close": close, "vwap": vwap, "returns": returns})
+    conv = replace(CONV, pnl_lag=lag, execution_price="vwap")
+    full = simulate("sig", S(), store, conv)
+    # Reversing sec2 trades $100 at a -10% fill-to-close return on valid-price sessions.
+    # On D[2] the incoming sec2 holding is +$50 at lag 0 and -$50 at lag 1, earning its -50% total return.
+    assert full.pnl["pnl"].to_list() == approx(expected)
+    for end_idx in (1, 2, 3):
+        settings = S(endDate=D[end_idx].isoformat())
+        short = simulate("sig", settings, store, conv)
+        no_extra = simulate("sig", settings, store, conv, include_next_session=False)
+        assert short.pnl.equals(no_extra.pnl)
+        assert short.pnl["pnl"].to_list() == approx(expected[: end_idx + 1])
+        assert short.pnl_extended["pnl"].to_list() == approx(expected[: end_idx + 2])
+
+
+def test_vwap_execution_selects_configured_feed(make):
+    store = make({"sig": ALT, "close": [[110, 90, N, N]] * 6, "vwap": [[100, 100, N, N]] * 6,
+                  "_vwap_all": [[110, 100, N, N]] * 6})
+    conv = replace(CONV, pnl_lag=0, execution_price="vwap", vwap_source="all")
+    assert simulate("sig", S(), store, conv).pnl["pnl"][0] == approx(5.0)
+    assert simulate("sig", S(), store, replace(conv, vwap_source="rth")).pnl["pnl"][0] == approx(10.0)
+
+
+def test_vwap_execution_rejects_nonpositive_feed(make):
+    conv = replace(CONV, execution_price="vwap")
+    store = make({"sig": ALT, "close": [[110, 90, N, N]] * 6, "vwap": [[0.0] * 4] * 6})
+    with pytest.raises(ValueError, match="requires positive finite 'vwap' data"):
+        simulate("sig", S(), store, conv)
 
 
 def test_price_adjustment_switch(make):

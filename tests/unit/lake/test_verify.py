@@ -1,5 +1,8 @@
+import json
 from datetime import date, timedelta
+from types import SimpleNamespace
 
+from alphalab.lake import verify
 from alphalab.lake.verify import (
     check_taq,
     check_theta,
@@ -123,3 +126,38 @@ def test_spot_check_fails_when_under_80pct_evaluable():
     assert ok.status == "PASS"  # exactly 80% is enough
     [zero] = spot_check_volume(taq, {k: 0 for k in plan}, planned=plan)  # zero CRSP volume is not evaluable
     assert zero.status == "FAIL"
+
+
+def test_local_report_records_missing_final_theta_tier_without_upload(tmp_path, monkeypatch, capsys):
+    day = date(2026, 10, 30)
+    symbols = {(symbol, day): 100 for symbol in verify.SPOT_SYMBOLS}
+
+    class Lake:
+        def read_json(self, key):
+            return {"tasks": [{"schema": "test", "table": "bars"}]}
+
+        def list_keys(self, prefix):
+            if prefix == verify.TAQ_MANIFEST_PREFIX:
+                keys = [f"{prefix}date={day}.json"]
+            elif prefix == verify.THETA_MANIFEST_PREFIX:
+                keys = [f"{prefix}{table}/date={session}/tier={tier}.json"
+                        for session in extend_sessions([day]) for table in verify.THETA_TABLES
+                        for tier in verify.THETA_TIERS
+                        if (table, session, tier) != ("open_interest", verify.THETA_END, 3)]
+            else:
+                keys = ["data/wrds_us/test/bars/_manifest.json"]
+            return [SimpleNamespace(key=key) for key in keys]
+
+        def local_path(self, key):
+            return tmp_path / key
+
+    monkeypatch.setattr(verify.LakeClient, "from_env", Lake)
+    monkeypatch.setattr(verify, "_crsp_sessions", lambda client: [day])
+    monkeypatch.setattr(verify, "_load_taq_daily_vol", lambda client, dates: symbols)
+    monkeypatch.setattr(verify, "_load_crsp_vol", lambda client, dates: symbols)
+    assert verify.cli_verify(upload=False) == 1
+    path, = (tmp_path / verify.REPORT_PREFIX).glob("verify_*.json")
+    failed = [row for row in json.loads(path.read_bytes()) if row["status"] == "FAIL"]
+    assert len(failed) == 1 and failed[0]["name"] == "theta:open_interest"
+    assert str(verify.THETA_END) in failed[0]["detail"] and "tier=3" in failed[0]["detail"]
+    assert "[FAIL] theta:open_interest" in capsys.readouterr().out

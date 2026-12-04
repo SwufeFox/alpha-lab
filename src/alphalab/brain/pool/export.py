@@ -3,8 +3,7 @@
 ``evaluate_and_add`` runs the BRAIN-style local evaluation (IS 2014-01-01..2023-12-31 with TOP1000/TOP500
 sub-universes, OS 2024-01-01..latest session), the consultant checks with correlation against the pool, then stores
 the candidate and runs admission. ``today`` ranks pooled entries; OS is never part of the score. Every pool metric
-is in-window (``metrics(..., extended=False)``): unlike BRAIN's IS totals, the IS numbers do not include the first
-OS session.
+is in-window. The IS view cuts the calendar and price adjustment anchors off at the end of 2023.
 """
 from __future__ import annotations
 
@@ -78,11 +77,12 @@ def evaluate_and_add(
     last: date = store.sessions(date.min, date.max)[-1].item()
     os_s = replace(settings, startDate=OS_START, endDate=last.isoformat())
 
-    is_res = simulate(expr, is_s, store, conv)
-    is_m = metrics(is_res, extended=False)  # selection never sees an OS day
-    sub = {u: metrics(simulate(expr, is_s, store, conv, universe_override=u), extended=False)
-           for u in SUB_UNIVERSES}
-    os_res = simulate(expr, os_s, store, conv)
+    is_store = store.as_of(date.fromisoformat(IS_END))
+    is_res = simulate(expr, is_s, is_store, conv, include_next_session=False)
+    is_m = metrics(is_res, extended=False)
+    sub = {u: metrics(simulate(expr, is_s, is_store, conv, universe_override=u, include_next_session=False),
+                      extended=False) for u in SUB_UNIVERSES}
+    os_res = simulate(expr, os_s, store, conv, include_next_session=False)
     os_m = metrics(os_res, extended=False)
 
     others = {m.pool_id: (pool.pnl(m.pool_id, "IS"), m.is_metrics.sharpe) for m in pool.members(set(against))}

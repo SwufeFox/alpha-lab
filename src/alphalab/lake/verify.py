@@ -12,9 +12,12 @@ import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import date
+from pathlib import Path
 from typing import Literal
 
-from alphalab.lake.client import LakeClient
+from botocore.exceptions import BotoCoreError, ClientError
+
+from alphalab.lake.client import LakeClient, clear_etag
 from alphalab.lake.sessions import crsp_sessions
 
 Status = Literal["PASS", "FAIL", "WARN"]
@@ -235,7 +238,7 @@ def _load_crsp_vol(client: LakeClient, days: list[date]) -> dict[tuple[str, date
     return out
 
 
-def run_verify(client: LakeClient) -> tuple[list[Check], str]:
+def run_verify(client: LakeClient, *, upload: bool = True) -> tuple[list[Check], str]:
     checks: list[Check] = []
 
     plans: dict[str, dict] = {}
@@ -279,14 +282,26 @@ def run_verify(client: LakeClient) -> tuple[list[Check], str]:
 
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M")
     key = f"{REPORT_PREFIX}verify_{stamp}.json"
-    client.put_bytes(json.dumps([asdict(c) for c in checks], indent=2).encode(), key)
+    report = json.dumps([asdict(c) for c in checks], indent=2).encode()
+    if upload:
+        client.put_bytes(report, key)
+    else:
+        path = Path(client.local_path(key))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        clear_etag(path)
+        path.write_bytes(report)
     return checks, key
 
 
-def cli_verify() -> int:
-    """Entry for ``alab lake verify``: print checks, exit 1 on any FAIL."""
-    checks, key = run_verify(LakeClient.from_env())
+def cli_verify(*, upload: bool = True) -> int:
+    """Entry for ``alab lake verify``: print checks and exit 1 on any FAIL."""
+    try:
+        client = LakeClient.from_env()
+        checks, key = run_verify(client, upload=upload)
+    except (OSError, ValueError, BotoCoreError, ClientError) as exc:
+        print(f"Lake verification unavailable: {exc}")
+        return 1
     for c in checks:
         print(f"[{c.status}] {c.name}: {c.detail}")
-    print(f"report: {key}")
+    print(f"report: {key if upload else client.local_path(key)}")
     return 1 if any(c.status == "FAIL" for c in checks) else 0

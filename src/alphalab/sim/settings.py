@@ -6,6 +6,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import Literal
 
 import yaml
 
@@ -81,6 +82,7 @@ class Conventions:
     booksize: float = 20_000_000.0
     excluded_windows: tuple[tuple[str, str], ...] = (("2020-03-02", "2020-03-31"),)
     universe_rule: UniverseRule = field(default_factory=UniverseRule)
+    execution_price: Literal["close", "vwap"] = "close"
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> Conventions:
