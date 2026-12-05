@@ -65,7 +65,7 @@ from alphalab.fields.field_map import FIELD_MAP_PATH, load_field_map
 from alphalab.lake.client import clear_etag
 from alphalab.sim.calibration_evidence import conventions_json, write_calibration_receipt
 from alphalab.sim.engine import WARMUP_SESSIONS, _Simulation, _simulate_variants, _validate
-from alphalab.sim.expr import _check_missing_expression, referenced_fields, vector_misuse
+from alphalab.sim.expr import _check_missing_expression, variable_names, vector_misuse
 from alphalab.sim.metrics import _pnl_stats, _sharpe
 from alphalab.sim.settings import CONFIG_DIR, CONVENTIONS_PATH, Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
@@ -382,9 +382,18 @@ def _missing_fields(b: BrainAlpha, conv: Conventions, store: FeatureStore) -> tu
     start, end = date.fromisoformat(b.settings.startDate), date.fromisoformat(b.settings.endDate)
     offset = int(np.searchsorted(store.sessions(lo, end), np.datetime64(start, "D")))
     available = store.fields()
-    mtime = FIELD_MAP_PATH.stat().st_mtime_ns if FIELD_MAP_PATH.is_file() else 0
-    known, mapped_vectors = _known_calibration_fields(FIELD_MAP_PATH, mtime)
-    fields = referenced_fields(b.expression, available | known)
+    fields = variable_names(b.expression)
+    unresolved = fields - available
+    if conv.vwap_source == "all" and "_vwap_all" in available:
+        unresolved.discard("vwap")
+    mapped_vectors = frozenset()
+    if unresolved:
+        try:
+            mtime = FIELD_MAP_PATH.stat().st_mtime_ns
+        except FileNotFoundError:
+            mtime = 0
+        known, mapped_vectors = _known_calibration_fields(FIELD_MAP_PATH, mtime)
+        fields.intersection_update(available | known)
     out = []
     vectors = set()
     for f in sorted(fields):

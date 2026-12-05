@@ -32,7 +32,7 @@ Steps 4-12 run as numpy operations on the aligned sessions × sec_id matrix (the
     Both early truncation modes skip this later clip. Neutralization and book scaling can lift weights above cap.
 10. pnl_t = sum_i w_{t-pnl_lag,i} · returns_{t,i}, ``returns`` unshifted and unadjusted, null and +-inf returns -> 0.
     ``execution == "vwap"`` requires ``pnl_lag == 1`` and adds the mark-to-close PnL on today's target changes,
-    ``(w_t - w_{t-1}) · (raw_close_t / raw_vwap_t - 1)``. A null or non-finite ratio contributes zero.
+    ``(w_t - w_{t-1}) · (raw_close_t / raw_vwap_t - 1)``. Invalid prices contribute zero intraday PnL.
     ``execution_price == "vwap"`` uses ``w[t-lag-1]`` for the total return and ``w[t-lag] - w[t-lag-1]`` for the
     trade at the current session's raw VWAP. Invalid prices contribute zero intraday PnL on that name, retaining
     the total return on incoming holdings, including return-only delisting rows. An unusable price feed raises.
@@ -179,14 +179,21 @@ def _finite_or_zero(a: np.ndarray) -> np.ndarray:
     a[~np.isfinite(a)] = 0.0
     return a
 
-def _vwap_pnl(
-    incoming: np.ndarray, target: np.ndarray, ret: np.ndarray, close: np.ndarray, vwap: np.ndarray,
-) -> np.ndarray:
-    """Dollar PnL at close, with each signed trade sized in dollars at its fill."""
+
+def _vwap_trade_returns(close: np.ndarray, vwap: np.ndarray) -> np.ndarray:
+    """Raw fill-to-close returns for trades with positive, finite prices."""
     valid = np.isfinite(close) & (close > 0) & np.isfinite(vwap) & (vwap > 0)
     trade_ret = np.ones(close.shape, dtype=np.float64)
     np.divide(close, vwap, out=trade_ret, where=valid)
     trade_ret -= 1.0
+    return trade_ret
+
+
+def _vwap_pnl(
+    incoming: np.ndarray, target: np.ndarray, ret: np.ndarray, close: np.ndarray, vwap: np.ndarray,
+) -> np.ndarray:
+    """Dollar PnL at close, with each signed trade sized in dollars at its fill."""
+    trade_ret = _vwap_trade_returns(close, vwap)
     return np.einsum("ij,ij->i", incoming, ret) + np.einsum("ij,ij->i", target - incoming, trade_ret)
 
 
@@ -461,10 +468,8 @@ def _simulate(
         changes[0] -= w[warmup - 1]
 
     if target_vwap:
-        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            fill = np.divide(close[warmup:], vwap[warmup:])
-        fill -= 1.0
-        _finite_or_zero(fill)
+        with np.errstate(over="ignore"):
+            fill = _finite_or_zero(_vwap_trade_returns(close[warmup:], vwap[warmup:]))
         pnl[warmup:] += np.einsum("ij,ij->i", changes, fill)
         del fill
         # The held book starts flat and moves one session after the target changes used for PnL.

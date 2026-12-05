@@ -322,6 +322,15 @@ def test_evaluate_synthetic(synth):
     assert [f.id for f in evaluate(CONV, FeatureStore(root), calib, ids=["A2"])] == ["A2"]
 
 
+def test_calibrating_available_fields_does_not_require_m3_recipes(synth, tmp_path, monkeypatch):
+    root, calib, _ = synth
+    field_map = tmp_path / "field_map.yaml"
+    field_map.write_text("invalid: [", encoding="utf-8")
+    monkeypatch.setattr(calibrate, "FIELD_MAP_PATH", field_map)
+    fit = evaluate(CONV, FeatureStore(root), calib, ids=["A1"])[0]
+    assert fit.missing == () and fit.pnl_corr == pytest.approx(1.0)
+
+
 def test_evaluate_selects_the_configured_vwap_source(synth):
     root, calib, _ = synth
     vwap_all = replace(CONV, vwap_source="all")

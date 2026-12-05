@@ -150,6 +150,20 @@ def test_vwap_execution_adds_to_held_pnl(make):
     assert res.pnl["pnl"].to_list()[:3] == approx([0.0, 5 - 11.25, 2.5])
 
 
+def test_target_day_vwap_invalid_prices_keep_total_returns(make):
+    close = [[10, 9, N, N]] * 6
+    close[2] = [10, 0, N, N]
+    close[3] = [10, -9, N, N]
+    vwap = [[10, 10, N, N]] * 6
+    vwap[1] = [10, np.inf, N, N]
+    vwap[4] = [10, -10, N, N]
+    returns = [[0.02, 0.01, N, N]] * 6
+    store = make({"sig": ALT, "close": close, "vwap": vwap, "returns": returns})
+    res = simulate("sig", S(), store, replace(CONV, execution="vwap"))
+    # Invalid prices on D[1:5] leave only the previous day's holdings' total returns.
+    assert res.pnl["pnl"].to_list() == approx([5.0, 0.5, 1.5, 0.5, 1.5, -9.5])
+
+
 def test_target_day_vwap_extension_earns_held_return_only(make):
     store = make({"sig": ALT, "close": [[10, 9, N, N]] * 6, "vwap": [[10, 9, N, N]] * 6,
                   "_vwap_all": [[10, 10, N, N]] * 6, "returns": [[0.02, 0.01, N, N]] * 6})
