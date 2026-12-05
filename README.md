@@ -3,14 +3,12 @@
 [![Tests](https://github.com/dafu-zhu/alpha-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/dafu-zhu/alpha-lab/actions/workflows/tests.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 
-A local-first alpha research platform that brings [WorldQuant BRAIN](https://platform.worldquantbrain.com/)-style development to your own machine — same expression syntax, same operators, no latency, no transfer costs, no platform limits.
+AlphaLab is a local-first platform for US equity alpha research. Evaluate WorldQuant BRAIN-style expressions in Python and run backtests against a local market-data mirror.
 
-The long-term goal is a **full local proxy of WorldQuant BRAIN** — data, operators, simulation, and backtesting — to support rapid alpha research and development.
-
-Get started with `uv sync`:
+After building the public-data features, evaluate an expression with the Python API.
 
 ```python
-from alphalab.api.client import AlphaLabClient
+from alphalab.api import AlphaLabClient
 
 client = AlphaLabClient(data_path="/path/to/your/data")
 
@@ -31,22 +29,18 @@ See the [API reference](docs/api/index.qmd) and the [expression guide](docs/guid
 ## Features
 
 - **79 operators** across time-series, cross-sectional, group, vector, arithmetic, logical, and transformational categories. See the [operator reference](docs/operators.qmd).
-- **68 data fields** including price and volume, fundamentals, derived ratios, and GICS classifications, stored as wide tables (date × security ID). See the [field reference](docs/fields.qmd).
-- **Zero latency** — data lives on disk, not across a wire. Expression evaluation runs in-process on Arrow columnar memory.
-- **Local simulations** — Run the simulator against your local copy of lake data without per-simulation API calls.
+- **68 public-data fields in the Python API** including prices, volume, fundamentals, derived ratios, and GICS classifications. The feature tables are indexed by date and security ID. [Field reference](docs/fields.qmd)
+- **M3 lake datasets** include point-in-time Compustat `fundamental6`, historical IBES `analyst4`, and SPY-relative `model51`. The field map records each field's recipe and probe status, including `brain_only` and `history_only`. [Field map](configs/field_map.yaml)
+- **Local simulations** run individual expressions and the Alpha101 library using CRSP prices, TAQ VWAP, and TOPN universes. [Backtest reference](docs/reference/backtest.qmd)
 - **Historical security master** — Tracks 20,000+ securities back to 1986, including delisted stocks, symbol changes, and mergers.
 
 Data is sourced from [Alpaca](https://alpaca.markets/) (daily OHLCV, 2017+), [SEC EDGAR](https://www.sec.gov/edgar) (fundamentals, 2009+), and a bundled security master derived from CRSP, SEC, Nasdaq, and yfinance (1986+). The [storage reference](docs/reference/storage.qmd) describes the local Parquet and Arrow layout.
-
-The market-data simulator uses a private lake mirror with CRSP prices, TAQ VWAP, and TOPN universes. The [backtest reference](docs/reference/backtest.qmd) describes how to run it.
 
 ## Quick Start
 
 ### Prerequisites
 
 - Python 3.12+, [uv](https://docs.astral.sh/uv/)
-- Free [Alpaca](https://app.alpaca.markets/signup) account (prices + calendar)
-- Email address (for [SEC EDGAR](https://www.sec.gov/os/webmaster-faq#code-support) User-Agent)
 
 ### Install
 
@@ -54,16 +48,17 @@ The market-data simulator uses a private lake mirror with CRSP prices, TAQ VWAP,
 git clone https://github.com/dafu-zhu/alpha-lab.git
 cd alpha-lab
 uv sync
-cp .env.example .env   # then fill in credentials
+cp .env.example .env
 ```
 
-Please find more about the environment variables in [`.env.example`](.env.example).
+Set `LOCAL_STORAGE_PATH` in `.env` to the directory where AlphaLab should store data. [Environment variables](.env.example)
 
-### Build & Download
+### Build public-data features
+
+Set `ALPACA_API_KEY` and `ALPACA_API_SECRET` for prices and the trading calendar, and set `SEC_USER_AGENT` to an email address for SEC EDGAR. [Alpaca signup](https://app.alpaca.markets/signup) · [SEC EDGAR access](https://www.sec.gov/os/webmaster-faq#code-support)
 
 ```bash
-uv run alab --master                         # Build security master + calendar
-uv run alab --all --start 2017 --end 2025    # Download everything (~45 min first run)
+uv run alab --all --start 2017 --end 2025    # Build the master, download public data, and build feature tables
 ```
 
 For individual downloads and feature builds, see the [CLI reference](docs/cli.qmd).
@@ -76,22 +71,35 @@ from alphalab.api import AlphaLabClient
 
 client = AlphaLabClient(data_path="/path/to/your/data")
 
-# Look up any symbol (resolves across ticker changes)
+# Resolve a symbol across ticker changes
 client.lookup("AAPL")
 
 # Load pre-built feature tables
 client.get("close", symbols=["AAPL", "MSFT"], start="2024-01-01")
 
-# Alpha expressions — same syntax as WorldQuant BRAIN
+# Evaluate a BRAIN-style expression
 client.query("rank(-ts_delta(close, 5))")
 
-# Standalone DSL for custom data
+# Standalone DSL with your own wide Polars DataFrames
 result = dsl.compute("rank(x - y)", x=my_close_df, y=my_vwap_df)
 ```
 
 To translate a local expression before pasting it into BRAIN, run `uv run alab --translate 'rank(revenue / assets)'`.
 
-Run `uv run alab serve` to edit expressions, inspect intermediate values, chart backtest results, and save versions locally. See the [dashboard guide](docs/reference/dashboard.qmd) for the required lake data.
+### Run lake simulations
+
+Set `LOCAL_STORAGE_PATH` to the directory containing `lake/alphalab`. The mirror needs the master calendar, TOPN membership, and `pv1` features for the simulation window, including close, returns, and VWAP.
+
+If the mirrored universe was built with a different rule, use `uv run alab build universe --local-only` to rebuild it from the mirrored `equity_daily` panel and master calendar. The simulator and rebuild both use `configs/sim_conventions.yaml`.
+
+```bash
+uv run alab sim alpha101 --smoke    # Three expressions over 2019, reported locally
+uv run alab serve
+```
+
+Open `http://127.0.0.1:8888` to run expressions, inspect intermediate values, and save versions. [Dashboard guide](docs/reference/dashboard.qmd)
+
+To build the M3 datasets, set `ALPHALAB_S3_PROFILE` to an AWS credential profile with read access to the private source data and write access to the lake's `alphalab/` prefix. The CLI reference lists `build fundamentals`, `build estimates`, `build features`, and the field probe commands. [CLI reference](docs/cli.qmd)
 
 ## Documentation
 
@@ -110,14 +118,18 @@ Run `uv run alab serve` to edit expressions, inspect intermediate values, chart 
 
 This project is under active development toward a full local WorldQuant BRAIN experience.
 
-- [x] **Data engine** — 68 fields from Alpaca, SEC EDGAR and the security master
-- [x] **Alpha engine** — 79 operators, FASTEXPR parsing, and field auto-loading
-- [ ] **Backtest engine** — Local simulator and dashboard implemented. [PR #53 acceptance](https://github.com/dafu-zhu/alpha-lab/issues/54) tracks calibration and market-data verification.
-- [x] **WQ field translation** — Translate mapped fields and supply account-specific identifiers when needed
-- [ ] **More operators** — Jump decay and the two turnover-targeted operators need reference results for their calibration.
-- [ ] **More data fields** — M3 builds Compustat fundamental6, IBES analyst4, and SPY-relative model51. Field recipes and probe statuses are in `configs/field_map.yaml`. Short interest, ETF holdings, and option-derived fields require source validation.
+- [x] **Public-data pipeline** — Build feature tables from Alpaca, SEC EDGAR, and the bundled security master.
+- [x] **Alpha engine** — Evaluate FASTEXPR-style expressions with field auto-loading.
+- [x] **Local backtests and dashboard** — Run individual expressions or Alpha101 on a lake mirror.
+- [x] **WQ field translation** — Translate mapped fields and supply account-specific identifiers when needed.
+- [x] **M3 field builders and probes** — Build lake features and score their BRAIN probe results.
+- [ ] **Simulator acceptance** — Verify the configured conventions against private BRAIN exports and market data. [Issue #54](https://github.com/dafu-zhu/alpha-lab/issues/54)
+- [ ] **More operators** — Jump decay and the two turnover-targeted operators need reference results for calibration.
+- [ ] **More data fields** — Short interest, ETF holdings, and option-derived fields require source validation.
 
 ## Development
+
+GitHub Actions runs the unit tests on pushes and pull requests. [CI workflow](.github/workflows/tests.yml)
 
 ```bash
 uv run pytest                    # All tests
