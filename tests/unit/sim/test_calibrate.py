@@ -20,8 +20,10 @@ import pytest
 from alphalab.build.universe import UniverseRule
 from alphalab.dsl import AlphaParseError
 from alphalab.sim import calibrate
-from alphalab.sim.calibrate import (AlphaFit, accept, conv_key, evaluate, finish, grid, load_brain,
-                                    load_checkpoint, rank)
+from alphalab.sim.calibrate import (
+    ACCEPTANCE_BATCHES, GRID_BASE, UNIVERSE_RULES, AlphaFit, accept, conv_key, evaluate, finish, grid,
+    load_brain, load_checkpoint, rank,
+)
 from alphalab.sim.calibration_evidence import CalibrationEvidenceError, require_accepted_calibration
 from alphalab.sim.engine import simulate
 from alphalab.sim.metrics import metrics, yearly
@@ -92,10 +94,9 @@ def test_grid_size_64():
     assert {c.truncation_mode for c in g} == {"clip_rescale_iter", "clip_once"}
     assert {c.universe_rule.rebalance for c in g} == {"monthly", "quarterly"}
     assert {c.pasteurize_inputs for c in g} == {True, False}
-    default = Conventions()
     assert {replace(c, pnl_lag=1, price_adjustment="backadjusted", vwap_source="rth",
                     truncation_mode="clip_rescale_iter", universe_rule=UniverseRule(), pasteurize_inputs=True)
-            for c in g} == {default}  # every other convention stays at its default
+            for c in g} == {Conventions()}
 
 
 def test_grid_smoke_size_4():
@@ -103,6 +104,26 @@ def test_grid_smoke_size_4():
     assert [(c.pnl_lag, c.price_adjustment) for c in g] == [
         (0, "raw"), (0, "backadjusted"), (1, "raw"), (1, "backadjusted")]
     assert {replace(c, pnl_lag=1, price_adjustment="backadjusted") for c in g} == {Conventions()}
+
+
+def test_brain_grid_size_12():
+    g = grid("brain-full")
+    assert len(g) == 12 and len(set(g)) == 12
+    assert {c.vwap_source for c in g} == {"rth", "all"}
+    assert {c.price_adjustment for c in g} == {"raw", "backadjusted"}
+    assert {c.universe_rule for c in g} == set(UNIVERSE_RULES.values())
+    assert UNIVERSE_RULES["adv20_monthly"] == UniverseRule()  # today's lake universes stay a candidate
+    # batch 2 settled these: they are fixed, not searched
+    assert (GRID_BASE.pnl_lag, GRID_BASE.truncation_mode, GRID_BASE.execution, GRID_BASE.pasteurize_inputs) == (
+        1, "clip_once_pre_neutralize", "vwap", True)
+    assert {replace(c, vwap_source=GRID_BASE.vwap_source, price_adjustment=GRID_BASE.price_adjustment,
+                    universe_rule=GRID_BASE.universe_rule) for c in g} == {GRID_BASE}
+
+
+def test_brain_grid_smoke_size_2():
+    g = grid("brain-smoke")
+    assert [c.price_adjustment for c in g] == ["raw", "backadjusted"]
+    assert {replace(c, price_adjustment=GRID_BASE.price_adjustment) for c in g} == {GRID_BASE}
     with pytest.raises(ValueError, match="smoke"):
         grid("tiny")
 
@@ -121,6 +142,18 @@ def test_second_batch_grid_preserves_saved_non_probe_conventions():
     assert {(c.pnl_lag, c.vwap_source, c.decay_stage) for c in candidates} == {(0, "all", "after_scale")}
 
 
+def test_batch2_grid_keeps_saved_target_day_baseline_and_replays_lagged_fills():
+    saved_rule = UniverseRule(rebalance="daily", lookback=60, buffer=0.03, size_buffers=((3000, 0.05),), confirm=3)
+    base = replace(GRID_BASE, pasteurize_scope="operators", universe_rule=saved_rule)
+    candidates = grid("batch2", base=base)
+    assert len(candidates) == len(set(candidates)) == 31
+    assert [c for c in candidates if c.execution == "vwap"] == [base]
+    assert {c.execution_price for c in candidates if c.execution == "close"} == {"vwap", "close"}
+    assert {c.pasteurize_scope for c in candidates} == {"operators"}
+    assert all(not c.universe_rule.size_buffers and c.universe_rule.confirm == 1 for c in candidates
+               if c.universe_rule.metric == "size_liquidity")
+
+
 def test_flat_benchmark_probe_has_zero_turnover_error_only_when_also_flat(synth):
     root, calib, _ = synth
     store = FeatureStore(root)
@@ -130,6 +163,11 @@ def test_flat_benchmark_probe_has_zero_turnover_error_only_when_also_flat(synth)
     assert flat.local_turnover == flat.turnover_rel_err == 0.0
     trade = calibrate._fit(replace(probe, settings=replace(probe.settings, neutralization="NONE")), CONV, store)
     assert trade.local_turnover > 0.0 and trade.turnover_rel_err == math.inf
+
+
+def _four() -> list[Conventions]:
+    """Four distinct conventions for the run_grid tests (task #2 is the third)."""
+    return [replace(GRID_BASE, vwap_source=v, price_adjustment=a) for v in ("rth", "all") for a in ("raw", "backadjusted")]
 
 
 def test_rank_by_median_corr_over_large_sharpe():
@@ -202,6 +240,62 @@ def test_load_brain_synthetic(synth, legacy_column_order):
     assert b["A1"].pnl["pnl"].to_list() == pytest.approx(res.pnl["pnl"].to_list())  # cumulative -> daily
     assert b["A2"].pnl["pnl"].to_numpy() == pytest.approx(-res.pnl["pnl"].to_numpy())
     assert b["A1"].yearly_sharpe == dict(zip(*yearly(res).select("year", "sharpe")))
+
+
+def test_unknown_fields_are_not_evaluable(synth):
+    root, calib, res = synth
+    b = load_brain(calib)["A1"]
+    fit = calibrate._fit(replace(b, id="F", expression="rank(operating_income / sig)"), CONV, FeatureStore(root))
+    assert fit.missing == ("operating_income",) and math.isnan(fit.pnl_corr)
+
+
+@pytest.mark.parametrize("batch", ["batch2", "batch9"])
+def test_load_brain_reads_batch_dirs(synth, batch):
+    root, calib, res = synth
+    cum = res.pnl.select("date", pnl=pl.col("pnl").cum_sum())
+    s2 = replace(SETTINGS, decay=2, neutralization="NONE")
+    bdir = calib / batch
+    for sub in ("pnl", "yearly-stats"):
+        (bdir / sub).mkdir(parents=True)
+    pl.DataFrame([{"id": "B1", "round": 1, "expression": "rank(sig)"}]).write_csv(calib / f"{batch}.csv")
+    pl.DataFrame([{"id": "B1", "alpha_id": "xB1", "is.sharpe": 0.7, "is.fitness": 0.2, "is.turnover": 0.35,
+                   **{f"settings.{k}": v for k, v in s2.to_brain().items()}}]).write_csv(bdir / "matched.csv")
+    cum.write_csv(bdir / "pnl" / "B1.csv")
+    pl.DataFrame({"year": [2020, 2021], "sharpe": [0.5, 0.9], "longCount": [3, 3]}).write_csv(
+        bdir / "yearly-stats" / "B1.csv")
+    pl.DataFrame({"x": [1]}).write_csv(calib / "notes.csv")  # a csv without a batch dir is not a manifest
+    assert "B1" not in load_brain(calib, batches=())
+    assert ("B1" in load_brain(calib, batches=ACCEPTANCE_BATCHES)) == (batch == "batch2")
+    b = load_brain(calib)
+    assert list(b) == [f"A{i}" for i in range(1, 9)] + ["B1"]
+    b1 = b["B1"]
+    assert (b1.expression, b1.settings, b1.sharpe, b1.fitness, b1.turnover) == ("rank(sig)", s2, 0.7, 0.2, 0.35)
+    assert b1.yearly_sharpe == {2020: 0.5, 2021: 0.9}
+    assert b1.pnl["pnl"].to_list() == pytest.approx(res.pnl["pnl"].to_list())
+    checkpoint_inputs = calibrate._checkpoint_inputs(calib, root)
+    cum.with_columns(pl.col("pnl") * 2).write_csv(bdir / "pnl" / "B1.csv")
+    assert (calibrate._checkpoint_inputs(calib, root) != checkpoint_inputs) == (batch == "batch2")
+
+
+def test_calibration_reads_vector_fields_and_reports_null_vectors(synth):
+    root, calib, _ = synth
+    field = "anl4_ads1detailafv110_estvalue"
+    b = replace(load_brain(calib)["A1"], expression=f"rank(vec_avg({field}))")
+    assert calibrate._fit(b, CONV, FeatureStore(root)).missing == (field,)
+
+    dtype = pl.List(pl.Float64)
+    put_field(root, field, [(d, s, None) for d in DAYS for s in SECS], dtype)
+    for path in (root / "features" / field).glob("*.meta.json"):
+        path.write_text(json.dumps({"kind": "VECTOR"}), encoding="utf-8")
+    assert calibrate._fit(b, CONV, FeatureStore(root)).missing == (field,)
+    with pytest.raises(ValueError, match="must be wrapped in vec_avg or vec_sum"):
+        calibrate._fit(replace(b, expression=f"rank({field})"), CONV, FeatureStore(root))
+
+    put_field(root, field, [(d, s, [float(s), float(s + 1)]) for d in DAYS for s in SECS], dtype)
+    for path in (root / "features" / field).glob("*.meta.json"):
+        path.write_text(json.dumps({"kind": "VECTOR"}), encoding="utf-8")
+    fit = calibrate._fit(b, CONV, FeatureStore(root))
+    assert fit.missing == () and math.isfinite(fit.pnl_corr)
 
 
 def test_evaluate_synthetic(synth):
@@ -308,7 +402,11 @@ def test_grouped_replay_matches_independent_simulations_and_checkpoints(synth, t
     conv = replace(CONV, pnl_lag=0)
     convs = [conv, replace(conv, execution_price="vwap"), replace(conv, truncation_mode="clip_before_neutralize"),
              replace(conv, pnl_lag=1, execution_price="vwap")]
-    convs.append(replace(conv, truncation_mode="clip_once"))
+    convs.extend([
+        replace(conv, truncation_mode="clip_once"),
+        replace(conv, pnl_lag=1, execution="vwap", truncation_mode="clip_once_pre_neutralize"),
+        replace(conv, pasteurize_scope="operators"),
+    ])
     ids = ["A1", "A2"]
     brain = load_brain(calib, DAYS)
     membership = root / "universe" / "top3000"
@@ -318,6 +416,8 @@ def test_grouped_replay_matches_independent_simulations_and_checkpoints(synth, t
     store = FeatureStore(root)
     first_fit = evaluate(conv, store, calib, ids=["A1"])[0]
     finished = {(conv_key(conv), "A1"): first_fit}
+    jobs = calibrate._grid_jobs(convs, ids, {i: {} for i in range(len(convs))}, 1, grouped=True)
+    assert {frozenset(i for i, _, _ in job) for job in jobs} == {frozenset(range(6)), frozenset({6})}
     checkpoint = tmp_path / "run.jsonl"
     actual, _ = calibrate.run_grid(convs, ids, root, files, calib, 1, done=finished, checkpoint=checkpoint,
                                     brain=brain, executor=_threads([]))
@@ -364,17 +464,19 @@ def _brain_stub():
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_finish_writes_report_and_conventions(tmp_path, dry_run):
+@pytest.mark.parametrize("grid_size", ["full", "brain-full"])
+def test_finish_writes_report_and_conventions(tmp_path, dry_run, grid_size):
     yaml_path = tmp_path / "sim_conventions.yaml"
     Conventions().dump(yaml_path)
     before = yaml_path.read_text(encoding="utf-8")
-    worse, better = Conventions(pnl_lag=1), Conventions(pnl_lag=0, price_adjustment="raw")
+    worse, better = grid("brain-smoke")[::-1] if grid_size == "brain-full" else (
+        Conventions(pnl_lag=1), Conventions(pnl_lag=0, price_adjustment="raw"))
     vwap = F("V", NAN, NAN, NAN, NAN, 0, missing=("vwap",))
     results = [(worse, [F("A", 0.5), F("B", 0.5), vwap]), (better, [F("A", 0.9), F("B", 0.6, s=0.25), vwap])]
     lake = FakeLake(tmp_path / "lake")
     key = "alphalab/reports/calibration/2026-12-01-smoke.md"
     code = finish(results, _brain_stub(), dry_run=dry_run, conventions_path=yaml_path, client=lake,
-                  report_key=key, meta={"runtime": "1 s"})
+                  report_key=key, meta={"runtime": "1 s"}, grid_size=grid_size)
     assert code == 1  # B: corr 0.6 < 0.70 and sharpe_err 0.25
     if dry_run:
         assert yaml_path.read_text(encoding="utf-8") == before
@@ -387,8 +489,12 @@ def test_finish_writes_report_and_conventions(tmp_path, dry_run):
     assert text.index("Not evaluable") < text.index("Per-alpha")  # listed prominently, before the tables
     assert "B: pnl_corr 0.600" in text and "B: sharpe_err +0.250" in text
     assert ("dry run" in text) == dry_run and "1 s" in text
-    assert "| pnl_lag | price_adjustment | vwap_source | truncation_mode | rebalance | pasteurize_inputs |" in text
-    assert "| 1 | 0 | raw | rth | clip_rescale_iter | monthly | True | 0.750 | 0.600 | 3 |" in text  # best first
+    if grid_size == "brain-full":
+        assert "| rank | vwap_source | price_adjustment | universe | median corr |" in text
+        assert "| 1 | rth | raw | adv20_monthly | 0.750 | 0.600 | 3 |" in text
+    else:
+        assert "| pnl_lag | price_adjustment | vwap_source | truncation_mode | rebalance | pasteurize_inputs |" in text
+        assert "| 1 | 0 | raw | rth | clip_rescale_iter | monthly | True | 0.750 | 0.600 | 3 |" in text
 
 
 def test_second_batch_prefers_a_passing_candidate_and_saves_receipt_locally(tmp_path):
@@ -412,15 +518,17 @@ def test_second_batch_prefers_a_passing_candidate_and_saves_receipt_locally(tmp_
     assert lake.puts == []
 
 
-def test_full_finish_receipt_tracks_report_and_actual_verdict(tmp_path):
+@pytest.mark.parametrize("grid_size", ["full", "brain-full"])
+def test_full_finish_receipt_tracks_report_and_actual_verdict(tmp_path, grid_size):
     lake = FakeLake(tmp_path / "lake")
     root = lake.local_path("alphalab")
     key = f"{calibrate.REPORT_PREFIX}2026-07-01.md"
     report = lake.local_path(key)
     receipt = report.with_name("acceptance.json")
-    conv = Conventions(universe_rule=UniverseRule(eligible_subtypes=frozenset(("COM", "ADR"))))
+    base = GRID_BASE if grid_size == "brain-full" else Conventions()
+    conv = replace(base, universe_rule=UniverseRule(eligible_subtypes=frozenset(("COM", "ADR"))))
     options = dict(dry_run=False, conventions_path=tmp_path / "sim_conventions.yaml", client=lake,
-                   report_key=key, meta={})
+                   report_key=key, meta={}, grid_size=grid_size)
 
     with pytest.raises(CalibrationEvidenceError, match="missing"):
         require_accepted_calibration(root, conv)
@@ -438,7 +546,8 @@ def test_full_finish_receipt_tracks_report_and_actual_verdict(tmp_path):
     with pytest.raises(CalibrationEvidenceError, match="invalid"):
         require_accepted_calibration(root, conv)
     receipt.write_text(json.dumps(data), encoding="utf-8")
-    for other in (replace(conv, pnl_lag=0), replace(conv, universe_rule=UniverseRule())):
+    for other in (replace(conv, pnl_lag=0), replace(conv, universe_rule=UniverseRule()),
+                  replace(conv, pasteurize_scope="operators")):
         with pytest.raises(CalibrationEvidenceError, match="different simulation conventions"):
             require_accepted_calibration(root, other)
 
@@ -455,14 +564,16 @@ def test_full_finish_receipt_tracks_report_and_actual_verdict(tmp_path):
         require_accepted_calibration(root, conv)
 
 
-@pytest.mark.parametrize(("grid_size", "dry_run"), [("full", True), ("smoke", False), ("smoke", True)])
+@pytest.mark.parametrize(("grid_size", "dry_run"), [
+    ("full", True), ("brain-full", True), ("smoke", False), ("smoke", True), ("brain-smoke", False),
+])
 def test_dry_and_smoke_finish_do_not_record_receipts(tmp_path, grid_size, dry_run):
     lake = FakeLake(tmp_path / "lake")
     root = lake.local_path("alphalab")
     conv = Conventions()
     conventions_path = tmp_path / "sim_conventions.yaml"
     prefix = "alphalab/reports/calibration/"
-    key = f"{prefix}2026-07-01-{'smoke' if grid_size == 'smoke' else 'dry-run'}.md"
+    key = f"{prefix}2026-07-01-{grid_size}-{'dry' if dry_run else 'live'}.md"
 
     assert finish([(conv, BASE)], _brain_stub(), dry_run=dry_run, conventions_path=conventions_path, client=lake,
                   report_key=key, meta={}, grid_size=grid_size) == 0
@@ -493,12 +604,14 @@ def test_invalid_calibration_receipt_is_rejected(tmp_path, contents):
 def test_load_brain_real():
     if not (CALIB / "pnl").is_dir():
         pytest.skip("configs/brain_calibration/ absent (local BRAIN data only)")
-    b = load_brain(CALIB)
-    assert sorted(b) == sorted(CALIB_EXPRESSIONS)
-    assert {k: v.expression for k, v in b.items()} == CALIB_EXPRESSIONS
+    b = load_brain(CALIB, batches=ACCEPTANCE_BATCHES)  # the diagnostic batches (3-5) hold near-empty probes
+    b1 = {k: v for k, v in b.items() if k in CALIB_EXPRESSIONS}  # batch 1; later batches come from manifests
+    assert sorted(b1) == sorted(CALIB_EXPRESSIONS)
+    assert {k: v.expression for k, v in b1.items()} == CALIB_EXPRESSIONS
+    for a in b1.values():
+        assert a.settings.universe == "TOP3000"
     for a in b.values():
-        assert (a.settings.universe, a.settings.delay, a.settings.startDate, a.settings.endDate) == (
-            "TOP3000", 1, "2019-01-01", "2023-12-31")
+        assert (a.settings.delay, a.settings.startDate, a.settings.endDate) == (1, "2019-01-01", "2023-12-31")
         assert a.pnl.height == 1236 and a.pnl["date"].dtype == pl.Date
         assert a.pnl.filter(pl.col("date").is_between(date(2020, 3, 2), date(2020, 3, 31))).is_empty()
         assert sorted(a.yearly_sharpe) == [2019, 2020, 2021, 2022, 2023]
@@ -550,6 +663,9 @@ def test_cli_sim_calibrate_args():
     b = cli._build_parser().parse_args(["sim", "calibrate", "--grid-size", "batch2", "--local-only",
                                        "--calib-dir", "private"])
     assert b.grid_size == "batch2" and b.local_only and b.calib_dir == Path("private")
+    for grid_size in ("brain-full", "brain-smoke"):
+        args = cli._build_parser().parse_args(["sim", "calibrate", "--grid-size", grid_size])
+        assert args.grid_size == grid_size
 
 
 @pytest.mark.parametrize("avail_gb, expected", [(100.0, 3), (15.0, 2), (14.5, 2), (14.0, 1), (2.0, 1)])
@@ -614,18 +730,48 @@ def test_gap_guard_uses_sample_std_without_other_post_gap_steps(tmp_path, step):
     assert load_brain(tmp_path, sessions=kept)["G1"].pnl["pnl"].to_list() == daily
 
 
+def test_gap_step_guard_non_strict_drops_with_warning_and_keeps_others(tmp_path, caplog):
+    _write_gap_calib(tmp_path, accumulate=True)
+    b6 = tmp_path / "batch6"
+    (b6 / "pnl").mkdir(parents=True)
+    (b6 / "yearly-stats").mkdir()
+    pl.DataFrame({"id": ["P1", "P2"], "expression": ["close", "close"]}).write_csv(tmp_path / "batch6.csv")
+    row = {f"settings.{k}": v for k, v in SETTINGS.to_brain().items()}
+    pl.DataFrame([{"id": i, "is.sharpe": 1.0, "is.turnover": 0.5, "is.fitness": 1.0, **row} for i in ("P1", "P2")]
+                 ).write_csv(b6 / "matched.csv")
+    g = pl.read_csv(tmp_path / "pnl" / "G1.csv")  # accumulated: trips the check
+    ok = pl.DataFrame({"date": WEEKDAYS, "pnl": np.cumsum([100.0 * (-1) ** k for k in range(60)])})
+    g.write_csv(b6 / "pnl" / "P1.csv")
+    ok.write_csv(b6 / "pnl" / "P2.csv")
+    for i in ("P1", "P2"):
+        pl.DataFrame({"year": [2021], "sharpe": [1.0]}).write_csv(b6 / "yearly-stats" / f"{i}.csv")
+    with pytest.raises(ValueError, match="G1"):
+        load_brain(tmp_path, sessions=WEEKDAYS, batches=("batch6",))
+    dropped: list[str] = []
+    with caplog.at_level("WARNING"):
+        got = load_brain(tmp_path, sessions=WEEKDAYS, batches=("batch6",), strict=False, dropped=dropped)
+    assert "G1" not in got and "P1" not in got and "P2" in got
+    assert sorted(dropped) == ["G1", "P1"]
+    assert sum("dropping P1" in r.message for r in caplog.records) == 1
+
+
 def test_default_workers_without_psutil_is_1(monkeypatch):
     monkeypatch.setitem(sys.modules, "psutil", None)  # import psutil -> ImportError
     assert calibrate.default_workers() == 1
 
 
 def test_conv_key_stable_and_distinct(tmp_path):
-    candidates = grid("full") + grid("batch2")
+    candidates = grid("full") + grid("batch2") + grid("brain-full")
     assert len({conv_key(c) for c in candidates}) == len(set(candidates))
     candidate = next(c for c in candidates if c.execution_price == "vwap" and c.universe_rule.stay_in_buffer > 0)
     path = tmp_path / "conventions.yaml"
     candidate.dump(path)
     assert conv_key(Conventions.load(path)) == conv_key(candidate)
+    brain_candidate = next(c for c in candidates if c.execution == "vwap" and c.universe_rule.buffer > 0)
+    brain_candidate = replace(brain_candidate, pasteurize_scope="operators")
+    brain_candidate.dump(path)
+    assert conv_key(Conventions.load(path)) == conv_key(brain_candidate)
+    assert conv_key(replace(Conventions(), pnl_lag=1)) == conv_key(Conventions())
 
 
 def _fake_task(i, conv, ids):
@@ -690,7 +836,7 @@ def test_run_grid_resume_skips_finished_pairs(tmp_path, fake_env, crash):
 
 def test_run_grid_retries_transient_failure_in_fresh_worker(tmp_path, fake_env, monkeypatch):
     monkeypatch.setenv("CALIB_TEST_MODE", "once")
-    convs, ids = grid("smoke"), ["A1"]
+    convs, ids = _four(), ["A1"]
     results, _ = calibrate.run_grid(convs, ids, tmp_path, {}, tmp_path, 1, checkpoint=tmp_path / "run.jsonl",
                                     task=_fake_task)  # real ProcessPoolExecutor
     assert [fits[0].pnl_corr for _, fits in results] == [pytest.approx(0.5 + i / 10) for i in range(4)]
@@ -702,7 +848,7 @@ def test_run_grid_retries_transient_failure_in_fresh_worker(tmp_path, fake_env, 
 
 def test_run_grid_two_failures_fail_the_run(tmp_path, fake_env, monkeypatch):
     monkeypatch.setenv("CALIB_TEST_MODE", "always")
-    convs, ids, made = grid("smoke"), ["A1"], []
+    convs, ids, made = _four(), ["A1"], []
     with pytest.raises(RuntimeError, match=r"#2 .*failed twice.*--resume"):
         calibrate.run_grid(convs, ids, tmp_path, {}, tmp_path, 2, checkpoint=tmp_path / "run.jsonl",
                            task=_fake_task, executor=_threads(made))
@@ -748,7 +894,20 @@ def test_fresh_run_preserves_distinct_checkpoints_at_the_same_timestamp(tmp_path
     assert archives == expected
 
 
-@pytest.mark.parametrize("changed", ["brain_pnl", "lake_feature", "calendar", "universe_meta", "legacy"])
+def test_checkpoint_reads_legacy_fits_and_resumes_matching_input_headers(tmp_path):
+    path = tmp_path / "2026-12-01-smoke.jsonl"
+    fit = F("A1")
+    fields = asdict(fit)
+    del fields["local_turnover"]
+    record = json.dumps({"key": "legacy", "id": fit.id, "fit": fields}) + "\n"
+    path.write_text(record, encoding="utf-8")
+    assert load_checkpoint(path) == {("legacy", "A1"): fit}
+    path.write_text('{"inputs":"matching-export"}\n' + record, encoding="utf-8")
+    assert calibrate.open_run_file(tmp_path, "smoke", resume=True, input_key="matching-export") == path
+    assert load_checkpoint(path) == {("legacy", "A1"): fit}
+
+
+@pytest.mark.parametrize("changed", ["brain_pnl", "lake_feature", "feature_meta", "calendar", "universe_meta", "legacy"])
 def test_run_file_resume_only_reuses_fits_for_current_inputs(tmp_path, synth, changed):
     root, calib, _ = synth
     run_dir = tmp_path / "reports"
@@ -765,6 +924,9 @@ def test_run_file_resume_only_reuses_fits_for_current_inputs(tmp_path, synth, ch
         pl.read_csv(pnl).with_columns(pl.col("pnl") * 2).write_csv(pnl)
     elif changed == "lake_feature":
         put_matrix(root, "assets", DAYS, [[1.0] * len(SECS)] * len(DAYS), SECS)
+    elif changed == "feature_meta":
+        meta = root / "features" / "sig" / "year=2021.meta.json"
+        meta.write_text('{"kind": "VECTOR"}', encoding="utf-8")
     elif changed == "calendar":
         write_calendar(root, DAYS[:-1])
     elif changed == "universe_meta":
@@ -784,7 +946,15 @@ def test_process_pools_use_spawn():
     with calibrate._spawn_pool(max_workers=1) as ex:
         assert ex._mp_context.get_start_method() == "spawn"
         assert ex.submit(os.getpid).result() != os.getpid()
+        assert ex.submit(conv_key, GRID_BASE).result() == conv_key(GRID_BASE)
     assert inspect.signature(calibrate.run_grid).parameters["executor"].default is calibrate._spawn_pool
     src = inspect.getsource(calibrate)
     assert src.count("ProcessPoolExecutor(") == 1  # only inside _spawn_pool (run's universe build uses it too)
     assert "_spawn_pool(max_workers=1)" in inspect.getsource(calibrate.run)
+
+
+def test_empty_brain_pnl_loads_as_an_empty_daily_series(synth):
+    _, calib, _ = synth
+    (calib / "pnl" / "A1.csv").write_text("date,pnl\n", encoding="utf-8")
+    out = load_brain(calib)["A1"].pnl
+    assert out.is_empty() and out.schema == {"date": pl.Date, "pnl": pl.Float64}

@@ -19,12 +19,20 @@ uv run alab [OPTIONS]
 | `--translate EXPR` | Print a local expression in BRAIN FASTEXPR |
 | `build check-vwap` | Check TOP3000 TAQ VWAP coverage, null-close rows and the rebuilt pv1 feature in the local mirror |
 | `sim calibrate --grid-size batch2 --local-only` | Compare batch-two simulator conventions and save the private report locally |
+| `sim calibrate --grid-size brain-full` | Compare the upstream VWAP execution, adjustment, and universe conventions |
 | `build universe --local-only` | Rebuild TOPN membership in the local mirror using the saved calibration rule |
 | `lake verify --local-report` | Audit the lake with read access and save the results locally |
 | `sim repair-report` | Print private local repair success rates after full simulator calibration passes |
 | `sim alpha101 --verify-repeats` | Run the full Alpha101 library twice after calibration acceptance and compare PnL hashes and runtime |
 | `sim repair-benchmark --capabilities PATH` | Compare repair policies on Alpha101 and save the held-out results locally |
+| `build fundamentals` | Normalize point-in-time Compustat fundamentals |
+| `build estimates` | Normalize point-in-time IBES estimates |
+| `build features --dataset fundamental6` | Write BRAIN-named Compustat MATRIX and VECTOR features |
+| `build features --dataset analyst4` | Write BRAIN-named IBES estimate features |
+| `build features --dataset model51` | Write BRAIN-named, calendar-window risk features against SPY |
 | `build features --dataset model51 --benchmark PATH` | Build rolling systematic risk features from local SPY returns |
+| `fields probes` | Generate level and change probes for built fields |
+| `fields score --batch NAME` | Score a private BRAIN export and update field statuses |
 
 ## Options
 

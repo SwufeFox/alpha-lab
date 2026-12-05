@@ -115,7 +115,7 @@ This project is under active development toward a full local WorldQuant BRAIN ex
 - [ ] **Backtest engine** — Local simulator and dashboard implemented. [PR #53 acceptance](https://github.com/dafu-zhu/alpha-lab/issues/54) tracks calibration and market-data verification.
 - [x] **WQ field translation** — Translate mapped fields and supply account-specific identifiers when needed
 - [ ] **More operators** — Jump decay and the two turnover-targeted operators need reference results for their calibration.
-- [ ] **More data fields** — The local model51 builder produces SPY-relative risk features. The [M3 plan](docs/superpowers/plans/2026-12-04-alphalab-m3.md) tracks BRAIN validation, point-in-time fundamentals and analyst estimates. Short interest, ETF holdings and option-derived fields require source validation.
+- [ ] **More data fields** — M3 builds Compustat fundamental6, IBES analyst4, and SPY-relative model51. Field recipes and probe statuses are in `configs/field_map.yaml`. Short interest, ETF holdings, and option-derived fields require source validation.
 
 ## Development
 

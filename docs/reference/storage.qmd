@@ -39,7 +39,9 @@ The lake audit ranks common stocks in `lake/alphalab/panel/equity_daily` by mean
 
 ## Systematic risk features
 
-`uv run alab build features --dataset model51 --benchmark spy_returns.parquet --years 2011-2025` uses adjusted SPY daily decimal returns in a local Parquet file with columns `date` (Date) and `returns` (numeric). It aligns stocks and SPY to the master calendar, requires a complete window of paired observations, and writes beta, correlation, systematic variance and residual variance for 30, 60, 90 and 360 sessions. The fields use daily sample variance and have local names such as `model51_beta_30d`. BRAIN field mappings require probe validation.
+`uv run alab build features --dataset model51` uses SPY from the lake and builds the BRAIN field IDs listed in `configs/field_map.yaml`. The 30-, 60-, 90-, and 360-day windows are calendar days. The field map records the recipe and probe validation status for each field.
+
+With `--benchmark spy_returns.parquet`, the same command uses adjusted SPY daily decimal returns from a local Parquet file with columns `date` (Date) and `returns` (numeric). This legacy dataset writes local IDs such as `model51_beta_30d`, uses the master calendar's trading sessions for window lengths, and requires a full window of paired observations.
 
 ## Design Decisions
 

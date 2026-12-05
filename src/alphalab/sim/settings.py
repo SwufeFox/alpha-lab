@@ -77,12 +77,17 @@ class Conventions:
     truncation_mode: str = "clip_rescale_iter"
     price_adjustment: str = "backadjusted"
     vwap_source: str = "rth"
+    execution: Literal["close", "vwap"] = "close"  # mark changes in today's target book from VWAP to close
     pasteurize_inputs: bool = True  # pasteurization ON also masks non-group inputs to the universe before the DSL
+    # where that mask applies (engine docstring step 3): "inputs" nulls each input row outside its row's members;
+    # "operators" (BRAIN, calibration batch 4 D02) leaves inputs unmasked, so time-series operators read the history
+    # from before a stock joined, and masks only what cross-sectional and group operators see, row by row
+    pasteurize_scope: str = "inputs"
     annualization: int = 250  # BRAIN (calibrated: sim/metrics.py)
     booksize: float = 20_000_000.0
     excluded_windows: tuple[tuple[str, str], ...] = (("2020-03-02", "2020-03-31"),)
     universe_rule: UniverseRule = field(default_factory=UniverseRule)
-    execution_price: Literal["close", "vwap"] = "close"
+    execution_price: Literal["close", "vwap"] = "close"  # legacy fill convention for the lagged book
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> Conventions:
@@ -94,6 +99,8 @@ class Conventions:
             u = dict(d["universe_rule"])
             if "eligible_subtypes" in u:
                 u["eligible_subtypes"] = frozenset(u["eligible_subtypes"])
+            if "size_buffers" in u:  # yaml has no tuples: [[size, buffer], ...]
+                u["size_buffers"] = tuple((int(k), float(b)) for k, b in u["size_buffers"])
             d["universe_rule"] = UniverseRule(**u)
         return cls(**d)
 
@@ -101,4 +108,5 @@ class Conventions:
         d = asdict(self)
         d["excluded_windows"] = [list(w) for w in self.excluded_windows]
         d["universe_rule"]["eligible_subtypes"] = sorted(self.universe_rule.eligible_subtypes)
+        d["universe_rule"]["size_buffers"] = [[int(k), float(b)] for k, b in self.universe_rule.size_buffers]
         Path(path).write_text(yaml.safe_dump(d, sort_keys=False), encoding="utf-8")

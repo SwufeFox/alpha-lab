@@ -104,6 +104,91 @@ def test_clip_before_neutralize_uses_decayed_signal(make):
     assert W(res, 1) == approx([25, -50, 25, 0])
 
 
+PRE = replace(CONV, truncation_mode="clip_once_pre_neutralize")
+
+
+def test_pre_neutralize_truncation_clips_once_then_rescales(make):
+    store = make({"sig": [[1, 1, 1, 7]] * 5 + [[5, N, N, N]]})
+    res = simulate("sig", S(truncation=0.4), store, PRE)
+    # scaled [10,10,10,70] -> clipped at 40 -> [10,10,10,40], Σ 70 -> rescaled to the book: the cap is not kept
+    assert W(res, 0) == approx([100 / 7, 100 / 7, 100 / 7, 400 / 7])
+    assert W(res, 5) == approx([100, 0, 0, 0])  # a lone name takes the whole book (BRAIN)
+
+
+def test_pre_neutralize_truncation_clips_before_market_neutralizing(make):
+    store = make({"sig": [[1, 2, 3, 10]] * 5 + [[2, N, 1, 1]]})
+    res = simulate("sig", S(truncation=0.4, neutralization="MARKET"), store, PRE)
+    # scaled [6.25,12.5,18.75,62.5] -> clipped [6.25,12.5,18.75,40] -> minus mean 19.375 ->
+    # [-13.125,-6.875,-0.625,20.625], Σ|.| 41.25 -> × 100/41.25
+    assert W(res, 0) == approx([-1312.5 / 41.25, -687.5 / 41.25, -62.5 / 41.25, 50.0])
+    assert W(res, 5) == approx([50, 0, -25, -25])  # a null stays unpositioned and out of the mean
+    assert res.weights.drop("date").sum_horizontal().to_list() == approx([0.0] * 6)
+
+
+def test_pre_neutralize_truncation_needs_decay_before_neutralize(make):
+    store = make({"sig": RAMP})
+    with pytest.raises(ValueError, match="decay_stage"):
+        simulate("sig", S(decay=2), store, replace(PRE, decay_stage="after_neutralize"))
+
+
+def test_vwap_execution_marks_todays_trades_to_close(make):
+    # weights [50,50] on day 0, [25,75] from day 1 on; returns 0, so only the execution term moves the PnL
+    store = make({"sig": [[1, 1, N, N]] + [[1, 3, N, N]] * 5, "close": [[10, 10, N, N]] * 6,
+                  "vwap": [[N] * 4] + [[8, 12.5, N, N]] * 5})
+    s = S()
+    assert simulate("sig", s, store, replace(CONV, pnl_lag=1)).pnl["pnl"].to_list() == approx([0.0] * 6)
+    res = simulate("sig", s, store, replace(CONV, pnl_lag=1, execution="vwap"))
+    # day 1 trades -25 of sec1 at 8 and +25 of sec2 at 12.5, marked to close 10: -25*(10/8-1) + 25*(10/12.5-1)
+    assert res.pnl["pnl"].to_list() == approx([0.0, -11.25, 0.0, 0.0, 0.0, 0.0])  # day 0: null vwap -> at close
+
+
+def test_vwap_execution_adds_to_held_pnl(make):
+    store = make({"sig": [[1, 1, N, N]] + [[1, 3, N, N]] * 5, "close": [[10, 10, N, N]] * 6,
+                  "vwap": [[N] * 4] + [[8, 12.5, N, N]] * 5, "returns": [[0.1, 0.0, N, N]] * 6})
+    res = simulate("sig", S(), store, replace(CONV, pnl_lag=1, execution="vwap"))
+    # day 1: held [50,50] earns 50*0.1 = 5, plus the -11.25 execution term; day 2: held [25,75] earns 2.5
+    assert res.pnl["pnl"].to_list()[:3] == approx([0.0, 5 - 11.25, 2.5])
+
+
+def test_target_day_vwap_extension_earns_held_return_only(make):
+    store = make({"sig": ALT, "close": [[10, 9, N, N]] * 6, "vwap": [[10, 9, N, N]] * 6,
+                  "_vwap_all": [[10, 10, N, N]] * 6, "returns": [[0.02, 0.01, N, N]] * 6})
+    conv = replace(CONV, execution="vwap", vwap_source="all")
+    s = S(startDate=D[1].isoformat(), endDate=D[2].isoformat())
+    result = simulate("sig", s, store, conv)
+    # Held returns on D[1:4] are $0.50, $1.50, $0.50. Sec2 trades +$100 and -$100 at VWAP 10 with close 9.
+    assert result.pnl["pnl"].to_list() == approx([0.50 - 10, 1.50 + 10])
+    assert result.pnl_extended["pnl"].to_list() == approx([0.50 - 10, 1.50 + 10, 0.50])
+    assert result.traded.to_list() == approx([100, 100])
+
+
+def test_vwap_execution_modes_cannot_both_be_enabled(make):
+    store = make({"sig": ALT})
+    with pytest.raises(ValueError, match="execution and execution_price cannot both be 'vwap'"):
+        simulate("sig", S(), store, replace(CONV, execution="vwap", execution_price="vwap"))
+
+
+def test_vwap_execution_needs_pnl_lag_1(make):
+    store = make({"sig": RAMP})
+    with pytest.raises(ValueError, match="execution"):
+        simulate("sig", S(), store, replace(CONV, pnl_lag=0, execution="vwap"))
+
+
+def test_unknown_field_raises_before_scalar_broadcast(make):
+    store = make({"close": [[1, 2, 3, 4]] * 6})
+    with pytest.raises(AlphaParseError, match="Unknown variable: operating_income"):
+        simulate("rank(operating_income / close)", S(), store, CONV)
+    with pytest.raises(AlphaParseError, match="Unknown variable: assets"):
+        simulate("rank(assets)", S(), store, CONV)
+
+
+def test_constant_expression_weights_every_member(make):
+    store = make({"close": [[1, N, 3, 4]] * 6}, universe={"top3000": [(d, s) for d in D for s in (1, 2, 3)]})
+    res = simulate("1", S(), store, CONV)
+    assert res.weights.columns == ["date", "1", "2", "3"]  # window columns are the universe's
+    assert W(res, 0) == approx([100 / 3] * 3)  # every member gets the constant, also sec 2 with no close
+
+
 def test_truncation_unreachable_cap_stays_clipped(make):
     # 4 names < 1/0.1: cap 10 can never sum to 100 -> stop after 50 iterations, leave clipped (Σ|w| = 40 < book)
     store = make({"sig": [[1, 2, 3, 4]] * 6})
@@ -168,7 +253,18 @@ def test_pnl_lag(make):
     assert lag0.pnl["pnl"].to_list() == approx([-0.5, 1.5, -0.5, 0.5, -0.5, 1.5])  # w_t · r_t, null r = 0
     lag1 = simulate("sig", S(), store, CONV)
     assert lag1.pnl["pnl"].to_list() == approx([0.0, -0.5, 1.5, 0.5, 1.5, -0.5])  # w_{t-1} · r_t
-    assert lag1.traded.to_list() == approx([100.0] * 6)
+    assert lag1.traded.to_list() == approx([100.0] * 6)  # turnover is on target dates
+    assert lag0.traded.to_list() == approx([100.0] * 6)
+
+
+def test_target_day_vwap_turnover_counts_initial_held_book_after_warmup(make):
+    store = make({"sig": [[1, 1, 1, 1]] * 6, "close": [[10] * 4] * 6, "vwap": [[10] * 4] * 6})
+    conv = replace(CONV, execution="vwap")
+    whole = simulate("sig", S(), store, conv)
+    assert whole.traded.to_list() == approx([0, 100, 0, 0, 0, 0])
+    res = simulate("sig", S(startDate="2021-01-06"), store, conv)
+    assert res.dates == D[2:]
+    assert res.traded.to_list() == approx([100, 0, 0, 0])
 
 
 def test_turnover_charges_initial_build_after_warmup(make):
@@ -276,6 +372,42 @@ def test_pasteurize_inputs_never_masks_group_fields(make):
     assert W(simulate("ts_delay(sector, 1)", S(), store, CONV), 1) == approx([50 / 3, 50 / 3, 100 / 3, 100 / 3])
 
 
+OPS = replace(CONV, pasteurize_scope="operators")
+
+
+def test_pasteurize_operators_ts_ops_read_unmasked_history(make):
+    uni = {"top3000": [(d, s) for d in D for s in (1, 2, 3)] + [(d, 4) for d in D[1:]]}  # sec4 joins on day 1
+    store = make({"sig": [[1, 1, 1, 1]] * 6}, universe=uni)
+    # BRAIN (calibration batch 4, D02): a time-series operator reads the history from before the stock joined
+    assert W(simulate("ts_delay(sig, 1)", S(), store, OPS), 1) == approx([25] * 4)
+    assert W(simulate("ts_delay(sig, 1)", S(), store, CONV), 1) == approx([100 / 3] * 3 + [0])
+
+
+def test_pasteurize_operators_rank_masks_each_row_to_its_members(make):
+    uni = {"top3000": [(d, s) for d in D for s in (1, 3, 4)] + [(D[5], 2)]}  # sec2 joins on the last day
+    store = make({"sig": [[1, 2, 3, 4]] * 6}, universe=uni)
+    for expr in ("rank(sig)", "ops.rank(x=sig)"):
+        assert W(simulate(expr, S(), store, OPS), 0) == approx([0, 0, 100 / 3, 200 / 3])  # rank over (1, 3, 4)
+    d02 = "if_else(abs(ts_delay(rank(sig), 1) - rank(ts_delay(sig, 1))) > 0.0000001, 1, 0)"
+    # last day: yesterday's rank was among (1, 3, 4); today's rank of yesterday's values is among (1, 2, 3, 4)
+    assert W(simulate(d02, S(), store, OPS), 5) == approx([0, 0, 100, 0])  # sec3: 0.5 vs 2/3
+    assert W(simulate(d02, S(), store, CONV), 5) == approx([0, 0, 0, 0])  # masked inputs: one set both times
+
+
+def test_pasteurize_operators_group_ops_mask_each_row(make):
+    uni = {"top3000": [(d, s) for d in D for s in (1, 3, 4)] + [(D[5], 2)]}
+    store = make({"sig": [[1, 2, 3, 4]] * 6, "sector": [[10, 10, 10, 10]] * 6}, universe=uni,
+                 dtypes={"sector": pl.Int64})
+    for conv in (CONV, OPS):  # group_rank within the sector over the members (1, 3, 4) only
+        assert W(simulate("group_rank(sig, sector)", S(), store, conv), 0) == approx([0, 0, 100 / 3, 200 / 3])
+
+
+def test_pasteurize_scope_validated(make):
+    store = make({"sig": [[1, 2, 3, 4]] * 6})
+    with pytest.raises(ValueError, match="pasteurize_scope"):
+        simulate("sig", S(), store, replace(CONV, pasteurize_scope="everything"))
+
+
 def test_universe_override_applies_without_pasteurization(make):
     store = make({"sig": [[1, 2, 3, 4]] * 6}, universe={"top1000": [(d, s) for d in D for s in (1, 2)]})
     s_off = S(neutralization="MARKET", pasteurization="OFF")
@@ -347,7 +479,7 @@ def test_nan_day_zero_weight(make):
     assert W(res, 1) == approx([25] * 4)
     assert W(res, 2) == approx([0, 100 / 3, 100 / 3, 100 / 3])
     assert W(res, 3) == approx([25] * 4)
-    assert res.traded.to_list() == approx([100, 0, 50, 50, 0, 0])  # entry, exit (25 + 3*25/3), re-entry
+    assert res.traded.to_list() == approx([100, 0, 50, 50, 0, 0])  # entry, exit, re-entry
 
 
 def test_inf_treated_as_nan(make):

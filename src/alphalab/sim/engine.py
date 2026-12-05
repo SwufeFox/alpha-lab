@@ -7,10 +7,11 @@ Steps 4-12 run as numpy operations on the aligned sessions × sec_id matrix (the
     as in BRAIN); ``vwap`` is read from ``_vwap_all`` when ``conv.vwap_source == "all"``.
  2. Shift every input by ``settings.delay`` sessions (rows). The neutralization group field is an input too and is
     shifted; the universe mask is not (membership on a session is already point-in-time for that session).
- 3. Evaluate ``prepare(expr)`` with the DSL. With pasteurization ON and ``conv.pasteurize_inputs``, every
-    non-group input (not in ``GROUP_INPUTS``) is first nulled outside the universe mask of its (shifted) row, so
-    cross-sectional operators see only members; group fields are never masked. This input mask is the only thing
-    ``settings.pasteurization`` controls. Scalar numeric and boolean results broadcast to universe members.
+ 3. Evaluate ``prepare(expr)`` with the DSL. VECTOR fields contain a list per cell and may appear only as the whole
+    first positional argument of ``vec_avg`` or ``vec_sum``. With pasteurization ON and ``conv.pasteurize_inputs``,
+    scope "inputs" nulls non-group inputs outside the row's members after the shift. Scope "operators" leaves
+    inputs intact so time-series operators can read pre-entry history, while ``MASKED_OPERATORS`` receive values
+    only for members on each row. Scalar numeric and boolean results broadcast to universe members.
  4. +-inf -> null.
  5. Universe mask, always applied: null outside ``universe_override`` or else ``settings.universe``, so positions
     exist only in universe members (also with pasteurization OFF and in sub-universe runs). A file-backed universe
@@ -21,25 +22,26 @@ Steps 4-12 run as numpy operations on the aligned sessions × sec_id matrix (the
     weights, which are then scaled again).
  7. Neutralize: MARKET subtracts the row mean of non-null values; SECTOR/INDUSTRY/SUBINDUSTRY subtract the group
     mean using the group field (a null group code -> null); NONE does nothing.
-    The opt-in ``clip_before_neutralize`` candidate first scales the raw signal to the gross book and clips it
-    once (after any before-neutralization decay), preserving nulls. Later decay stages retain their usual order.
+    Both early truncation modes scale and clip before neutralization, preserving nulls. ``clip_once_pre_neutralize``
+    requires ``decay_stage == "before_neutralize"``. ``clip_before_neutralize`` supports all decay stages.
  8. Scale each row to sum|w| = booksize; an all-null or all-zero row gets weights 0. Null -> weight 0 from here
     on (nanHandling OFF).
  9. Truncate at cap = truncation × booksize (truncation <= 0: off). "clip_rescale_iter" clips and rescales to
     booksize until max|w| <= cap + 1e-9, at most 50 times; when the cap cannot be met (fewer than 1/truncation
     names) the row is left clipped (max|w| <= cap) with sum|w| < booksize. "clip_once" clips without rescaling.
-    ``clip_before_neutralize`` skips this later clip. Neutralization and book scaling can lift weights above cap.
+    Both early truncation modes skip this later clip. Neutralization and book scaling can lift weights above cap.
 10. pnl_t = sum_i w_{t-pnl_lag,i} · returns_{t,i}, ``returns`` unshifted and unadjusted, null and +-inf returns -> 0.
-    This is the default close execution. The opt-in VWAP candidate uses ``w[t-lag-1]`` for the reported
-    close-to-close total return and ``w[t-lag] - w[t-lag-1]`` for the trade at the current session's raw VWAP.
-    Trade dollars at fill earn ``raw_close / raw_vwap - 1`` through that session's close. If either price is
-    missing or invalid, the trade is treated as a close fill with zero intraday PnL, preserving reported
-    PnL on incoming holdings, including return-only delisting rows. A wholly unavailable VWAP feed raises.
-11. traded_t = sum|w_t - w_{t-1}|, with the first in-window portfolio built from zero after warm-up.
+    ``execution == "vwap"`` requires ``pnl_lag == 1`` and adds the mark-to-close PnL on today's target changes,
+    ``(w_t - w_{t-1}) · (raw_close_t / raw_vwap_t - 1)``. A null or non-finite ratio contributes zero.
+    ``execution_price == "vwap"`` uses ``w[t-lag-1]`` for the total return and ``w[t-lag] - w[t-lag-1]`` for the
+    trade at the current session's raw VWAP. Invalid prices contribute zero intraday PnL on that name, retaining
+    the total return on incoming holdings, including return-only delisting rows. An unusable price feed raises.
+11. Turnover is the dollar change in targets, starting flat at startDate. Under ``execution == "vwap"`` it is the
+    dollar change in the held book (targets lagged one session), also starting flat at startDate.
 12. Trim to [startDate, endDate] and drop ``conv.excluded_windows`` (inclusive): rows removed, PnL not carried.
 13. ``pnl_extended`` = ``pnl`` plus the first calendar session after endDate (BRAIN's overall IS stats include
-    it), unless that session is excluded or the calendar ends at endDate. The same PnL formula applies there.
-    For ``pnl_lag = 0`` it uses the session's own weights from a second pass of steps 1-9 through it.
+    it), unless that session is excluded or the calendar ends at endDate. It includes the VWAP fill term only
+    for ``execution_price == "vwap"``. With ``pnl_lag == 0`` the next session uses targets from a second pass.
     Inputs for the in-window rows are still loaded through endDate only; back-adjustment is anchored at the
     store's last calendar session (``FeatureStore`` docstring), not at the window end, so every in-window row is
     exactly what it was and the same whatever endDate is.
@@ -53,13 +55,14 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from functools import lru_cache
+from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
 
 from alphalab.dsl import Alpha, Scalar, operators
 from alphalab.dsl.parser import _evaluate
-from alphalab.sim.expr import prepare, referenced_fields
+from alphalab.sim.expr import prepare, variable_names, vector_misuse
 from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
 
@@ -71,8 +74,34 @@ GROUP_FIELDS = {"SECTOR": "sector", "INDUSTRY": "industry", "SUBINDUSTRY": "subi
 GROUP_INPUTS = frozenset({"sector", "industry", "subindustry", "exchange", "market", "country", "currency"})
 NEUTRALIZATIONS = ("NONE", "MARKET", *GROUP_FIELDS)
 DECAY_STAGES = ("before_neutralize", "after_neutralize", "after_scale")
-TRUNCATION_MODES = ("clip_rescale_iter", "clip_once", "clip_before_neutralize")
+TRUNCATION_MODES = ("clip_rescale_iter", "clip_once", "clip_before_neutralize", "clip_once_pre_neutralize")
 VWAP_SOURCES = ("rth", "all")
+EXECUTIONS = ("close", "vwap")
+PASTEURIZE_SCOPES = ("inputs", "operators")
+# operators whose first argument is masked to each row's universe members under pasteurize_scope "operators"
+MASKED_OPERATORS = frozenset({
+    "rank", "zscore", "scale", "normalize", "quantile", "winsorize", "bucket",
+    "group_neutralize", "group_zscore", "group_scale", "group_rank", "group_mean", "group_backfill",
+})
+
+
+def _member_ops(member: pl.DataFrame) -> SimpleNamespace:
+    """The DSL operator namespace with ``MASKED_OPERATORS`` seeing only each row's universe members.
+
+    Built once per evaluation with stable function objects: the DSL evaluator registers the namespace's callables
+    (``dir(ops)``) to know which calls take DataFrames.
+    """
+
+    def masked(f):
+        def g(x, *args, **kwargs):
+            if isinstance(x, pl.DataFrame) and x.height == member.height:
+                x = _mask(x, member)
+            return f(x, *args, **kwargs)
+
+        return g
+
+    ns = {n: getattr(operators, n) for n in dir(operators) if not n.startswith("_")}
+    return SimpleNamespace(**{n: masked(f) if n in MASKED_OPERATORS else f for n, f in ns.items()})
 
 
 @dataclass(frozen=True, eq=False)
@@ -109,7 +138,9 @@ def _validate(s: SimSettings, c: Conventions) -> None:
         ("decay_stage", c.decay_stage, DECAY_STAGES),
         ("truncation_mode", c.truncation_mode, TRUNCATION_MODES),
         ("vwap_source", c.vwap_source, VWAP_SOURCES),
-        ("execution_price", c.execution_price, ("close", "vwap")),
+        ("execution", c.execution, EXECUTIONS),
+        ("execution_price", c.execution_price, EXECUTIONS),
+        ("pasteurize_scope", c.pasteurize_scope, PASTEURIZE_SCOPES),
         ("region", s.region, ("USA",)),
     ]:
         if val not in ok:
@@ -118,6 +149,12 @@ def _validate(s: SimSettings, c: Conventions) -> None:
         raise NotImplementedError(f"nanHandling {s.nanHandling!r} is not implemented (OFF only)")
     if min(s.delay, s.decay, c.pnl_lag) < 0:
         raise ValueError("delay, decay and pnl_lag must be >= 0")
+    if c.execution == c.execution_price == "vwap":
+        raise ValueError("invalid conventions: execution and execution_price cannot both be 'vwap'")
+    if c.execution == "vwap" and c.pnl_lag != 1:
+        raise ValueError("execution 'vwap' needs pnl_lag 1 (a row's weights are traded on that row's session)")
+    if c.truncation_mode == "clip_once_pre_neutralize" and c.decay_stage != "before_neutralize":
+        raise ValueError("truncation_mode 'clip_once_pre_neutralize' needs decay_stage 'before_neutralize'")
 
 
 def _shift(df: pl.DataFrame, n: int) -> pl.DataFrame:
@@ -127,7 +164,8 @@ def _shift(df: pl.DataFrame, n: int) -> pl.DataFrame:
 def _mask(df: pl.DataFrame, member: pl.DataFrame) -> pl.DataFrame:
     """Null ``df`` (out of place) where the aligned Boolean ``member`` frame is False."""
     dates, *values = df.get_columns()
-    null = pl.Series([None])
+    dtype = values[0].dtype if values else None
+    null = pl.Series([None], dtype=dtype if isinstance(dtype, pl.List) else None)
     return pl.DataFrame([dates, *(v.zip_with(m, null) for v, m in zip(values, member.get_columns()[1:], strict=True))])
 
 
@@ -220,23 +258,34 @@ def _signal(
     rows, delay = len(store.sessions(lo, hi)), settings.delay
     cols = store.columns(lo, hi)
     member = store.universe(universe, lo, hi, rule=conv.universe_rule)
-    mask_inputs = settings.pasteurization == "ON" and conv.pasteurize_inputs
+    pasteurize = settings.pasteurization == "ON" and conv.pasteurize_inputs
+    mask_inputs = pasteurize and conv.pasteurize_scope == "inputs"
+    ops = _member_ops(member) if pasteurize and conv.pasteurize_scope == "operators" else operators
+
+    known = store.fields()
+    if "_vwap_all" in known:
+        known.add("vwap")
+    reads = variable_names(expr)
+    sources = {name: "_vwap_all" if name == "vwap" and conv.vwap_source == "all" else name
+               for name in sorted(reads & known)}
+    vectors = {name for name, src in sources.items() if store.kind(src) == "VECTOR"}
+    if vectors and (bad := vector_misuse(expr, vectors)) is not None:
+        raise ValueError(f"VECTOR field {bad} must be wrapped in vec_avg or vec_sum")
 
     def field(name: str) -> pl.DataFrame:
-        src = "_vwap_all" if name == "vwap" and conv.vwap_source == "all" else name
+        src = sources[name]
         masked = mask_inputs and name not in GROUP_INPUTS
 
         def load() -> pl.DataFrame:
-            df = _shift(store.load(src, lo, hi, adjust=conv.price_adjustment), delay)
+            raw = (store.load_vector(src, lo, hi) if name in vectors
+                   else store.load(src, lo, hi, adjust=conv.price_adjustment))
+            df = _shift(raw, delay)
             return _mask(df, member) if masked else df
 
         if inspect_output is not None or (not delay and not masked):
             return load()
         key = (src, lo, hi, conv.price_adjustment, delay, universe if masked else None)
         return store._inputs.lookup(key, load)
-
-    source = prepare(expr)
-    inputs = {f: field(f) for f in sorted(referenced_fields(expr, store.fields()))}
 
     def observe_assignment(name: str, value: object) -> None:
         frame = value.data if isinstance(value, Alpha) else value
@@ -249,7 +298,7 @@ def _signal(
         return member.select("date", *(pl.when(pl.col(c)).then(scalar).alias(c) for c in cols))
 
     out = _evaluate(
-        source, inputs, ops=operators, broadcast_scalar=broadcast,
+        prepare(expr), {name: field(name) for name in sources}, ops=ops, broadcast_scalar=broadcast,
         inspect_assignment=observe_assignment if inspect_output is not None else None,
     ).data
     if out.height != rows or out.columns[1:] != cols:
@@ -273,10 +322,12 @@ def _position_targets(
     if stage == "before_neutralize":
         a = _decay(a, n)
     cap = settings.truncation * book
-    early_clip = conv.truncation_mode == "clip_before_neutralize"
-    if early_clip and cap > 0:
+    mode = conv.truncation_mode
+    early_clip = mode in ("clip_before_neutralize", "clip_once_pre_neutralize")
+    if mode == "clip_once_pre_neutralize" or (early_clip and cap > 0):
         a = _scale(a, book)
-        np.clip(a, -cap, cap, out=a)
+        if cap > 0:
+            np.clip(a, -cap, cap, out=a)
     if neut != "NONE":
         group = GROUP_FIELDS.get(neut)
         a = _neutralize(a, _matrix(_shift(store.load(group, lo, hi), delay), cols) if group else None)
@@ -351,7 +402,7 @@ def _simulate_variants(
 
     @lru_cache(maxsize=2)
     def targets(c: Conventions, lo: date, hi: date) -> tuple[list[str], np.ndarray]:
-        if shared_late and c.truncation_mode != "clip_before_neutralize":
+        if shared_late and c.truncation_mode in ("clip_once", "clip_rescale_iter"):
             cols, w, max_abs = scaled_late(replace(c, truncation_mode="clip_once"), lo, hi)
             cap = settings.truncation * c.booksize
             limit = cap if c.truncation_mode == "clip_once" else cap + CAP_TOL
@@ -360,7 +411,7 @@ def _simulate_variants(
         return cols, _position_targets(a, settings, store, c, lo, hi, cols)
 
     def weights(c: Conventions, lo: date, hi: date) -> tuple[list[str], np.ndarray]:
-        return targets(replace(c, execution_price="close", pnl_lag=0), lo, hi)
+        return targets(replace(c, execution="close", execution_price="close", pnl_lag=0), lo, hi)
 
     for c in conventions:
         yield _simulate(settings, store, c, True, weights)
@@ -386,11 +437,13 @@ def _simulate(
     ret = _finite_or_zero(store._raw_numeric("returns", lo, next_end, cols).copy(order="C"))
     held = w[:max(0, len(w) - lag)]
     pnl = np.zeros(len(w))
-    vwap_execution = conv.execution_price == "vwap"
-    if vwap_execution:
+    lagged_vwap = conv.execution_price == "vwap"
+    target_vwap = conv.execution == "vwap"
+    if lagged_vwap or target_vwap:
         vwap_field = "_vwap_all" if conv.vwap_source == "all" else "vwap"
         close = store._raw_numeric("close", lo, end)
         vwap = store._raw_numeric(vwap_field, lo, end)
+    if lagged_vwap:
         if not (np.isfinite(close) & (close > 0)).any():
             raise ValueError("VWAP execution requires positive finite 'close' data in the simulation window")
         if not (np.isfinite(vwap) & (vwap > 0)).any():
@@ -399,11 +452,31 @@ def _simulate(
             pnl[lag:lag + 1] = _vwap_pnl(np.zeros_like(held[:1]), held[:1], ret[lag:lag + 1],
                                          close[lag:lag + 1], vwap[lag:lag + 1])
             pnl[lag + 1:] = _vwap_pnl(held[:-1], held[1:], ret[lag + 1:len(sess)], close[lag + 1:], vwap[lag + 1:])
-        del close, vwap
     elif len(held):
         np.einsum("ij,ij->i", held, ret[lag:len(sess)], out=pnl[lag:])
-    changes = np.diff(w[warmup:], axis=0, prepend=0.0)
-    traded = np.abs(changes, out=changes).sum(axis=1)
+
+    changes = w[warmup:].copy()
+    changes[1:] -= w[warmup:-1]
+    if target_vwap and warmup:
+        changes[0] -= w[warmup - 1]
+
+    if target_vwap:
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            fill = np.divide(close[warmup:], vwap[warmup:])
+        fill -= 1.0
+        _finite_or_zero(fill)
+        pnl[warmup:] += np.einsum("ij,ij->i", changes, fill)
+        del fill
+        # The held book starts flat and moves one session after the target changes used for PnL.
+        traded = np.empty(len(changes))
+        traded[0] = np.abs(w[warmup - 1]).sum() if warmup else 0.0
+        earlier = changes[:-1]
+        traded[1:] = np.abs(earlier, out=earlier).sum(axis=1)
+        del earlier
+    else:
+        traded = np.abs(changes, out=changes).sum(axis=1)
+    if lagged_vwap or target_vwap:
+        del close, vwap
     del changes
 
     keep = _kept(sess, start, conv.excluded_windows)
@@ -418,7 +491,7 @@ def _simulate(
             target = w[len(w) - lag : len(w) - lag + 1] if lag <= len(w) else np.zeros((1, len(cols)))
         extra_ret = (ret[-1:] if cols_n == cols else
                      _finite_or_zero(store._raw_numeric("returns", lo, next_end, cols_n, last_row=True).copy(order="C")))
-        if vwap_execution:
+        if lagged_vwap:
             old = held[-1:] if len(held) else np.zeros((1, len(cols)))
             if cols_n != cols:
                 by_col = dict(zip(cols, old[0], strict=True))

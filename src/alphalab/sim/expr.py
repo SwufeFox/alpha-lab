@@ -41,7 +41,7 @@ def _tree(expr: str) -> ast.Module:
 
 class _FieldReads(ast.NodeVisitor):
     def __init__(self) -> None:
-        self.names: set[str] = set()
+        self.nodes: list[ast.Name] = []
         self.locals: set[str] = set()
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -52,7 +52,7 @@ class _FieldReads(ast.NodeVisitor):
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load) and node.id not in self.locals:
-            self.names.add(node.id)
+            self.nodes.append(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         if not isinstance(node.func, ast.Name):
@@ -66,10 +66,9 @@ class _FieldReads(ast.NodeVisitor):
 
 def referenced_fields(expr: str, known: set[str]) -> set[str]:
     """Field inputs read before any local binding, including VWAP supplied by the all-session feed."""
-    reads = _FieldReads()
-    reads.visit(_tree(expr))
-    inputs = reads.names & known
-    if "vwap" in reads.names and "_vwap_all" in known:
+    names = variable_names(expr)
+    inputs = names & known
+    if "vwap" in names and "_vwap_all" in known:
         inputs.add("vwap")
     return inputs
 
@@ -141,6 +140,13 @@ def _check_missing_expression(expr: str, fields: set[str]) -> None:
         raise AlphaParseError("Expression did not return Alpha/DataFrame")
 
 
+def variable_names(expr: str) -> set[str]:
+    """Names read before any local binding, excluding function names in call position."""
+    reads = _FieldReads()
+    reads.visit(_tree(expr))
+    return {n.id for n in reads.nodes}
+
+
 def unsupported_operators(expr: str, allowed: set[str]) -> list[str]:
     """Called names, as written, that are neither in ``allowed`` nor map into it via ``BRAIN_TO_LOCAL``.
 
@@ -151,3 +157,27 @@ def unsupported_operators(expr: str, allowed: set[str]) -> list[str]:
         if name not in allowed and BRAIN_TO_LOCAL.get(name) not in allowed and name not in out:
             out.append(name)
     return out
+
+
+VECTOR_OPERATORS = frozenset({"vec_avg", "vec_sum"})
+
+
+def vector_misuse(expr: str, vector_fields: set[str]) -> str | None:
+    """The first VECTOR field read anywhere but as the whole first positional argument of ``vec_avg`` / ``vec_sum``
+    (in source order), else None."""
+    if not vector_fields:
+        return None
+    tree = _tree(expr)
+    reads = _FieldReads()
+    reads.visit(tree)
+    allowed = set()
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call) or not n.args:
+            continue
+        func = n.func
+        if isinstance(func, ast.Name) and func.id in VECTOR_OPERATORS:
+            allowed.add(n.args[0])
+        elif (isinstance(func, ast.Attribute) and func.attr in VECTOR_OPERATORS
+              and isinstance(func.value, ast.Name) and func.value.id == "ops"):
+            allowed.add(n.args[0])
+    return next((n.id for n in reads.nodes if n.id in vector_fields and n not in allowed), None)

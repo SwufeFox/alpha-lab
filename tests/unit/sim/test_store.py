@@ -1,3 +1,4 @@
+import json
 from datetime import date
 from itertools import combinations_with_replacement, product
 
@@ -292,6 +293,16 @@ def test_universe_rule_checked_for_every_partition_even_after_unchecked_read(roo
     assert store.universe("TOP1000", changed_day, changed_day, rule=changed_rule)["1"].to_list() == [True]
     other_day = next(day for day in D if day.year != changed_day.year)
     assert store.universe("TOP1000", other_day, other_day, rule=UniverseRule())["1"].to_list() == [True]
+
+
+def test_universe_meta_without_buffer_counts_as_zero(root):
+    meta = root / "universe" / "top1000" / "year=2021.meta.json"
+    d = json.loads(meta.read_text())
+    d["rule"].pop("buffer", None)
+    meta.write_text(json.dumps(d))
+    assert FeatureStore(root).universe("TOP1000", D[0], D[3], rule=UniverseRule())["1"].to_list() == [True] * 4
+    with pytest.raises(ValueError, match="buffer"):
+        FeatureStore(root).universe("TOP1000", D[0], D[3], rule=UniverseRule(buffer=0.1))
 
 
 def test_universe_file_without_meta_fails_the_rule_check(root):

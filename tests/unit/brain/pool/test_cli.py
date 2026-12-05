@@ -14,7 +14,7 @@ from alphalab.brain.repair.journal import RepairJournal
 from alphalab.brain.repair.report import disagreements
 from alphalab.sim.alpha101 import load_library
 from alphalab.sim.metrics import Metrics
-from alphalab.sim.settings import SimSettings
+from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
 from tests.unit.sim.conftest import put_matrix, put_universe, write_calendar
 
@@ -173,7 +173,7 @@ def test_add_invalid_expression_or_simulation_settings(tmp_path, monkeypatch, ca
     days = [date(2023, 12, 29), date(2024, 1, 2)]
     write_calendar(root, days)
     put_matrix(root, "close", days, [[1.0], [2.0]], (1,))
-    put_universe(root, "TOP3000", [(day, 1) for day in days])
+    put_universe(root, "TOP3000", [(day, 1) for day in days], rule=Conventions.load().universe_rule)
     monkeypatch.setattr(FeatureStore, "from_env", lambda: FeatureStore(root))
     cases = [
         ("rank((", "{}", "Invalid expression syntax"),
@@ -202,8 +202,9 @@ def test_calibration_alpha_pool_lifecycle_without_s3(tmp_path, monkeypatch, caps
                          "vwap": np.full_like(ranks, 100.0), "returns": returns}.items():
         put_matrix(root, field, dates, array.tolist(), ids)
     members = [(day, sid) for day in dates for sid in ids]
+    rule = Conventions.load().universe_rule
     for universe in ("TOP3000", "TOP1000", "TOP500"):
-        put_universe(root, universe, members)
+        put_universe(root, universe, members, rule=rule)
     expr = load_library()["A005"]
     assert run(monkeypatch, "add", "--expr", expr, "--rationale", "Calibration acceptance fixture") == 0
     out = capsys.readouterr().out
