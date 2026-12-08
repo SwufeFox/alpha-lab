@@ -40,11 +40,11 @@ Steps 4-12 run as numpy operations on the aligned sessions × sec_id matrix (the
     dollar change in the held book (targets lagged one session), also starting flat at startDate.
 12. Trim to [startDate, endDate] and drop ``conv.excluded_windows`` (inclusive): rows removed, PnL not carried.
 13. ``pnl_extended`` = ``pnl`` plus the first calendar session after endDate (BRAIN's overall IS stats include
-    it), unless that session is excluded or the calendar ends at endDate. It includes the VWAP fill term only
-    for ``execution_price == "vwap"``. With ``pnl_lag == 0`` the next session uses targets from a second pass.
-    Inputs for the in-window rows are still loaded through endDate only; back-adjustment is anchored at the
-    store's last calendar session (``FeatureStore`` docstring), not at the window end, so every in-window row is
-    exactly what it was and the same whatever endDate is.
+    it), unless that session is excluded, the calendar ends at endDate, or the session is after ``read_until``.
+    It includes the VWAP fill term only for ``execution_price == "vwap"``. With ``pnl_lag == 0`` the next session
+    uses targets from a second pass.
+    In-window inputs are loaded through endDate. Back-adjustment uses the store's last calendar session as its
+    anchor, limited by ``read_until`` when supplied, so varying endDate alone leaves in-window levels unchanged.
 
 unitHandling is not checked (warn-only in the spec); nanHandling ON is not implemented.
 """
@@ -275,7 +275,7 @@ def _signal(
     reads = variable_names(expr)
     sources = {name: "_vwap_all" if name == "vwap" and conv.vwap_source == "all" else name
                for name in sorted(reads & known)}
-    vectors = {name for name, src in sources.items() if store.kind(src) == "VECTOR"}
+    vectors = {name for name, src in sources.items() if store.kind(src, lo, hi) == "VECTOR"}
     if vectors and (bad := vector_misuse(expr, vectors)) is not None:
         raise ValueError(f"VECTOR field {bad} must be wrapped in vec_avg or vec_sum")
 
@@ -353,6 +353,7 @@ def simulate(
     store: FeatureStore,
     conv: Conventions | None = None,
     universe_override: str | None = None,
+    read_until: date | None = None,
     *,
     inspect_output: Callable[[str, pl.DataFrame, pl.DataFrame], None] | None = None,
     include_next_session: bool = True,
@@ -363,15 +364,22 @@ def simulate(
     ``settings.universe`` for both universe masks (sub-universe runs).
     ``inspect_output`` can sample aligned DSL assignments and the final output before portfolio processing.
     Set ``include_next_session`` to false when the local returns end with the requested window.
+    Set ``read_until`` to cap preview and back-adjustment reads at that date. EndDate must be on or before it.
     """
     conv = Conventions.load() if conv is None else conv
+    if read_until is not None:
+        end = date.fromisoformat(settings.endDate)
+        if end > read_until:
+            raise ValueError(f"endDate {end} is after read_until {read_until}")
+        if conv.price_adjustment == "backadjusted":
+            store = store.as_of(read_until)
     universe = universe_override or settings.universe
 
     def weights(c: Conventions, lo: date, hi: date) -> tuple[list[str], np.ndarray]:
         cols, signal = _signal(expr, settings, store, c, universe, lo, hi, inspect_output)
         return cols, _position_targets(signal, settings, store, c, lo, hi, cols)
 
-    sim = _simulate(settings, store, conv, include_next_session, weights)
+    sim = _simulate(settings, store, conv, include_next_session, weights, read_until=read_until)
     kept = sim.targets[sim.keep]
     days = pl.Series("date", sim.dates)
     return SimResult(
@@ -427,6 +435,7 @@ def _simulate_variants(
 def _simulate(
     settings: SimSettings, store: FeatureStore, conv: Conventions, include_next_session: bool,
     weights: Callable[[Conventions, date, date], tuple[list[str], np.ndarray]],
+    *, read_until: date | None = None,
 ) -> _Simulation:
     _validate(settings, conv)
     start, end = date.fromisoformat(settings.startDate), date.fromisoformat(settings.endDate)
@@ -439,7 +448,7 @@ def _simulate(
     lo, lag = sess[0].item(), conv.pnl_lag
     cols, w = weights(conv, lo, end)
 
-    nxt = store.sessions(end + timedelta(days=1), date.max)[:1] if include_next_session else sess[:0]
+    nxt = store.sessions(end + timedelta(days=1), read_until or date.max)[:1] if include_next_session else sess[:0]
     next_end = nxt[0].item() if len(nxt) else end
     ret = _finite_or_zero(store._raw_numeric("returns", lo, next_end, cols).copy(order="C"))
     held = w[:max(0, len(w) - lag)]

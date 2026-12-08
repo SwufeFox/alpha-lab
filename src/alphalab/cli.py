@@ -9,13 +9,15 @@ Commands:
     alab --features             Build feature wide tables only
     alab --translate EXPR       Translate an expression into BRAIN FASTEXPR
     alab lake verify            Check raw data pulls in the lake (exit 1 on FAIL)
+    alab cache prune            Shrink the local mirror (an S3 cache) under ALPHALAB_CACHE_GB (default 20) ([--max-gb N] [--raw])
     alab build master           Build alphalab master from lake + CRSP, upload to alphalab/master/
     alab build equity-daily     Build equity_daily panel (CRSP CIZ + TAQ vwap), upload to alphalab/panel/
     alab build check-vwap       Check local TOP3000 coverage and pv1 consistency
     alab build universe         Build TOPN universes from equity_daily, upload to alphalab/universe/
+    alab build universe-sp500   Build TOPSP500 from the CRSP S&P 500 membership archive
     alab build fundamentals     Build point-in-time Compustat fundamentals
     alab build estimates        Build point-in-time IBES estimates
-    alab build features         Build wide pv1, fundamental6, analyst4, or model51 features
+    alab build features         Build wide lake features (see build features --help for datasets)
     alab fields probes|score    Generate probe batches or score their BRAIN results
     alab pool add|today|show|record  Private factor pool: evaluate and admit, daily BRAIN-UI export, inspect, record feedback
     alab sim calibrate         Search BRAIN conventions ([--grid-size batch2] [--dry-run] [--resume])
@@ -33,10 +35,22 @@ import sys
 import time
 from pathlib import Path
 
-import requests
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv()  # first, so .env can set _RJEM_MALLOC_CONF below; it never overrides a shell or systemd value
+
+# Polars configures its bundled jemalloc with dirty_decay_ms:500,muzzy_decay_ms:-1, so freed memory is never fully
+# handed back, and under the server's MemoryMax=3G that retention, not live data, runs a build out of memory (the
+# option8 skew build of 2022 was killed at 3.0 GB; with eager purging a 5M-row part plus a year's spot prices takes
+# 0.48 GB instead of 1.07 GB). muzzy_decay_ms:0 is the part that fixes that. Freed pages stay reusable for about a
+# second (dirty_decay_ms:1000) before they go back: handing them back at once (dirty_decay_ms:0) made the kernel
+# fault in and zero fresh pages all the time, and the 2022 skew build spent more time in the kernel than in polars
+# (ENG-516: 211 s system time, 143 s wall; with 1000, 82 s and 92 s, peak 1.40 -> 1.58 GB). Polars appends this
+# variable to its own settings when it loads, so these win; it is read once, so it is set before any polars import
+# (keep polars out of this module's top-level imports). A value from the shell, systemd or .env is kept.
+os.environ.setdefault("_RJEM_MALLOC_CONF", "background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0")
+
+import requests
 
 
 def _get_local_storage_path() -> Path:
@@ -230,16 +244,32 @@ def _cmd_build_universe(args) -> int:
     return 0
 
 
+def _cmd_build_universe_sp500(args) -> int:
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    from alphalab.build.universe import build_sp500_universe
+    from alphalab.lake.client import LakeClient
+
+    members, paths = build_sp500_universe(LakeClient.from_env())
+    print(f"topsp500: {members.height:,} rows, {members['date'].n_unique():,} sessions, {len(paths)} files written")
+    return 0
+
+
 def _parse_years(text: str) -> range:
     lo, _, hi = text.partition("-")
     return range(int(lo), int(hi or lo) + 1)
 
 
 def _configure_build_features(parser) -> None:
-    parser.add_argument("--dataset", required=True, choices=["pv1", "fundamental6", "analyst4", "model51"], help="Feature dataset to build")
+    parser.add_argument("--dataset", required=True, choices=["pv1", "fundamental6", "fundamental2", "analyst4", "model51", "option8", "option9", "news18", "pv13"], help="Feature dataset to build")
     parser.add_argument("--years", default="2009-2026", help="Year or inclusive range, e.g. 2009-2026")
     parser.add_argument("--fields", help="Comma-separated subset of fields to rebuild (default: all)")
     parser.add_argument("--benchmark", type=Path, help="Use adjusted SPY returns Parquet for local session-window model51 fields")
+    skew = parser.add_argument_group("option8 skew memory (defaults fit the server's MemoryMax=3G; values unchanged)")
+    skew.add_argument("--workers", type=int, help="Archive parts read at a time (default 1)")
+    skew.add_argument("--skew-buckets", type=int, help="Secid buckets for the year's combine (default 64)")
+    skew.add_argument("--skew-chunk-rows", type=int, help="Rows of a part per bracket pass (default 1000000)")
 
 
 def _cmd_build_features(args) -> int:
@@ -248,30 +278,54 @@ def _cmd_build_features(args) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     from alphalab.lake.client import LakeClient
 
+    if args.dataset == "fundamental6":
+        from alphalab.build.features_fnd6 import build_features_fnd6 as build
+    elif args.dataset == "analyst4":
+        from alphalab.build.features_anl4 import build_features_anl4 as build
+    elif args.dataset == "model51":
+        from alphalab.build.features_model51 import build_features_model51 as build
+    elif args.dataset == "option8":
+        from alphalab.build.features_option8 import build_features_option8 as build
+    elif args.dataset == "option9":
+        from alphalab.build.features_option9 import build_features_option9 as build
+    elif args.dataset == "news18":
+        from alphalab.build.features_news18 import build_features_news18 as build
+    elif args.dataset == "fundamental2":
+        from alphalab.build.features_fnd2 import build_features_fnd2 as build
+    elif args.dataset == "pv13":
+        from alphalab.build.features_pv13 import build_features_pv13 as build
+    else:
+        from alphalab.build.features_pv1 import build_features_pv1 as build
+
+    skew = {k: v for k, v in (("workers", args.workers), ("skew_buckets", args.skew_buckets),
+                              ("skew_chunk_rows", args.skew_chunk_rows)) if v is not None}
+    if skew and args.dataset != "option8":
+        raise SystemExit(f"--workers/--skew-buckets/--skew-chunk-rows apply to --dataset option8 only, not {args.dataset}")
     client, years = LakeClient.from_env(), _parse_years(args.years)
     fields = {field.strip() for field in args.fields.split(",")} if args.fields else None
+    if args.dataset == "model51" and args.benchmark is not None:
+        from alphalab.build.features_model51 import build_benchmark_model51
+
+        names = build_benchmark_model51(client, args.benchmark, years, fields)
+    else:
+        names = build(client, years, fields, **skew)
     if args.dataset == "fundamental6":
-        from alphalab.build.features_fnd6 import build_features_fnd6
         from alphalab.build.features_vector import build_features_vector
 
-        names = build_features_fnd6(client, years, fields) + build_features_vector(client, years, fields)
-    elif args.dataset == "analyst4":
-        from alphalab.build.features_anl4 import build_features_anl4
-
-        names = build_features_anl4(client, years, fields)
-    elif args.dataset == "model51":
-        from alphalab.build.features_model51 import build_benchmark_model51, build_features_model51
-
-        if args.benchmark is None:
-            names = build_features_model51(client, years, fields)
-        else:
-            names = build_benchmark_model51(client, args.benchmark, years, fields)
-    else:
-        from alphalab.build.features_pv1 import build_features_pv1
-
-        names = build_features_pv1(client, years, fields)
+        names += build_features_vector(client, years, fields)
     print(f"{len(names)} fields written: {', '.join(names)}")
+    _tidy_cache(client)
     return 0
+
+
+def _tidy_cache(client) -> None:
+    """Use the configured mirror cache cap after a remote build."""
+    if not os.getenv("ALPHALAB_CACHE_GB"):
+        return
+    n, freed = client.evict_mirrored("data/")
+    m, freed2, held = client.prune()
+    print(f"cache: evicted {n} raw source file(s) ({freed / 1024 ** 3:.1f} GB), pruned {m} ({freed2 / 1024 ** 3:.1f} GB); "
+          f"{held / 1024 ** 3:.1f} GB held locally")
 
 
 def _cmd_build_fundamentals(args) -> int:
@@ -281,10 +335,12 @@ def _cmd_build_fundamentals(args) -> int:
     from alphalab.build.fundamentals_pit import build_fundamentals
     from alphalab.lake.client import LakeClient
 
-    counts, paths = build_fundamentals(LakeClient.from_env())
+    client = LakeClient.from_env()
+    counts, paths = build_fundamentals(client)
     for table, n in counts.items():
         print(f"table={table}: {n:,} rows")
     print(f"{len(paths)} files written")
+    _tidy_cache(client)
     return 0
 
 
@@ -567,18 +623,37 @@ def _cmd_serve(args) -> int:
     return 0
 
 
+def _configure_cache_prune(parser) -> None:
+    parser.add_argument("--max-gb", type=float, default=None,
+                        help="Cache cap in GB (default ALPHALAB_CACHE_GB or 20)")
+    parser.add_argument("--raw", action="store_true", help="Also drop every raw source copy under data/ first")
+
+
+def _cmd_cache_prune(args) -> int:
+    from alphalab.lake.client import LakeClient
+
+    client = LakeClient.from_env()
+    if args.raw:
+        n, freed = client.evict("data/")
+        print(f"raw: evicted {n} file(s), {freed / 1024 ** 3:.1f} GB")
+    m, freed, held = client.prune(args.max_gb)
+    print(f"pruned {m} file(s), {freed / 1024 ** 3:.1f} GB; {held / 1024 ** 3:.1f} GB held locally")
+    return 0
+
+
 # Subcommand groups. To add `alab <group> <name>`: add a handler above and one entry here:
 # {group: {name: (help, handler(args) -> int | None)}} or (help, handler, configure(parser)) to add arguments.
 SUBCOMMANDS = {
     "lake": {"verify": ("Check raw data pulls in the lake", _cmd_lake_verify, _configure_lake_verify)},
+    "cache": {"prune": ("Shrink the local lake mirror under the cache cap", _cmd_cache_prune, _configure_cache_prune)},
     "build": {
         "master": ("Build alphalab security master + calendar", _cmd_build_master),
         "equity-daily": ("Build equity_daily panel (CRSP CIZ + TAQ vwap)", _cmd_build_equity_daily),
         "check-vwap": ("Check local TOP3000 TAQ VWAP coverage and pv1 consistency", _cmd_check_vwap,
                        _configure_check_vwap),
         "universe": ("Build TOP3000/2000/1000/500/200 universes", _cmd_build_universe, _configure_build_universe),
-        "features": ("Build wide pv1, fundamental6, analyst4, or model51 features", _cmd_build_features,
-                     _configure_build_features),
+        "universe-sp500": ("Build the TOPSP500 universe from CRSP S&P 500 membership", _cmd_build_universe_sp500),
+        "features": ("Build wide lake features", _cmd_build_features, _configure_build_features),
         "fundamentals": ("Build point-in-time Compustat fundamentals", _cmd_build_fundamentals),
         "estimates": ("Build normalized IBES estimates tables", _cmd_build_estimates, _configure_build_estimates),
     },

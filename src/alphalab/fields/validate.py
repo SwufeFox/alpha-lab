@@ -43,13 +43,17 @@ def _fnd6_tag(table: str, names: set[str]) -> str:
 def family_key(spec: FieldSpec) -> tuple:
     """The status-inheritance group: dataset, family and the recipe sub-path a probe can validate.
 
-    compustat_item: table + ytd/plain; compustat_expr: table + ytd/cap/plain; compustat_events: table + the id
-    prefix before the item; ibes_stat: fpi + stat; ibes_actual: pdicity; ibes_guidance: pdicity + stat; ibes_flag:
-    fpi; risk: kind + form. Other families: (dataset, family).
+    compustat_item: table + ytd/plain (+ the id prefix of a Compustat view, ``fnd6_newqv1300_<item>``);
+    compustat_expr: table + ytd/cap/plain; compustat_events: table + the id prefix before the item; ibes_stat: fpi + stat; ibes_actual: pdicity; ibes_guidance: pdicity + stat; ibes_flag:
+    fpi; risk: kind + form; xbrl_fact: freq; pv13_group: base. Other families: (dataset, family).
     """
     p, fam = spec.params, spec.family
     if fam == "compustat_item":
-        sub: tuple = (p.get("table"), _fnd6_tag(str(p.get("table")), {str(p.get("item", "")).lower()}))
+        item = str(p.get("item", "")).lower()
+        sub: tuple = (p.get("table"), _fnd6_tag(str(p.get("table")), {item}))
+        view = spec.id[: -len(item) - 1] if item and spec.id.endswith("_" + item) else "fnd6"
+        if view != "fnd6":  # a Compustat view is validated on its own
+            sub += (view,)
     elif fam == "compustat_expr":
         sub = (p.get("table"), _fnd6_tag(str(p.get("table")), {n.lower() for n in _NAME.findall(str(p.get("expr")))}))
     elif fam == "compustat_events":
@@ -66,6 +70,20 @@ def family_key(spec: FieldSpec) -> tuple:
         sub = (f"fpi{p.get('fpi')}",)
     elif fam == "risk":
         sub = (p.get("kind"), p.get("form"))
+    elif fam == "pv13_group":  # min size and universe vary the same recipe
+        sub = (p.get("base"),)
+    elif fam == "option_iv":  # call, put and mean share one source and recipe
+        sub = ()
+    elif fam == "option_hv":
+        sub = (p.get("kind"),)
+    elif fam == "option_pcr":  # the all-expiry ratios (opvold) and the per-tenor ones (opprcd) differ in source
+        sub = (p.get("measure"), "all" if p.get("tenor") == "all" else "tenor")
+    elif fam == "option_breakeven":
+        sub = (p.get("side"),)
+    elif fam == "ravenpack":
+        sub = (p.get("score"),)
+    elif fam == "xbrl_fact":  # annual facts (10-K filing time) and quarterly ones (YTD differencing) differ
+        sub = (p.get("freq"),)
     else:
         sub = ()
     return (spec.dataset, fam, *sub)
@@ -76,6 +94,8 @@ def _group_label(key: tuple) -> str:
 
 
 def _probes(spec: FieldSpec) -> list[str]:
+    if spec.kind == "GROUP":  # a grouping has no level to rank: the pure group probe (batch 13)
+        return [f"group_mean(ts_sum(returns, 63), 1, {spec.id})"]
     f = f"vec_avg({spec.id})" if spec.kind == "VECTOR" else spec.id
     return [f"rank({f})", f"-rank(ts_delta({f}, 63))"]
 

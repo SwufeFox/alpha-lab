@@ -1,11 +1,19 @@
 """Unit tests for the S3 lake client (boto3 stubbed)."""
 
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
 from botocore.exceptions import ClientError
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
-from alphalab.lake.client import KeyInfo, LakeClient, LakeWriteError
+from alphalab.lake.client import InputChanged, KeyInfo, LakeClient, LakeWriteError, mirror_etag
+from tests.unit.sim.conftest import FakeLake
 
 
 @pytest.fixture
@@ -52,21 +60,18 @@ def test_mirror_skips_unchanged(lake, s3, tmp_path):
         ]},
     ]
 
-    def fake_download(bucket, key, filename):
-        with open(filename, "wb") as f:
-            f.write(b"d")
-
-    s3.download_file.side_effect = fake_download
+    s3.get_object.side_effect = lambda **kwargs: {"Body": BytesIO(b"d")}
     out = lake.mirror("a/")
     assert out == tmp_path / "a"
     assert (tmp_path / "a" / "1.parquet").exists()
     assert not (tmp_path / "a" / "skip.txt").exists()
-    assert s3.download_file.call_count == 1
+    s3.get_object.assert_called_once_with(Bucket="b", Key="a/1.parquet", IfMatch='"e1"')
     lake.mirror("a/")
-    assert s3.download_file.call_count == 1
+    assert s3.get_object.call_count == 1
     s3.get_paginator.return_value.paginate.return_value[0]["Contents"][0]["ETag"] = '"e9"'
     lake.mirror("a/")
-    assert s3.download_file.call_count == 2
+    assert s3.get_object.call_count == 2
+    s3.get_object.assert_called_with(Bucket="b", Key="a/1.parquet", IfMatch='"e9"')
 
 
 def test_mirror_redownloads_on_size_mismatch(lake, s3, tmp_path):
@@ -74,14 +79,10 @@ def test_mirror_redownloads_on_size_mismatch(lake, s3, tmp_path):
         {"Contents": [{"Key": "a/1.parquet", "Size": 5, "ETag": '"e1"'}]},
     ]
 
-    def fake_download(bucket, key, filename):
-        with open(filename, "wb") as f:
-            f.write(b"d")
-
-    s3.download_file.side_effect = fake_download
+    s3.get_object.side_effect = lambda **kwargs: {"Body": BytesIO(b"d")}
     lake.mirror("a/")
     lake.mirror("a/")
-    assert s3.download_file.call_count == 2
+    assert s3.get_object.call_count == 2
 
 
 def test_mirror_rejects_traversal(lake, s3):
@@ -90,7 +91,7 @@ def test_mirror_rejects_traversal(lake, s3):
     ]
     with pytest.raises(ValueError):
         lake.mirror("a/")
-    s3.download_file.assert_not_called()
+    s3.get_object.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -133,7 +134,7 @@ def test_put_file_from_mirror_path_records_etag_so_mirror_skips(lake, s3, tmp_pa
     assert local.with_name(local.name + ".etag").read_text() == "e-built"
     _listing(s3, "alphalab/features/close/year=2020.parquet", 5, '"e-built"')
     lake.mirror("alphalab/features/")
-    s3.download_file.assert_not_called()  # the builder's own output is not downloaded again
+    s3.get_object.assert_not_called()  # the builder's own output is not downloaded again
     assert local.read_bytes() == b"built"
 
 
@@ -172,7 +173,7 @@ def test_clear_etag_drops_sidecar(tmp_path):
 
 
 @pytest.mark.parametrize("size_matches", [False, True])
-def test_mirror_recovers_after_download_leaves_full_size_invalid_bytes(lake, s3, size_matches):
+def test_mirror_recovers_after_download_leaves_full_size_invalid_bytes(lake, s3, monkeypatch, size_matches):
     key = "alphalab/reports/mirror.json"
     mirror = lake.local_path(key)
     mirror.parent.mkdir(parents=True)
@@ -180,19 +181,333 @@ def test_mirror_recovers_after_download_leaves_full_size_invalid_bytes(lake, s3,
     sidecar = mirror.with_name(mirror.name + ".etag")
     sidecar.write_text("old" if size_matches else "current")
     _listing(s3, key, 4, '"current"')
+    s3.get_object.side_effect = [{"Body": BytesIO(b"junk")}, {"Body": BytesIO(b"good")}]
+    real_replace = Path.replace
+    installed = False
 
-    def interrupted(bucket, key, filename):
-        assert not sidecar.exists()
-        mirror.write_bytes(b"junk")
-        raise OSError("interrupted download")
+    def interrupted(path, target):
+        nonlocal installed
+        if target == mirror:
+            with pytest.raises(InputChanged, match="incomplete mirror publication"):
+                mirror_etag(mirror)
+            installed = True
+        elif target == sidecar and installed:
+            raise OSError("interrupted publication")
+        return real_replace(path, target)
 
-    s3.download_file.side_effect = interrupted
-    with pytest.raises(OSError, match="interrupted download"):
-        lake.mirror("alphalab/reports/")
-    assert mirror.read_bytes() == b"junk" and not sidecar.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupted)
+        with pytest.raises(OSError, match="interrupted publication"):
+            lake.mirror("alphalab/reports/")
+    assert mirror.read_bytes() == b"junk"
+    with pytest.raises(InputChanged, match="incomplete mirror publication"):
+        mirror_etag(mirror)
 
-    s3.download_file.side_effect = lambda bucket, key, filename: mirror.write_bytes(b"good")
     lake.mirror("alphalab/reports/")
-    assert mirror.read_bytes() == b"good" and sidecar.read_text() == "current"
+    assert mirror.read_bytes() == b"good" and mirror_etag(mirror) == "current"
     lake.mirror("alphalab/reports/")
-    assert s3.download_file.call_count == 2
+    assert s3.get_object.call_count == 2
+
+
+def _put(root, key, data=b"x", etag=True):
+    f = root / key
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(data)
+    if etag:
+        f.with_name(f.name + ".etag").write_text("e")
+    return f
+
+
+def test_list_dirs_returns_common_prefix_names(lake, s3):
+    s3.get_paginator.return_value.paginate.return_value = [
+        {"CommonPrefixes": [{"Prefix": "alphalab/features/close/"}, {"Prefix": "alphalab/features/open/"}]}]
+    assert lake.list_dirs("alphalab/features/") == ["close", "open"]
+    assert s3.get_paginator.return_value.paginate.call_args.kwargs["Delimiter"] == "/"
+
+
+def test_evict_deletes_only_s3_backed_files(lake, tmp_path):
+    a = _put(tmp_path, "data/t/part-0.parquet")
+    b = _put(tmp_path, "data/t/local-only.parquet", etag=False)
+    n, freed = lake.evict("data/t/")
+    assert (n, freed) == (1, 1) and not a.exists() and not a.with_name(a.name + ".etag").exists() and b.exists()
+
+
+def test_evict_takes_a_single_object_key_or_a_partial_key(lake, tmp_path):
+    one = _put(tmp_path, "data/fx/eod/fx_eod.parquet")
+    y20, y21 = _put(tmp_path, "data/f/year=2020.parquet"), _put(tmp_path, "data/f/year=2021.parquet")
+    meta = _put(tmp_path, "data/f/year=2020.meta.json")
+    assert lake.evict("data/fx/eod/fx_eod.parquet") == (1, 1) and not one.exists()
+    assert lake.evict("data/f/year=2020.") == (2, 2) and not y20.exists() and not meta.exists() and y21.exists()
+    assert lake.evict("data/missing/") == (0, 0)
+
+
+def test_evict_mirrored_leaves_other_processes_inputs(lake, s3, tmp_path):
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    lake.mirror("data/mine/")
+    mine, theirs = _put(tmp_path, "data/mine/p.parquet"), _put(tmp_path, "data/theirs/p.parquet")
+    lake.evict_mirrored("data/")
+    assert not mine.exists() and theirs.exists()
+
+
+def test_prune_drops_least_recently_used_first_and_keeps_pinned_and_local_only(lake, tmp_path):
+    import os
+    old = _put(tmp_path, "alphalab/features/a/year=2020.parquet", b"x" * 400)
+    new = _put(tmp_path, "alphalab/features/b/year=2020.parquet", b"x" * 400)
+    pin = _put(tmp_path, "alphalab/master/calendar.parquet", b"x" * 400)
+    loc = _put(tmp_path, "alphalab/features/c/year=2020.parquet", b"x" * 400, etag=False)
+    os.utime(old, (1_000, 1_000)); os.utime(pin, (1, 1)); os.utime(loc, (1, 1))
+    n, freed, held = lake.prune(max_gb=1000 / 1024 ** 3)  # cap 1000 bytes, 1600 held
+    assert (n, freed, held) == (2, 800, 800)  # the pinned and local-only files are not candidates
+    assert not old.exists() and not new.exists() and pin.exists() and loc.exists()
+
+
+# --- a warm mirror shows what a fresh one would (ENG-350) ---
+_KEYS = ("alphalab/u/a/year=2020.parquet", "alphalab/u/a/year=2020.meta.json", "alphalab/u/a/year=2021.parquet",
+         "alphalab/u/a/note.txt", "alphalab/u/a/sub/year=2020.parquet", "alphalab/u/ab/year=2020.parquet")
+_PREFIXES = ("alphalab/u/a/", "alphalab/u/a", "alphalab/u/a/year=2020.", "alphalab/u/a/year=2020.parquet",
+             # the same with another case in a folder or the partial key: S3 matches none of the keys (ENG-358)
+             "alphalab/u/A/", "alphalab/U/a/", "alphalab/u/A", "alphalab/u/AB", "alphalab/u/a/YEAR=2020.",
+             "alphalab/u/a/Year=2020.parquet", "alphalab/U/a/year=2020.")
+_S3 = ("absent", "v1", "v2")
+_MIRROR = ("absent", "copy_v1", "copy_v2", "copy_gone", "local_only")
+
+
+@settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(prefix=st.sampled_from(_PREFIXES), s3=st.tuples(*[st.sampled_from(_S3)] * len(_KEYS)),
+       held=st.tuples(*[st.sampled_from(_MIRROR)] * len(_KEYS)))
+def test_mirror_leaves_the_copies_s3_holds_whatever_the_mirror_held(prefix, s3, held):
+    """Whatever S3 holds per key (nothing, one object or another) and whatever the mirror held (nothing, a copy of
+    either object, a copy of an object since deleted, a local-only file): after ``mirror(prefix)``, the copies
+    (ETag recorded) of the mirrored keys (under ``prefix`` as S3 matches it, case-sensitively, with a mirrored
+    suffix) are exactly S3's objects, as a fresh mirror's are; a copy of a deleted object is gone. Local-only files
+    of keys S3 does not hold and every file outside the mirrored keys stay as they were, also on a case-insensitive
+    file system when ``prefix`` differs from a key only in case (ENG-358)."""
+
+    def body(key, version):
+        return f"{key}:{version}".encode()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        remote = {k: (body(k, v), f"e-{v}") for k, v in zip(_KEYS, s3) if v != "absent"}
+        warm, fresh = FakeLake(tmp / "warm", remote), FakeLake(tmp / "fresh", remote)
+        for k, state in zip(_KEYS, held):
+            if state == "absent":
+                continue
+            p = warm.local_path(k)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body(k, state.removeprefix("copy_")))
+            if state != "local_only":
+                p.with_name(p.name + ".etag").write_text(f"e-{state.removeprefix('copy_')}")
+        before = {k: (warm.local_path(k).read_bytes() if warm.local_path(k).exists() else None) for k in _KEYS}
+        warm.mirror(prefix)
+        fresh.mirror(prefix)
+
+        def copies(lake):
+            out = {}
+            for k in _KEYS:
+                p = lake.local_path(k)
+                side = p.with_name(p.name + ".etag")
+                if p.exists() and side.exists():
+                    out[k] = (p.read_bytes(), mirror_etag(p))
+            return out
+
+        mirrored = {k for k in _KEYS if k.startswith(prefix) and k.endswith((".parquet", ".json"))}
+        want = {k: (remote[k][0], remote[k][1]) for k in mirrored if k in remote}
+        assert {k: v for k, v in copies(warm).items() if k in mirrored} == want == copies(fresh)
+        for k, state in zip(_KEYS, held):
+            p = warm.local_path(k)
+            if k not in mirrored or (state == "local_only" and k not in remote):
+                assert (p.read_bytes() if p.exists() else None) == before[k], k
+
+
+# --- S3 keys that differ only in letter case (ENG-394) ---
+def _exact(root: Path, key: str) -> Path | None:
+    """The file at ``key`` with every path part named exactly so on disk (a case-insensitive file system resolves
+    other cases too), else None."""
+    import os
+
+    base = root
+    for part in key.split("/"):
+        if not base.is_dir() or part not in os.listdir(base):
+            return None
+        base = base / part
+    return base if base.is_file() else None
+
+
+_CASE_KEYS = ("alphalab/u/abc/keep.parquet", "alphalab/u/ABC/later.parquet", "alphalab/u/Abc/other.json",
+              "alphalab/u/abc/Later.parquet", "alphalab/u/abc/later.parquet")
+_CASE_PREFIXES = ("alphalab/u/abc/", "alphalab/u/ABC/", "alphalab/u/Abc/", "alphalab/u/abc/later", "alphalab/u/a",
+                  "alphalab/u/A")
+
+
+@settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(keys=st.sets(st.sampled_from(_CASE_KEYS), min_size=1), order=st.lists(st.sampled_from(_CASE_PREFIXES),
+                                                                              min_size=1, max_size=5))
+def test_mirroring_keys_that_differ_only_in_case_never_merges_or_drops_them(keys, order):
+    """S3 holds keys that differ only in letter case; prefixes (in any case) are mirrored in any order. Each
+    ``mirror`` either refuses with ``LakeKeyCollision`` before changing anything, or leaves every listed key's
+    object at exactly its key (every path part named so on disk). A key once mirrored keeps its copy whatever is
+    mirrored later, as S3 still holds it. A case-sensitive file system never refuses (ENG-394)."""
+    from alphalab.lake.client import LakeKeyCollision
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "m"
+        remote = {k: (k.encode(), f"e{i}") for i, k in enumerate(sorted(keys))}
+        lake = FakeLake(root, remote)
+        root.mkdir()
+        case_blind = (root.parent / "M").exists()  # the file system ignores letter case
+        held: set[str] = set()
+        for prefix in order:
+            before = {k: _exact(root, k).read_bytes() for k in held}
+            try:
+                lake.mirror(prefix)
+            except LakeKeyCollision:
+                assert case_blind
+                assert {k: _exact(root, k).read_bytes() for k in held} == before  # nothing changed
+                continue
+            for k in (k for k in remote if k.startswith(prefix)):
+                f = _exact(root, k)
+                assert f is not None and f.read_bytes() == remote[k][0], k
+                held.add(k)
+            for k in held:
+                f = _exact(root, k)
+                assert f is not None and f.read_bytes() == remote[k][0], k
+
+
+def test_a_key_differing_only_in_case_is_refused_not_merged(lake, s3, tmp_path):
+    """The reported case: after ``alphalab/u/abc/keep.parquet``, ``alphalab/u/ABC/later.parquet`` would land in the
+    same folder on Windows, where refreshing the lowercase prefix then dropped it (ENG-394)."""
+    from alphalab.lake.client import LakeKeyCollision
+
+    def listing(prefix):
+        objs = {"alphalab/u/abc/keep.parquet": 1, "alphalab/u/ABC/later.parquet": 1}
+        return [{"Contents": [{"Key": k, "Size": n, "ETag": '"e"'} for k, n in objs.items() if k.startswith(prefix)]}]
+
+    s3.get_paginator.return_value.paginate.side_effect = lambda **kw: listing(kw["Prefix"])
+    s3.get_object.side_effect = lambda **kwargs: {"Body": BytesIO(b"d")}
+    lake.mirror("alphalab/u/abc/")
+    if (tmp_path / "alphalab" / "u" / "ABC").exists():  # a case-insensitive file system
+        with pytest.raises(LakeKeyCollision, match="alphalab/u/ABC/later.parquet.*alphalab/u/abc/later.parquet"):
+            lake.mirror("alphalab/u/ABC/")
+    else:
+        lake.mirror("alphalab/u/ABC/")
+    lake.mirror("alphalab/u/abc/")
+    assert (tmp_path / "alphalab/u/abc/keep.parquet").read_bytes() == b"d"
+    assert sorted(p.name for p in (tmp_path / "alphalab/u/abc").iterdir()) == ["keep.parquet", "keep.parquet.etag"]
+
+
+def test_mirror_preserves_previous_copy_if_the_download_breaks(lake, s3):
+    key = "alphalab/features/test/year=2020.parquet"
+    original = _put(lake.mirror_root, key, b"old")
+    _listing(s3, key, 3, '"new"')
+
+    class BrokenBody(BytesIO):
+        def read(self, size):
+            if self.tell():
+                raise OSError("connection reset")
+            return super().read(1)
+
+    body = BrokenBody(b"new")
+    s3.get_object.return_value = {"Body": body}
+    with pytest.raises(OSError, match="connection reset"):
+        lake.mirror(key)
+    assert body.closed
+    assert original.read_bytes() == b"old"
+    assert original.with_name(original.name + ".etag").read_text() == "e"
+    assert list(original.parent.glob("*.part")) == []
+
+
+@settings(max_examples=10, deadline=None)
+@given(first=st.binary(min_size=1, max_size=16), second=st.binary(min_size=1, max_size=16))
+def test_overlapping_downloads_publish_matching_bytes_and_etag(first, second):
+    key = "alphalab/features/x/year=2020.parquet"
+    first, second = b"1" + first, b"2" + second
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+        a = FakeLake(Path(tmp), {key: (first, "first")})
+        b = FakeLake(Path(tmp), {key: (second, "second")})
+        dest = a.local_path(key)
+        first_installed, resume_first, second_requested = Event(), Event(), Event()
+        real_replace, second_get = Path.replace, b._s3.get_object
+
+        def replace_then_pause(path, target):
+            result = real_replace(path, target)
+            if target == dest and not first_installed.is_set():
+                first_installed.set()
+                assert resume_first.wait(15)
+            return result
+
+        def get_second(**kwargs):
+            obj = second_get(**kwargs)
+            second_requested.set()
+            return obj
+
+        patch.setattr(Path, "replace", replace_then_pause)
+        patch.setattr(b._s3, "get_object", get_second)
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            publish_first = threads.submit(a.mirror, key)
+            try:
+                assert first_installed.wait(10)
+                publish_second = threads.submit(b.mirror, key)
+                assert second_requested.wait(10)
+                with pytest.raises(TimeoutError):
+                    publish_second.result(timeout=0.15)
+                with pytest.raises(InputChanged, match="incomplete mirror publication"):
+                    mirror_etag(dest)
+            finally:
+                resume_first.set()
+            publish_first.result(timeout=10)
+            publish_second.result(timeout=10)
+        assert (dest.read_bytes(), mirror_etag(dest)) == (second, "second")
+
+
+@settings(max_examples=15, deadline=None)
+@given(previous=st.sampled_from(("cached", "local_only", "missing")),
+       point=st.sampled_from(("data", "etag")), payload=st.binary(min_size=1, max_size=16))
+def test_failed_mirror_replace_preserves_or_invalidates_the_cached_pair(previous, point, payload):
+    key = "alphalab/features/x/year=2020.parquet"
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+        lake = FakeLake(Path(tmp), {key: (payload, "new")})
+        dest = lake.local_path(key)
+        sidecar = dest.with_name(dest.name + ".etag")
+        if previous != "missing":
+            _put(lake.mirror_root, key, b"old", etag=previous == "cached")
+        real_replace = Path.replace
+
+        def fail_replace(path, target):
+            if ((point == "data" and target == dest)
+                    or (point == "etag" and target == sidecar and path.read_bytes().splitlines()[0] == b"new")):
+                raise PermissionError("destination is open")
+            return real_replace(path, target)
+
+        patch.setattr(Path, "replace", fail_replace)
+        with pytest.raises(PermissionError, match="destination is open"):
+            lake.mirror(key)
+        if point == "data":
+            assert dest.exists() == (previous != "missing")
+            if dest.exists():
+                assert dest.read_bytes() == b"old"
+            assert mirror_etag(dest) == ("e" if previous == "cached" else None)
+        else:
+            assert dest.read_bytes() == payload
+            with pytest.raises(InputChanged, match="incomplete mirror publication"):
+                mirror_etag(dest)
+        assert not list(dest.parent.glob("*.part"))
+
+        patch.undo()
+        lake.mirror(key)
+        assert (dest.read_bytes(), mirror_etag(dest)) == (payload, "new")
+
+
+@pytest.mark.parametrize("code,status", [("PreconditionFailed", 412), ("NoSuchKey", 404)])
+def test_get_range_is_pinned_to_the_listed_version(lake, s3, code, status):
+    # ENG-516 review: the parallel ranged download must not join ranges of two versions of a replaced object
+    s3.get_object.side_effect = lambda **kwargs: {"Body": BytesIO(b"abc")}
+    assert lake.get_range("a/1.parquet", 10, 13, "e1") == b"abc"
+    s3.get_object.assert_called_once_with(Bucket="b", Key="a/1.parquet", Range="bytes=10-12", IfMatch='"e1"')
+    err = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+    s3.get_object.side_effect = ClientError(err, "GetObject")
+    with pytest.raises(InputChanged, match="changed after it was listed with ETag e1"):
+        lake.get_range("a/1.parquet", 0, 3, "e1")
+    s3.get_object.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+    with pytest.raises(ClientError):  # anything else is not a replacement
+        lake.get_range("a/1.parquet", 0, 3, "e1")

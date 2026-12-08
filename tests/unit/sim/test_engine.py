@@ -333,6 +333,12 @@ def test_split_on_next_session_leaves_window_unchanged(make):
     assert res.weights.equals(simulate("close", S(), store, CONV).weights.head(5))
     assert res.pnl_extended.height == 6
 
+    bounded = simulate("close", S(endDate="2021-01-08"), store, CONV, read_until=D[4])
+    assert all(W(bounded, i) == approx([50, 50, 0, 0]) for i in range(5))
+    assert bounded.pnl_extended.equals(bounded.pnl)
+    with pytest.raises(ValueError, match="after read_until"):
+        simulate("close", S(), store, CONV, read_until=D[4])
+
 
 def test_next_session_joiner_stays_out_of_window(make):
     # sec4 joins TOP3000 only on 01-11, the session after endDate: it must not enter the unpasteurized rank

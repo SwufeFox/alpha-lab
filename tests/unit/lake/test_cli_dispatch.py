@@ -1,4 +1,5 @@
 import sys
+from pathlib import Path
 from unittest import mock
 
 from alphalab import cli
@@ -24,3 +25,17 @@ def test_cli_dispatch_keeps_legacy_flags(monkeypatch):
     master.assert_not_called()
     download.assert_not_called()
     assert code == 0
+
+
+def test_model51_benchmark_keeps_the_mirror_without_a_cache_cap(monkeypatch):
+    monkeypatch.delenv("ALPHALAB_CACHE_GB", raising=False)
+    from alphalab.lake.client import LakeClient
+
+    client = mock.Mock()
+    with mock.patch.object(LakeClient, "from_env", return_value=client), \
+         mock.patch("alphalab.build.features_model51.build_benchmark_model51", return_value=[]) as build:
+        args = ["build", "features", "--dataset", "model51", "--benchmark", "spy.parquet", "--years", "2020"]
+        assert cli._run_subcommand(args) == 0
+    build.assert_called_once_with(client, Path("spy.parquet"), range(2020, 2021), None)
+    client.evict_mirrored.assert_not_called()
+    client.prune.assert_not_called()

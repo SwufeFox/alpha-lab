@@ -269,3 +269,30 @@ def test_state_of_no_rows_is_empty_with_the_batch_schema():
                   ["atq", "ltq"], "q", D(2020, 1, 1), D(2020, 12, 31))
     assert st.schema["sec_id"] == empty.schema["sec_id"]
     assert st.is_empty() and st.columns == ["sec_id", "e", "datadate", "atq", "ltq"]
+
+
+def test_compustat_recipes_of_any_dataset_are_built_here():
+    from alphalab.build.features_fnd6 import compustat_specs
+    from alphalab.fields.field_map import FieldSpec
+
+    specs = {
+        "a": FieldSpec("a", "fundamental6", "MATRIX", "compustat_item", {"table": "q", "item": "atq"}, ("replicated",)),
+        "e": FieldSpec("e", "analyst4", "MATRIX", "compustat_expr", {"table": "q", "expr": "oiadpq"}, ("unvalidated",)),
+        "s": FieldSpec("s", "analyst4", "MATRIX", "ibes_stat", {"measure": "EPS", "fpi": 1, "stat": "mean"},
+                       ("approximated",)),
+        "v": FieldSpec("v", "fundamental6", "VECTOR", "compustat_events", {"table": "q", "item": "atq"}, ("brain_only",)),
+    }
+    assert [x.id for x in compustat_specs(specs)] == ["a", "e"]
+    assert [x.id for x in compustat_specs(specs, {"e"})] == ["e"]
+
+
+def test_as_reported_dataset_treats_a_compustat_zero_as_missing(tmp_path):
+    from dataclasses import replace
+
+    rows = [row("cicurr", D(2019, 12, 31), 0.0, D(2020, 3, 1), table="a"),
+            row("cicurr", D(2019, 12, 31), 5.0, D(2020, 3, 1), table="a", sec=2)]
+    fnd2 = replace(spec("fn_fx_a", "cicurr", table="a", family="compustat_item"), dataset="fundamental2")
+    fnd6 = spec("fnd6_cicurr", "cicurr", table="a", family="compustat_item")
+    build(tmp_path, rows, [fnd2, fnd6])
+    assert at(read(tmp_path, "fn_fx_a"), D(2020, 3, 3)) is None and at(read(tmp_path, "fn_fx_a"), D(2020, 3, 3), sec=2) == 5.0
+    assert at(read(tmp_path, "fnd6_cicurr"), D(2020, 3, 3)) == 0.0  # fundamental6 keeps Compustat's zero

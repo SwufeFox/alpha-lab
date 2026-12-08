@@ -177,7 +177,7 @@ def group_rank(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
 
 def group_mean(
     x: pl.DataFrame,
-    weight: pl.DataFrame,
+    weight: pl.DataFrame | float,
     group: pl.DataFrame,
 ) -> pl.DataFrame:
     """Weighted mean within groups.
@@ -186,7 +186,7 @@ def group_mean(
 
     Args:
         x: Wide DataFrame with date + symbol columns
-        weight: Wide DataFrame with weights (same shape as x)
+        weight: Wide DataFrame with weights (same shape as x), or a constant (BRAIN's ``group_mean(x, 1, g)``)
         group: Wide DataFrame with group assignments (same shape as x)
 
     Returns:
@@ -197,7 +197,10 @@ def group_mean(
 
     # Extract aligned arrays
     values = finite_values(x, value_cols)
-    weights = finite_values(weight, value_cols)
+    if isinstance(weight, (int, float)):
+        weights = np.full(values.shape, float(weight) if np.isfinite(weight) else np.nan)
+    else:
+        weights = finite_values(weight, value_cols)
 
     groups = _aligned_codes(group, value_cols)
 

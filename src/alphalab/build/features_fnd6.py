@@ -24,6 +24,9 @@ Rules
   calendar's fiscal Q1 = YTD; any other quarter without a same-``fyr`` predecessor is null). A gap, a reset or a
   missing previous quarter gives null (never the raw YTD, which would be a multi-quarter total). A null ``fyr``
   matches only a null ``fyr``.
+* Fields of an as-reported dataset (``ZERO_AS_MISSING``: fundamental2, BRAIN's XBRL footnotes) are null where the
+  Compustat value is 0: Compustat fills a 0 where the filing reports nothing (batch 12: the as-reported field covers
+  only the names with a nonzero item).
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ from alphalab.fields.field_map import FieldSpec
 from alphalab.lake.client import LakeClient
 
 log = logging.getLogger(__name__)
+ZERO_AS_MISSING = ("fundamental2",)
 
 PIT_PREFIX = "alphalab/fundamentals_pit/"
 CALENDAR_KEY = "alphalab/master/calendar.parquet"
@@ -252,6 +256,8 @@ def _field_long(
         asof = asof.join(cap_long, on=["date", "sec_id"], how="left")
     value = expr.cast(pl.Float64)
     value = pl.when(value.is_finite()).then(value)
+    if spec.dataset in ZERO_AS_MISSING:  # as-reported (XBRL) data has no value where Compustat fills a 0
+        value = pl.when(value != 0).then(value)
     stale = (pl.col("date") - pl.col("datadate")).dt.total_days() > STALE_DAYS
     return asof.select(
         "date", "sec_id",
@@ -323,7 +329,7 @@ def build_fnd6(
                         continue
                     long = _field_long(spec, _state(srows, own, table, y0, y1), sessions, cap_long)
                     meta = {
-                        "rule": {"family": spec.family, "params": spec.params}, "kind": "MATRIX", "dataset": DATASET,
+                        "rule": {"family": spec.family, "params": spec.params}, "kind": "MATRIX", "dataset": spec.dataset,
                         "inputs": inputs, "git_commit": commit, "built_at": built_at,
                     }
                     write_wide(long, spec.id, out_root, columns, meta)
@@ -332,15 +338,19 @@ def build_fnd6(
     return [s.id for s in specs if s.id in written]
 
 
+def compustat_specs(specs: dict[str, FieldSpec], fields: set[str] | None = None) -> list[FieldSpec]:
+    """The MATRIX Compustat-recipe fields (``compustat_item`` / ``compustat_expr``) of ANY dataset (fundamental6, and
+    analyst4's actual values), optionally restricted to ``fields``."""
+    return [s for s in specs.values()
+            if s.family in ("compustat_item", "compustat_expr") and (fields is None or s.id in fields)]
+
+
 def build_features_fnd6(client: LakeClient, years: range = DEFAULT_YEARS, fields: set[str] | None = None) -> list[str]:
-    """Build fundamental6 into the local mirror year by year, uploading every file written to the same key."""
+    """Build the Compustat-recipe fields (``compustat_specs``) into the local mirror year by year, uploading every
+    file written to the same key."""
     from alphalab.fields.field_map import load_field_map
 
-    specs = [
-        s for s in load_field_map().values()
-        if s.dataset == DATASET and s.family in ("compustat_item", "compustat_expr")
-        and (fields is None or s.id in fields)
-    ]
+    specs = compustat_specs(load_field_map(), fields)
     pit_dir = Path(client.mirror(PIT_PREFIX))
     pit = pl.scan_parquet(str(pit_dir / "table=*" / "year=*.parquet"), hive_partitioning=False)
     client.mirror(CALENDAR_KEY)

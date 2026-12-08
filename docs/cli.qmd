@@ -21,6 +21,8 @@ uv run alab [OPTIONS]
 | `sim calibrate --grid-size batch2 --local-only` | Compare batch-two simulator conventions and save the private report locally |
 | `sim calibrate --grid-size brain-full` | Compare the upstream VWAP execution, adjustment, and universe conventions |
 | `build universe --local-only` | Rebuild TOPN membership in the local mirror using the saved calibration rule |
+| `build universe-sp500` | Build TOPSP500 from historical CRSP S&P 500 membership |
+| `cache prune --max-gb N` | Evict older S3-backed mirror files to enforce a local cache cap |
 | `lake verify --local-report` | Audit the lake with read access and save the results locally |
 | `sim repair-report` | Print private local repair success rates after full simulator calibration passes |
 | `sim alpha101 --verify-repeats` | Run the full Alpha101 library twice after calibration acceptance and compare PnL hashes and runtime |
@@ -31,6 +33,10 @@ uv run alab [OPTIONS]
 | `build features --dataset analyst4` | Write BRAIN-named IBES estimate features |
 | `build features --dataset model51` | Write BRAIN-named, calendar-window risk features against SPY |
 | `build features --dataset model51 --benchmark PATH` | Build rolling systematic risk features from local SPY returns |
+| `build features --dataset fundamental2` | Build point-in-time XBRL footnote fields |
+| `build features --dataset option8` or `option9` | Build option volatility, skew, and other option-market features |
+| `build features --dataset news18` | Build RavenPack news fields |
+| `build features --dataset pv13` | Build industry group fields |
 | `fields probes` | Generate level and change probes for built fields |
 | `fields score --batch NAME` | Score a private BRAIN export and update field statuses |
 
@@ -79,3 +85,4 @@ Set in `.env` (see [`.env.example`](../.env.example)):
 | `ALPACA_API_SECRET` | Yes | Alpaca API secret |
 | `SEC_USER_AGENT` | Yes | Email for SEC EDGAR (e.g., `you@example.com`) |
 | `OpenFIGI_API_KEY` | No | OpenFIGI key for symbol rebrand detection |
+| `ALPHALAB_CACHE_GB` | No | Enable automatic mirror pruning after `build fundamentals` and `build features`. Explicit `cache prune` defaults to 20 GB. |

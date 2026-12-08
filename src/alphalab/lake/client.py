@@ -2,27 +2,41 @@
 
 Reads are allowed everywhere; writes are restricted to the ``alphalab/`` prefix.
 Raw lake files are mirrored byte-for-byte to ``$LOCAL_STORAGE_PATH/lake/<key>``; ``<file>.etag`` next to a mirror
-file records the S3 ETag it matches (``mirror`` skips files whose sidecar and size match the listing). Uploading
+file records the S3 ETag it matches. Downloads also record a unique publication ID. ``mirror`` skips files whose
+ETag and size match the listing and drops copies of objects S3 no longer holds. Uploading
 the mirror file itself records the new object's ETag; a builder about to rewrite a mirror file drops its sidecar
 first (``clear_etag``), so an interrupted build is downloaded again rather than trusted.
+
+The mirror is a cache. A file with an ETag sidecar can be evicted or pruned. A pending sidecar marks an
+unfinished publication and forces a fresh download. Files without sidecars may be local-only and are kept.
+``prune`` keeps the mirror under ``ALPHALAB_CACHE_GB`` (default 20) by dropping the least recently used files
+first, except those under the ``PINNED`` prefixes (master tables and universes).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
+from contextlib import closing
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 import boto3
-from dotenv import load_dotenv
 from botocore.exceptions import ClientError
+from dotenv import load_dotenv
+from filelock import FileLock
 
 DEFAULT_BUCKET = "qr-data-2026"
 DEFAULT_PROFILE = "hetzner-fsn1"
 DEFAULT_ENDPOINT = "https://fsn1.your-objectstorage.com"
 WRITE_PREFIX = "alphalab/"
+PINNED = ("alphalab/master/", "alphalab/universe/")
+DEFAULT_CACHE_GB = 20.0
+_PENDING_ETAG = b"mirror publication in progress"
 
 
 def _sidecar(path: Path) -> Path:
@@ -34,8 +48,61 @@ def clear_etag(path: Path) -> None:
     _sidecar(Path(path)).unlink(missing_ok=True)
 
 
+class InputChanged(RuntimeError):
+    """A lake object changed between identifying it and reading it."""
+
+
+def _replaced(exc: ClientError) -> bool:
+    """A conditional GET refused because the object is no longer the version asked for (or is gone)."""
+    code = exc.response.get("Error", {}).get("Code")
+    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    return code in ("PreconditionFailed", "412", "NoSuchKey", "404") or status in (404, 412)
+
+
+def _read_etag(path: Path) -> bytes | None:
+    try:
+        return _sidecar(path).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def mirror_version(path: Path) -> tuple[str, str] | None:
+    """The cached S3 ETag and local publication ID. Older sidecars have only an ETag."""
+    record = _read_etag(path)
+    if record is None:
+        return None
+    if not record.strip() or record == _PENDING_ETAG:
+        raise InputChanged(f"{path} has an incomplete mirror publication")
+    etag, _, publication = record.decode().strip().partition("\n")
+    return etag.strip(), publication
+
+
+def mirror_etag(path: Path) -> str | None:
+    """The cached object's ETag, which is independent of how often it was mirrored."""
+    version = mirror_version(path)
+    return version[0] if version is not None else None
+
+
+def _write_etag(path: Path, etag: bytes) -> None:
+    """Atomically replace the sidecar so readers see one complete tag or the pending marker."""
+    part = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as out:
+            part = Path(out.name)
+            out.write(etag)
+        part.replace(_sidecar(path))
+    finally:
+        if part is not None:
+            part.unlink(missing_ok=True)
+
+
 class LakeWriteError(Exception):
     """Raised on a write outside the ``alphalab/`` prefix."""
+
+
+class LakeKeyCollision(Exception):
+    """Raised when an S3 key would land on a mirror path that already holds another key, which differs from it
+    only in letter case (a case-insensitive file system, as on Windows): the mirror cannot hold both."""
 
 
 @dataclass(frozen=True)
@@ -62,6 +129,7 @@ class LakeClient:
                 raise ValueError("LOCAL_STORAGE_PATH environment variable required")
             mirror_root = Path(os.path.expanduser(base)) / "lake"
         self.mirror_root = Path(mirror_root)
+        self.mirrored: set[str] = set()  # prefixes mirrored by this process (``evict_mirrored``)
 
     @cached_property
     def _s3(self):
@@ -82,6 +150,93 @@ class LakeClient:
                 out.append(KeyInfo(obj["Key"], obj["Size"], obj["ETag"].strip('"')))
         return out
 
+    def list_dirs(self, prefix: str) -> list[str]:
+        """Names of the immediate sub-"directories" of ``prefix`` (S3 common prefixes, without the slash)."""
+        out: list[str] = []
+        pages = self._s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix, Delimiter="/")
+        for page in pages:
+            out += [c["Prefix"][len(prefix):].rstrip("/") for c in page.get("CommonPrefixes", [])]
+        return out
+
+    def _cached(self, prefix: str) -> list[Path]:
+        """Mirror data files whose key starts with ``prefix`` (a folder, a single object key or a partial key such
+        as ``.../year=2020.``) that have an ETag sidecar (equal to an S3 object)."""
+        base = self.local_path(prefix.rstrip("/"))
+        if base.is_file():
+            hits = [base]
+        elif base.is_dir():
+            hits = list(base.rglob("*"))
+        elif base.parent.is_dir() and not prefix.endswith("/"):
+            hits = [g for m in base.parent.glob(base.name + "*") for g in ([m] if m.is_file() else m.rglob("*"))]
+        else:
+            return []
+        return [f for f in hits if f.is_file() and not f.name.endswith(".etag") and _sidecar(f).exists()]
+
+    def _copies(self, prefix: str) -> list[Path]:
+        """Mirror files (ETag recorded) whose key starts with ``prefix`` as S3 matches it: case-sensitively, even on
+        a case-insensitive file system, and ``a/b`` also matches ``a/bc/...`` (unlike ``_cached``'s folder
+        reading). Paths are built from the names on disk, so each one's key is its real key."""
+        head, _, tail = prefix.rpartition("/")
+        if head:
+            self.local_path(head)  # refuses a key escaping the mirror root
+        base = self.mirror_root
+        for part in head.split("/") if head else ():
+            if not base.is_dir() or part not in os.listdir(base):  # exact name: Windows paths ignore case
+                return []
+            base = base / part
+        if not base.is_dir():
+            return []
+        hits: list[Path] = []
+        for name in os.listdir(base):
+            if not name.startswith(tail):
+                continue
+            if (m := base / name).is_dir():
+                hits += [Path(d) / f for d, _, files in os.walk(m) for f in files]
+            else:
+                hits.append(m)
+        return [f for f in hits if f.is_file() and not f.name.endswith(".etag") and _sidecar(f).exists()]
+
+    def evict(self, prefix: str) -> tuple[int, int]:
+        """Delete the local mirror files under ``prefix`` that equal an S3 object (sidecar present), with their
+        sidecars. Local-only files are kept. Returns (files deleted, bytes freed)."""
+        n = freed = 0
+        for f in self._cached(prefix):
+            freed += f.stat().st_size
+            f.unlink()
+            _sidecar(f).unlink(missing_ok=True)
+            n += 1
+        return n, freed
+
+    def evict_mirrored(self, under: str = "data/") -> tuple[int, int]:
+        """``evict`` every prefix below ``under`` that this process mirrored (another process's inputs stay)."""
+        n = freed = 0
+        for prefix in sorted(p for p in self.mirrored if p.startswith(under)):
+            a, b = self.evict(prefix)
+            n, freed = n + a, freed + b
+        return n, freed
+
+    def prune(self, max_gb: float | None = None) -> tuple[int, int, int]:
+        """Keep the mirror under ``max_gb`` (default ``ALPHALAB_CACHE_GB`` or 20): delete the least recently used
+        (oldest modification time; readers touch what they read) S3-backed files first, never ``PINNED`` ones.
+        Returns (files deleted, bytes freed, bytes still held)."""
+        cap = int((max_gb if max_gb is not None else float(os.getenv("ALPHALAB_CACHE_GB", DEFAULT_CACHE_GB))) * 1024 ** 3)
+        root = self.mirror_root.resolve()
+        files = [f for f in self.mirror_root.rglob("*") if f.is_file() and not f.name.endswith(".etag")]
+        held = sum(f.stat().st_size for f in files)
+        pinned = tuple(str(root / p) for p in PINNED)
+        victims = sorted((f for f in files if _sidecar(f).exists() and not str(f.resolve()).startswith(pinned)),
+                         key=lambda f: f.stat().st_mtime)
+        n = freed = 0
+        for f in victims:
+            if held - freed <= cap:
+                break
+            size = f.stat().st_size
+            f.unlink()
+            _sidecar(f).unlink(missing_ok=True)
+            freed += size
+            n += 1
+        return n, freed, held - freed
+
     def get_bytes(self, key: str) -> bytes | None:
         try:
             return self._s3.get_object(Bucket=self.bucket, Key=key)["Body"].read()
@@ -89,6 +244,18 @@ class LakeClient:
             if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
                 return None
             raise
+
+    def get_range(self, key: str, start: int, end: int, etag: str) -> bytes:
+        """Bytes ``[start, end)`` of the version of ``key`` listed with ``etag``: one ranged GET that fails with
+        ``InputChanged`` once the object has been replaced, so ranges read in parallel never mix two versions."""
+        try:
+            obj = self._s3.get_object(Bucket=self.bucket, Key=key, Range=f"bytes={start}-{end - 1}",
+                                      IfMatch=f'"{etag}"')
+        except ClientError as exc:
+            if _replaced(exc):
+                raise InputChanged(f"{key} changed after it was listed with ETag {etag}") from exc
+            raise
+        return obj["Body"].read()
 
     def read_json(self, key: str) -> dict | None:
         data = self.get_bytes(key)
@@ -101,24 +268,112 @@ class LakeClient:
             raise ValueError(f"key escapes mirror root: {key!r}")
         return self.mirror_root / key
 
+    def _case_alias(self, key: str, names: dict[Path, list[str]]) -> str | None:
+        """The mirror path (as a key) that ``key`` reaches through an existing folder or file named with other
+        letter case, which a case-insensitive file system resolves to; None when every existing part of its path
+        has exactly its name. ``names`` caches folder listings."""
+        base, parts = self.mirror_root, key.split("/")
+        for i, part in enumerate(parts):
+            if not base.is_dir():
+                return None
+            if base not in names:
+                names[base] = os.listdir(base)
+            if part in names[base]:
+                base = base / part
+                continue
+            if not (base / part).exists():  # nothing there: the rest of the path is new
+                return None
+            other = next((n for n in names[base] if n.lower() == part.lower()), part)  # the file system's match
+            return "/".join([*parts[:i], other, *parts[i + 1:]])
+        return None
+
+    def _case_blind(self) -> bool:
+        """The mirror's file system ignores letter case (Windows, macOS by default)."""
+        self.mirror_root.mkdir(parents=True, exist_ok=True)
+        root = str(self.mirror_root.resolve())
+        return root != root.swapcase() and os.path.exists(root.swapcase())
+
+    def _check_case(self, keys: list[str]) -> None:
+        """``LakeKeyCollision`` unless the mirror can hold each of ``keys`` at exactly its path: none reaches an
+        existing folder or file named with other letter case, and no two of them have folders or names that differ
+        only in case, when the file system ignores case."""
+        names: dict[Path, list[str]] = {}  # folder -> its entries, read once
+        seen: dict[str, str] = {}  # lower-cased folder or key -> as listed
+        blind: bool | None = None
+        for key in keys:
+            if (other := self._case_alias(key, names)) is not None:
+                raise LakeKeyCollision(f"S3 key {key} would land on the mirror's {other}: this file system ignores "
+                                       f"letter case, so the mirror cannot hold both")
+            parts = key.split("/")
+            for i in range(1, len(parts) + 1):
+                sub = "/".join(parts[:i])
+                if (twin := seen.setdefault(sub.lower(), sub)) != sub:
+                    blind = self._case_blind() if blind is None else blind
+                    if blind:
+                        raise LakeKeyCollision(f"S3 keys under {sub} and {twin} would share one mirror path: this "
+                                               f"file system ignores letter case")
+
     def mirror(self, prefix: str, suffixes: tuple[str, ...] = (".parquet", ".json")) -> Path:
-        for info in self.list_keys(prefix):
+        """Bring the mirror of the ``suffixes`` objects under ``prefix`` (a folder, an object key or a partial key)
+        up to date with S3: download what is missing or whose ETag or size differs, and drop the copies (ETag
+        recorded) of objects S3 no longer holds. Local-only files (no ETag recorded) are kept. ``LakeKeyCollision``
+        (before any change) when a listed key would land on a path holding another key that differs from it only
+        in letter case, so the mirror never merges two S3 keys into one folder or file."""
+        self.mirrored.add(prefix)
+        listed = self.list_keys(prefix)
+        held = {info.key for info in listed}
+        self._check_case([info.key for info in listed if info.key.endswith(suffixes)])  # before any change
+        for f in self._copies(prefix):
+            key = f.relative_to(self.mirror_root).as_posix()
+            if key.startswith(prefix) and key.endswith(suffixes) and key not in held:
+                f.unlink()
+                _sidecar(f).unlink(missing_ok=True)
+        for info in listed:
             if not info.key.endswith(suffixes):
                 continue
             dest = self.local_path(info.key)
-            sidecar = _sidecar(dest)
-            if (
-                dest.exists()
-                and sidecar.exists()
-                and sidecar.read_text().strip() == info.etag
-                and dest.stat().st_size == info.size
-            ):
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            sidecar.unlink(missing_ok=True)
-            self._s3.download_file(self.bucket, info.key, str(dest))
-            sidecar.write_text(info.etag)
+            try:
+                if mirror_etag(dest) == info.etag and dest.stat().st_size == info.size:
+                    continue
+            except (InputChanged, FileNotFoundError):
+                pass  # The local entry is incomplete or was evicted. Download it again.
+            self._download_listed(info, dest)
         return self.local_path(prefix)
+
+    def _download_listed(self, info: KeyInfo, dest: Path) -> None:
+        try:
+            obj = self._s3.get_object(Bucket=self.bucket, Key=info.key, IfMatch=f'"{info.etag}"')
+        except ClientError as exc:
+            if _replaced(exc):
+                raise InputChanged(f"{info.key} changed after it was listed with ETag {info.etag}") from exc
+            raise
+
+        part = None
+        try:
+            with closing(obj["Body"]) as body:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as out:
+                    part = Path(out.name)
+                    shutil.copyfileobj(body, out)
+            self._publish_download(part, dest, info.etag)
+        finally:
+            if part is not None:
+                part.unlink(missing_ok=True)
+
+    def _publish_download(self, part: Path, dest: Path, etag: str) -> None:
+        # Downloads can run in parallel. Serialize publication across clients sharing this mirror.
+        with FileLock(self.mirror_root / ".mirror.lock"):
+            previous = _read_etag(dest)
+            _write_etag(dest, _PENDING_ETAG)
+            try:
+                part.replace(dest)
+            except OSError:
+                if previous is None:
+                    clear_etag(dest)
+                else:
+                    _write_etag(dest, previous)
+                raise
+            _write_etag(dest, f"{etag}\n{uuid4().hex}".encode())
 
     @staticmethod
     def _check_writable(key: str) -> None:

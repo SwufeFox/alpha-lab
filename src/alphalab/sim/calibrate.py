@@ -403,7 +403,7 @@ def _missing_fields(b: BrainAlpha, conv: Conventions, store: FeatureStore) -> tu
             if f in mapped_vectors:
                 vectors.add(f)
             continue
-        if store.kind(src) == "VECTOR":
+        if store.kind(src, lo, end) == "VECTOR":
             vectors.add(f)
             body = store.load_vector(src, lo, end)
         else:

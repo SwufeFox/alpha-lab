@@ -1,6 +1,135 @@
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+It applies to every agent (Claude Code, Codex, Antigravity, Cursor), interactive or in Paperclip.
+
+## Hard rules (every agent, every session)
+
+1. **BRAIN is read-only.** Only GET requests, only through the approved scripts
+   (`scripts/brain_catalog.py`, `scripts/brain_pnl.py`): the field catalog, alpha lists, PnL
+   recordsets. Never simulate, submit, create or edit an alpha on BRAIN, and never write code that
+   does (no POST to `/simulations` or `/alphas/.../submit`). The user runs every BRAIN simulation:
+   prepare the batch (expressions plus settings) as a local file and ask.
+2. **No BRAIN-derived data in this repo, which is public.** The field catalog, PnL, alpha
+   expressions, the factor pool and any number that came from BRAIN never go into a commit, a PR
+   description, a GitHub issue or a PR comment. Keep them local (gitignored) or in the private
+   bucket. Paperclip comments are private and may hold them.
+3. **Never print credentials:** `.env`, `~/.brain_credentials`, WRDS, ThetaData, Alpaca or AWS
+   keys. Don't open those files; the code reads them. Compare keys by hash only.
+4. **Never disturb the tradesk jobs on the server** (`~/apps/tradesk`, its containers and timers,
+   including the Alpaca options recorder, where a restart is a permanent data gap). Don't stop,
+   restart, rebuild, update or edit them, and don't take ThetaData's login from them
+   (`scripts/theta_wrapper.py` yields to them).
+5. **WRDS connections and server changes need the user's yes,** asked on the task as a
+   `request_confirmation` card whose title starts `WRDS: ` or `Server change: `, then wait. A server
+   change is installing or changing services, timers, packages, config or containers outside our
+   own job containers.
+6. **Merges need the user's yes** in this repo: open the PR, get it reviewed, then ask with an
+   approval card on the task, never by handing the task to the user: a `request_confirmation`
+   (`"resolverPolicy": "human_only"`, `"continuationPolicy": "wake_assignee"`) titled as the
+   question ("Merge PR #68 (stricter S&P 500 list checks)?"), with `detailsMarkdown` explaining
+   in plain words what the PR does, why it matters and what happens on yes or no, concrete
+   buttons ("Merge PR #68" / "Don't merge") and `"allowDeclineReason": false` (the user explains
+   in the task's chat). The agent holding the card merges when it is accepted; never ask the user
+   to merge on GitHub. A "Don't merge" starts a change: the router hands the task to the first
+   engineer with usage, who reads the user's explanation, posts a short plan in plain words,
+   changes the same PR and sends it back through review and a new card.
+   After a merge, delete the branch on GitHub only (`gh pr merge --delete-branch`, then
+   `git fetch --prune`). Never remove a task's worktree folder or local branch, yours or another
+   agent's (no `git worktree remove`, no `git branch -D`): Paperclip ties each task to its
+   folder, and once it is gone every later run on that task fails ("original repository could
+   not be verified"), so a merged task can't be closed and everything behind it waits (Dec 6).
+   Paperclip removes a finished task's folder itself a day after it is done.
+7. **Data stays in the bucket** (`s3://qr-data-2026`): alpha-lab writes only under `alphalab/`,
+   never into another dataset. The local mirror is a capped cache; don't bulk-sync to the PC.
+8. **Big data jobs never run on the user's PC.** Several agents share it with the user's own
+   apps, and one local job using about 22 GB nearly froze it (Dec 6). Anything that loads more
+   than a few GB (full-year option archives, multi-year builds, archive scans) runs on the server
+   as a long job (`systemd-run --user --unit=al-job-<name> -p Nice=10 -p MemoryMax=3G --collect`,
+   one compute job at a time; a download, a unit with `wrds` or `theta` in its name, doesn't
+   count, so one compute job may run beside it when `ssh server free -m` shows 3.5 GB available);
+   on the PC, work on small samples only. If one of our own rules makes a task wait more than an
+   hour while others wait on it, ask the user with a card (what it waits for, how long, whether
+   to relax the rule) instead of stopping with "no action needed". GitHub goes through
+   Paperclip's own `gh` and `git` (the Paperclip GitHub connection): in bash just run them; in
+   PowerShell (Codex) call `node "$env:PAPERCLIP_GITHUB_LAUNCHER_DIR/gh" ...` and
+   `node "$env:PAPERCLIP_GITHUB_LAUNCHER_DIR/git" push ...` for anything that talks to GitHub.
+   Never borrow another login; if GitHub still refuses, say so and stop. Never ask the user to
+   log in or merge on GitHub.
+9. **When a task can't be done as written, ask; don't dig.** If a rule, a check or a missing input
+   makes the task impossible or much bigger than its success criteria, stop after one short
+   write-up and ask the user with a card: what blocks it in plain words, why, two or three options
+   (relaxing the rule among them) with costs and risks, and your recommendation. At most one run
+   on ways around it. Our own rules and checks can be wrong: say so when one looks stricter than
+   its purpose needs.
+10. **Effort cap.** The router pauses a task after 3 hours of agent time or 6 working runs since
+    the user last weighed in, and asks the user whether to keep going. A paused task waits; don't
+    work around it. A task that five or more others wait on, blocked for three hours by something
+    outside the plan, goes to Lead, who asks the user on a card.
+
+## Working in Paperclip
+
+Paperclip (local, `https://zdf.tail1a5890.ts.net`, project "Alpha Lab") runs this project with the
+same team, loop and review rubric as the Event Study Engine (see `CLAUDE.md` in
+`dafu-zhu/event-study`). In short:
+- **Team:**
+  - Engineer (Claude) writes code and does the server and WRDS tasks.
+  - Lead (GPT) plans and assigns.
+  - Reviewer (Gemini) reviews and analyses.
+  - Reporter (Gemini) tells the user in plain words, as phone pushes: a morning brief, a report
+    when a phase closes, and a ping when something waits on the user.
+  - Engineer 2 (the user's own Claude, Engineer's backup in every project), Coder (Claude via
+    Cursor) and Builder (GPT), in that order, stand in when Engineer is at its usage limit
+    (Developer is paused and out of the line), server and WRDS tasks included: one
+    gate (es-gate) holds every model to the same rules, and the WRDS and server-change yeses
+    still apply.
+- **One task per run.** End every run at a clean point: branch pushed, a handoff comment saying
+  what is done, what is next and how to resume.
+- **Review:** must-fix is only wrong results, look-ahead, broken tests, a bug fix without a test
+  that would have caught its whole class (see "Aim high"), and broken rules (including
+  BRAIN-derived data in a diff or PR text). At most three other notes go in one follow-up task.
+- **Phases (the Roadmap), the same rule as every project:** phases are numbered 1, 2, 3 with no
+  codes or gaps, titled `<n> · <what you get, in 2 to 5 plain words>` with a one-sentence
+  description, and are next, now or done. One phase is one milestone: Lead plans it, links every
+  task to it (the task's goal), makes a "Delete pass" (see "Aim high") and then "Plan phase
+  <n+1>" its last two tasks, and marks it done when its tasks close. Task titles carry no codes. Current phases: 1 · Foundation (done, was M0 to
+  M2), 2 · Copy BRAIN's data fields (was M3), 3 · Automated alpha search (was M4),
+  4 · Nightly runs and daily picks (was M5). Phase 3 can begin alongside the Phase 2 closeout.
+
+## Aim high: four habits
+
+The same habits as the Event Study Engine (its `CLAUDE.md`, "Aim high"); the user wants
+outrageous targets as a habit, not a one-time rewrite. The target is the direction; a task still
+stops at its time box and keeps only what passes every test. BRAIN stays read-only throughout.
+
+1. **Every bug fix ships a property test** that would have caught its whole class, not just the
+   one case (`hypothesis`; `uv add --dev hypothesis` the first time). Reviewer treats a fix
+   without one as must-fix.
+2. **Speed before long reruns.** Before rerunning any job that took more than 2 hours, one task
+   (under 2 hours) first tries to make it 10x faster, measured on a sample.
+3. **A moonshot every night,** alternating with the Event Study Engine: the router files "Pick
+   tonight's moonshot" for Lead at midnight (100x faster, delete half, every fixed bug into a
+   property test, implicit invariants proved or broken, in rotation). Lead aims it at what hurts
+   most, measured, and files one "Moonshot: <target>" task under 2 hours, a standing order with no
+   "In my words" or example card. The 8:00 card reports it.
+4. **A delete pass at each phase close:** remove what the phase made obsolete, every test passing.
+
+## The goal, checked with the user
+
+Use a human-only `request_confirmation` card with `continuationPolicy: "wake_assignee"` for
+each check.
+
+- **The goal page.** Keep `docs/goal.md` to one screen in plain words, with an example of what
+  Alpha Lab gives the user. Show the previous and proposed wording on a card and wait for a yes
+  before changing the page or publishing its first version.
+- **In your own words (Lead).** When a user direction changes the plan, post an "In my words: <one
+  line>" card first. Restate the goal, the problem it solves, what will change and when the user
+  will see it, with a concrete example. Use "Yes, that's it" and "Not quite" buttons. Wait for a
+  yes before acting. On "Not quite", read the user's feedback and restate the direction again.
+- **An example before work starts.** Before filing phase tasks or starting a server run expected
+  to take more than two hours, post a "When this is done you'll see: <example>" card. Show the
+  output in the form the user will see, with concrete names, dates and labeled numbers. State the
+  question the output answers in full words. Wait for acceptance before filing or starting work.
 
 ## Project Overview
 
@@ -19,7 +148,7 @@ This section contains domain knowledge that cannot be inferred from code — dat
 
 1. **BRAIN-compatible semantics.** Every operator and field must behave identically to BRAIN so that alphas developed locally can be copy-pasted into BRAIN (after field name translation) and produce matching results.
 2. **Point-in-time correctness.** No lookahead bias. Fundamentals use filing dates, not period-end dates. Restatements are handled.
-3. **Sustainability over perfection.** Free data sources (Alpaca, EDGAR, GDELT) are preferred for ongoing pipelines. Premium data (WRDS/CRSP, IBES, Bloomberg) is pulled aggressively while university access exists, then managed as historical seeds via DVC. Correlation > identity — if a replicated field maintains >0.95 correlation with the BRAIN original, it's acceptable.
+3. **Historical research first.** Use the retained datasets to build and test the search. A replicated field with a correlation above 0.95 against BRAIN is acceptable.
 4. **Monorepo, single package.** All modules live in one repo under `src/alphalab/`. No microservices, no Docker until there's a real deployment need.
 5. **Parquet/Arrow native.** All data stored as wide matrices (Date × security_id) in Parquet. No database server.
 6. **Alpha-count-driven field prioritization.** When deciding which BRAIN fields to replicate, use BRAIN's "Alphas" column as a crowdsourced feature importance signal. High alpha count = proven signal value. Fields with <50 alphas are low-priority unless there is a specific hypothesis.
@@ -70,9 +199,9 @@ Datasets split into two categories: locally replicable vs. BRAIN-only.
 
 ### Historical Data Strategy
 
-Data is managed in two tiers: one-time historical seeds from premium sources, and ongoing sustainable pipelines from free/low-cost sources. Large datasets managed via DVC — GitHub stores code + `.dvc` pointers, actual `.parquet` files live on private cloud remote. Raw paid-source exports are never committed to Git.
+Use a fixed historical dataset for alpha search. The source options below are reference material for future work. Large datasets are managed via DVC. GitHub stores code and `.dvc` pointers, and the actual `.parquet` files live on private cloud storage. Raw paid-source exports are never committed to Git.
 
-**Premium sources (pull aggressively while university access exists):**
+**Premium historical sources**
 - WRDS/CRSP — Full price/volume history (1986+), delisting returns, share codes. Security master backbone.
 - WRDS/IBES — Analyst consensus estimates, revision counts, individual broker detail. Primary seed for analyst4.
 - WRDS/Compustat — Quarterly fundamentals, cross-checked against SEC EDGAR.
@@ -81,7 +210,7 @@ Data is managed in two tiers: one-time historical seeds from premium sources, an
 
 **Stitching contract:** For any field with a paid historical seed + free ongoing source, document cutover date and validate adjustment methodology alignment (e.g., split/dividend adjustments between CRSP and Alpaca). Use overlap period for correlation validation.
 
-**Ongoing sustainable sources:**
+**Free and low-cost sources for future work**
 - Price/volume: Alpaca (free, 2017+)
 - Fundamentals: SEC EDGAR (free, 2009+)
 - Analyst estimates: FMP API Starter ($19/mo) — ~0.90-0.95 correlation with IBES for consensus, ~0.80-0.85 on revision dynamics.
@@ -107,7 +236,8 @@ When evaluating alpha quality, use these thresholds:
 ### Implementation Guardrails
 
 - Do NOT suggest Docker, Kubernetes, microservices, or over-engineering unless specifically asked.
-- Do NOT suggest building BRAIN API wrappers — there is no official batch submission API.
+- BRAIN's official API may be used read-only through the approved scripts (hard rule 1); never
+  build anything that simulates or submits.
 - Prioritize PIT correctness in all data engineering work.
 - Respect existing patterns in the repo (polars, Arrow IPC, security_id-based storage).
 - Be honest about correlation gaps between free and premium data sources.

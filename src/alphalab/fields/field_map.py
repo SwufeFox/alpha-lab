@@ -26,6 +26,16 @@ FAMILIES: dict[str, dict[str, set | None]] = {
     "risk": {"kind": {"beta", "correlation", "systematic", "unsystematic"},
              "window": {30, 60, 90, 360}, "form": {"share", "variance"}},
     "compustat_events": {"table": {"q", "a"}, "item": None},
+    "option_iv": {"side": {"call", "put", "mean"}, "tenor": None},  # OptionMetrics stdopd (build/features_option8)
+    "option_hv": {"kind": {"historical", "parkinson"}, "window": None},
+    "option_pcr": {"measure": {"oi", "vol"}, "tenor": None},
+    "option_breakeven": {"side": {"call", "put", "option"}, "tenor": None},  # OptionMetrics per-expiry aggregates
+    "option_forward": {"tenor": None},  # stdopd forward (build/features_option9)
+    "option_skew": {"tenor": None},  # 90% - 110% moneyness mean IV, per-contract quotes (build/features_option8)
+    "ravenpack": {"score": None, "group": None},  # RavenPack DJ+PR daily means (build/features_news18)
+    "xbrl_fact": {"freq": {"a", "q"}},  # SEC companyfacts, tags in configs/fnd2_xbrl.yaml (build/features_fnd2)
+    # GICS / GICS x NAICS-6 groups rolled up below k universe members (build/features_pv13)
+    "pv13_group": {"base": {"gics", "gics_naics"}, "min": None, "universe": {"TOP3000", "TOP1000", "TOP500", "ALL"}},
     "brain_only": {},
 }
 
@@ -34,7 +44,7 @@ FAMILIES: dict[str, dict[str, set | None]] = {
 class FieldSpec:
     id: str
     dataset: str
-    kind: Literal["MATRIX", "VECTOR"]
+    kind: Literal["MATRIX", "VECTOR", "GROUP"]
     family: str
     params: dict
     status: tuple[str, ...]
@@ -44,7 +54,7 @@ def _validate(spec: FieldSpec) -> None:
     def bad(msg: str) -> ValueError:
         return ValueError(f"field {spec.id!r}: {msg}")
 
-    if spec.kind not in ("MATRIX", "VECTOR"):
+    if spec.kind not in ("MATRIX", "VECTOR", "GROUP"):
         raise bad(f"unknown kind {spec.kind!r}")
     allowed = FAMILIES.get(spec.family)
     if allowed is None:

@@ -14,15 +14,15 @@ settings and the same tests, plus a local **factor pool** that plays the role of
 correlation checks. Nothing is submitted to BRAIN by the system: the user pastes expressions into BRAIN, runs them,
 and submits.
 
-Second, longer-term goal (from CLAUDE.md, unchanged): the same alphas can later drive independent portfolio
-strategies. That is why the data must keep updating after the school subscriptions end on **2026-12-09**.
+The same alphas can later drive independent portfolio strategies. The search and local evaluation for this
+roadmap use a fixed snapshot of the retained historical datasets.
 
 ## 2. Goals, non-goals, anti-goals
 
 Goals
-- G1. Every US-equity dataset the user can reach (WRDS, TAQ, ThetaData, lake sources), 2010-01-04 → today, in
-  alpha-lab's own source-agnostic schema, in the private Hetzner S3 lake, with the source of every value recorded.
-- G2. A security master that keeps working after CRSP ends.
+- G1. Retained US-equity datasets from WRDS, TAQ, ThetaData and the lake, normalized in Alpha Lab's private
+  Hetzner S3 lake with the source of every value recorded.
+- G2. A security master that reconciles CRSP history with the lake master for the research snapshot.
 - G3. A local simulator whose results track BRAIN closely enough that local screening predicts BRAIN outcomes.
   Proven on 20 BRAIN calibration alphas (daily PnL already downloaded), then the full 101 Formulaic Alphas run as the
   stability test.
@@ -48,7 +48,6 @@ Anti-goals (would be failure even if "it works")
 
 ## 3. Constraints and facts
 
-- **Deadline**: WRDS, TAQ (via WRDS), ThetaData (Standard) and Databento school access all end 2026-12-09.
 - **Lake**: `s3://qr-data-2026` (Hetzner Object Storage fsn1, profile `hetzner-fsn1`), owned by the tradingview repo
   (`~/apps/tradingview/datalake/`, docker image `itradespy-datalake`). Lake rules: server-side jobs, write final keys,
   never modify other datasets, a `.meta` per dataset, `available_at` column for point-in-time use.
@@ -81,7 +80,7 @@ Anti-goals (would be failure even if "it works")
   - PnL is cumulative dollars. Returns are annual PnL / $10M, i.e. a $20M book with $10M per side.
   - 1,236 PnL days vs 1,258 NYSE sessions: the gap is unexplained and the simulator must reproduce it.
 - **Research windows** (user decision): BRAIN comparisons on 2019–2023. Local pool: IS 2014-01-01 → 2023-12-31
-  (10 years, the IS ladder's full length), OS 2024-01-01 → today, never used for selection.
+  (10 years, the IS ladder's full length), OS from 2024-01-01 through the available snapshot, never used for selection.
 - **CLAUDE.md is stale** on three points this design changes:
   - BRAIN has an official API; read-only use is approved.
   - Submission criteria are now the consultant ones above.
@@ -98,7 +97,7 @@ Raw pulls into the lake (vendor-shaped, normalized later). Scripts are in `scrip
 | WRDS extra: CRSP↔TAQ/OptionMetrics/IBES links, TAQ daily intraday indicators `wrds_iid` 2009–2026 | `data/wrds_us/` | done (RavenPack event-study table: no access) |
 | WRDS extra2: Compustat Snapshot PIT (quarterly/annual versions with valid-from/to), cssecurity, Markit securities lending 2009–2026, IBES guidance, CIQ key developments, Thomson insiders, S&P 500 membership, JKP characteristics (USA), 13F | `data/wrds_us/` | running, ~4 h |
 | TAQ trades → 1-minute bars, 2010-01 → 2026-11 | `data/equity/taq/bars_1m/` | running, ~1,500/4,243 sessions |
-| ThetaData Standard EOD greeks + OI, ~6,500 names in 3 tiers, 2025-10-01 → last session | `data/option/thetadata/universe_eod/` | running; yields to tradingview jobs; re-runs until 2026-12-09 |
+| ThetaData Standard EOD greeks + OI, ~6,500 names in 3 tiers, 2025-10-01 → last session | `data/option/thetadata/universe_eod/` | running under the wrapper; yields to tradingview jobs |
 | BRAIN catalog USA/D1/TOP3000: 14 datasets, 4,367 fields with alpha counts and descriptions | `configs/brain_fields/` (local only) | done |
 | BRAIN calibration: 20 Alpha101 alphas, screenshot metrics + yearly table + daily PnL from API | `configs/brain_calibration/` (local only) | done |
 
@@ -145,7 +144,7 @@ BRAIN's "no automation as the source of ideas" rule.
    - The format must also hold **VECTOR** fields, i.e. a list per cell. 1,387 of the 4,367 catalog fields are VECTOR:
      800 of news12's 875, 312 in fundamental6, 219 in analyst4, 50 in news18. Choose the format in M1 with that in
      mind.
-   - VECTOR fields and the matching `vec_*` operators are built when their dataset's turn comes (M3/M6). Each field's
+   - VECTOR fields and the matching `vec_*` operators are built when their dataset comes into scope. Each field's
      list contents are inferred from its description and validated with probe alphas.
 
 **Identity: master** (`alphalab/master/`)
@@ -158,9 +157,8 @@ BRAIN's "no automation as the source of ideas" rule.
     Markit dxlid.
   - `classification`: PIT GICS sector/industry/subindustry plus exchange.
   - `corporate_actions`, `calendar` (NYSE sessions).
-- History 2010–2020 comes from CRSP CIZ plus the WRDS link tables. 2021+ comes from the lake master, which is
-  ongoing and maintained by the lake's own jobs, so the master survives CRSP's end. The two are reconciled on their
-  overlap (2021-01 → 2026-10); disagreements are reported, not silently resolved.
+- History 2010–2020 comes from CRSP CIZ plus the WRDS link tables. Later history comes from the lake master.
+  Reconcile the two sources over their overlap (2021-01 → 2026-10) and report disagreements.
 
 **Universes** (`alphalab/universe/top{3000,2000,1000,500,200}/`)
 - Daily membership approximating BRAIN's TOPN (liquidity-ranked).
@@ -169,20 +167,19 @@ BRAIN's "no automation as the source of ideas" rule.
 
 **Normalized panels** (long format, partitioned by year)
 
-| Table | History source | Ongoing source after 2026-12-09 |
-|---|---|---|
-| equity_daily (OHLC, vwap, volume, returns incl. delisting, shares, cap, adjustment factors) | CRSP CIZ to 2026-10-30 | lake daily equity source; cutover and overlap check required |
-| fundamentals_pit (item, value, fiscal period, valid_from, valid_to) | Compustat Snapshot PIT (`wrds_csq_pit`/`wrds_csa_pit`); fall back to fundq + rdq/lag rule only where Snapshot is missing | SEC EDGAR XBRL (existing pipeline), mapped item-by-item, correlation-checked on overlap |
-| estimates (consensus, detail, revisions, actuals, surprises, recs, targets, guidance) | IBES | none free; FMP or similar is a later user decision |
-| options_daily (IV by tenor and delta/moneyness, volume, OI) | OptionMetrics stdopd/vsurfd to 2025-12; ThetaData 2025-10 → 2026-12-08 (Q4-2025 overlap for stitching) | none; later decision |
-| intraday_1m | TAQ bars 2010 → 2026-11 | lake Alpaca minute bars (2016+) |
-| news_events | RavenPack DJ; CIQ key developments | none; later decision |
-| short_interest / securities_lending / insiders / holdings | Compustat sec_shortint; Markit; Thomson insiders; 13F | FINRA short interest; SEC Form 4 / 13F (free); no lending source |
+| Table | Historical source |
+|---|---|
+| equity_daily (OHLC, vwap, volume, returns incl. delisting, shares, cap, adjustment factors) | CRSP CIZ to 2026-10-30 |
+| fundamentals_pit (item, value, fiscal period, valid_from, valid_to) | Compustat Snapshot PIT (`wrds_csq_pit`/`wrds_csa_pit`). Fall back to fundq + rdq/lag rule only where Snapshot is missing. |
+| estimates (consensus, detail, revisions, actuals, surprises, recs, targets, guidance) | IBES |
+| options_daily (IV by tenor and delta/moneyness, volume, OI) | OptionMetrics stdopd/vsurfd to 2025-12 and retained ThetaData observations (Q4-2025 overlap for stitching) |
+| intraday_1m | TAQ bars 2010 → 2026-11 |
+| news_events | RavenPack DJ and CIQ key developments |
+| short_interest / securities_lending / insiders / holdings | Compustat sec_shortint, Markit, Thomson insiders, and 13F |
 
-**Why the after-Dec-9 gaps matter less than they look.** BRAIN simulates on its own data, so local data only has to
-support pre-screening over the 2014–2023 IS window, which the pulls cover. Ongoing data matters for (a) local OS
-monitoring past 2026-12 and (b) the later trading goal. Datasets without an ongoing source are marked
-`history_only` in the field map. Search may still use them; OS tracking for those alphas stops at the data end.
+The local snapshot supports pre-screening over the 2014–2023 IS window where coverage is sufficient.
+Fields with historical-only coverage carry the `history_only` qualifier in the field map. Search can use
+them for periods they cover. Report the last covered session with each out-of-sample result.
 
 **Point-in-time rules**
 - Every feature value is usable only from its `available_at`.
@@ -286,6 +283,11 @@ One run = a budgeted batch of hypotheses.
    - id, statement, economic mechanism, citation;
    - BRAIN fields, expected sign, horizon;
    - template family, variant budget.
+
+   Cards are stored with their run (`alphalab.search.run_state`, private: `alphalab/search/runs/<run_id>/run.db`):
+   the snapshot id with a fingerprint per input field, the base settings, the run budget, and one checkpoint per
+   trial (expression, settings, snapshot identity, status, result). A stopped run resumes without repeating a
+   finished trial or charging one twice, and a run folder reopened under another configuration is refused.
 3. **Generation**: an LLM writes the base BRAIN expression from the card, restricted to the operators *this account*
    can use and to field ids. The operator list comes from BRAIN's read-only `GET /operators`, exported with the
    catalog; that is the same approval as the catalog export. A parser and unit check reject invalid expressions
@@ -299,6 +301,18 @@ One run = a budgeted batch of hypotheses.
    - neutralization from {MARKET, INDUSTRY, SUBINDUSTRY}.
 
    Every variant tried is counted against the card.
+
+   Steps 3 and 4 live in `alphalab.search.generation`. A provider answers a structured request with one JSON
+   object: an expression whose main lookback is written as `WINDOW`, the base window, a rationale and the expected
+   sign. The answer is checked at every grid window (BRAIN syntax, operators, fields, a dry run through the DSL).
+   Look-ahead is refused in every branch, whatever the data: each lookback and offset must be a fixed whole number,
+   at least 0, worked out exactly as the evaluator does, and no operator may be renamed. As a second guard, values
+   on earlier sessions of the dry run must not change when later sessions are added.
+   Variants run nearest-first from the base, duplicates count once, and the list stops at the card's trial cap and
+   never above 24; a grid may only narrow the approved values.
+   Each candidate keeps its rationale, sign and citation. The generation is saved with the run, so a resumed run
+   does not ask the provider again. The first cards come from a few published ideas (price, volume, fundamentals)
+   whose generic inputs a private local file binds to field ids.
 5. **Screening**, cheap to expensive, in BRAIN's status order: weight → correlation vs pool → IS ladder → fitness →
    sub-universe (TOP1000/TOP500) → turnover.
 6. **Robustness gates**, all required:
@@ -306,6 +320,30 @@ One run = a budgeted batch of hypotheses.
      result is a plateau, not a spike.
    - The sign matches the hypothesis.
    - Each of the last 5 IS years has positive Sharpe, or at most one non-positive year.
+
+   Steps 5 and 6 and the ranking live in `alphalab.search.screening`. Each candidate runs on the selection window
+   only, as a checkpointed trial of the run, and records every check line, BRAIN's status message and its first
+   failing check. That order follows `brain/checks.py` (turnover before sub-universe), so the first failure always
+   matches BRAIN's message. A neighbour is a declared variant one grid step away in window or neutralization; one
+   declared but not screened fails the plateau gate. "0.85 × the ladder" scales the ladder's PASS bars and keeps its
+   FAIL bar (1.59), as BRAIN's status bands do. The selection window is the snapshot's fixed 2014–2023, which no caller
+   can widen. Screening and ranking refuse any input dated outside it, pool members' IS PnL included. A run compares
+   every screen with the pool members and check config it first used, and with their IS PnL and Sharpe as they were,
+   so a resumed run never mixes pool states or pools. The correlation decision uses the configured cutoff and Sharpe
+   margin. Eligible candidates are ordered by the pool score of step 9 (trials charged to the card in the
+   run, max correlation to submitted alphas); a trial two cards share is ranked once, for the card it was charged to,
+   with that card's sign; ties go to the variant fewest grid steps from its base.
+
+   The held-out results live in `alphalab.search.holdout`. A finished run's eligible candidates are frozen with the
+   run, in rank order, with their settings and in-sample screen evidence, before any held-out session is read. The
+   freeze ranks the run's own selection records, so held-out outcomes cannot change the IDs or their order. Each
+   frozen candidate then runs on the snapshot's actual holdout (2024 through its last session with returns). The run
+   records the first and last session with positions, the Sharpe and the turnover, and says when coverage is
+   insufficient: no holdout, a missing field, or positions on fewer than 250 sessions. The candidate is then added to
+   the private pool and admitted on its selection-period checks and selection PnL; held-out numbers play no part in
+   admission. A pool entry for the same alpha written from other evidence (another run or window) is left as it is
+   and reported as existing. The run is bound to its holdout before any pool write, so a measure that is interrupted
+   resumes on the same holdout, without running a recorded candidate again or adding a pool entry twice.
 7. **Revision**: on failure, the LLM gets the BRAIN-style message plus metrics and proposes at most 3 targeted
    revisions per card (e.g. decay for turnover, ranking for concentration, group neutralization for crowding).
 8. **Crowding prior**:
@@ -338,6 +376,19 @@ One run = a budgeted batch of hypotheses.
 4. **Routing.** Every call records its provider in the card history, so yield per provider is measurable. Both
    providers' outputs pass the same parser, unit check and simulator gates. Nothing an LLM writes is trusted without
    them.
+
+   This lives in `alphalab.search.providers`. Each call runs in a fresh empty folder, with API keys removed from
+   its environment; Claude also runs with `--safe-mode --tools ""` and a short system prompt.
+   - Before a prompt is sent, the CLI's own login check (`claude auth status --json`, `codex login status`) must
+     show the subscription login. Any other login, an API key included, closes that provider for the run. Claude's
+     answer counts only from a session whose stream shows no API key.
+   - A refused answer raises the same error type with a fixed message naming the provider and what was wrong, never
+     the answer. The checks' own messages go, keys removed, only to the private log.
+   - Every call goes to the run's private log: provider, outcome, usage windows, tokens, and the gate after the call.
+     An accepted generation and its log entry are written in one transaction, as are a stop and its reason. If that
+     write fails, the call is still logged as `unsaved`, with its closure, when the log can be written.
+   - When every provider is closed, the router stops the run and logs the stop. A resumed run keeps a closure whose
+     reset time is still ahead.
 5. **Caveat** (from Anthropic's published terms). Subscription limits "assume ordinary, individual usage". A nightly
    personal generator on the user's own machine is not the prohibited third-party case, but it is automated use.
    Keeping volume moderate (the 80% gate does this) is part of the design.
@@ -389,7 +440,7 @@ feature matrices and runs thousands of simulations.
 
 | Where | What |
 |---|---|
-| Server | Raw ingestion (lake jobs, unchanged). Incremental normalized/feature builds as systemd user timers with `MemoryMax`/`CPUQuota`/`nice`, so tradingview keeps priority. Hosts the S3 state. |
+| Server | Hosts the S3 research snapshot. Any necessary builds from retained history follow the resource limits in CLAUDE.md. |
 | Local PC (16 cores, 31 GB) | Search, OS tracking of pooled alphas, pool admission, report. Runs nightly as a Windows Task Scheduler job with "run as soon as possible after a missed start", so a night with the PC off is caught up, not lost. The user approved running on the PC. |
 
 - Both sides use the same uv-managed code and the same S3 state. The pool registry lives on the side that writes it
@@ -398,20 +449,18 @@ feature matrices and runs thousands of simulations.
   larger.
 - No Docker (per the CLAUDE.md guardrail); the lake's docker image stays the lake's.
 
-**Nightly sequence** (after US close and the lake's evening/nightly groups):
-1. Incremental normalized plus features update.
-2. OS update of every pooled alpha (append daily PnL).
-3. Search run within budget.
-4. Pool admission.
-5. Report.
+**Nightly sequence**
+1. Run the search within budget against the research snapshot.
+2. Apply pool admission checks and save the results.
+3. Write the report, including the out-of-sample assessment on the retained data.
 
 ### 6.7 Daily handoff and monitoring (step 6)
 
 The daily report (markdown in `s3://.../alphalab/reports/date=D/`, optionally pushed as a notification) covers:
 - the handoff list;
 - pool growth, and yield per hypothesis source;
-- OS decay of pooled and submitted alphas (rolling Sharpe vs IS);
-- data freshness and gaps;
+- available OS performance of pooled and submitted alphas (rolling Sharpe vs IS);
+- snapshot coverage and gaps;
 - job health;
 - LLM spend.
 
@@ -421,14 +470,13 @@ way the crowding prior learns. `alab pool record` remains for manual corrections
 
 ## 7. Decided by the user
 
-- Scope: US stocks, 2010-01-04 → today, all school subscriptions. Futures skipped because BRAIN has no fields for
-  them.
+- Scope: the retained US-stock history. Futures are outside this research scope.
 - Storage in the Hetzner lake. Own source-agnostic schema with the source remembered. Develop locally, run on the
   server.
-- Security master: lake master plus CRSP history under `alphalab/master/`, sustainable after CRSP.
-- ThetaData covers after OptionMetrics' 2025 end; TAQ pulled; WRDS 2FA done; full pulls before 2026-12-09.
+- Security master: lake master plus CRSP history under `alphalab/master/`.
+- The historical options snapshot uses ThetaData coverage after OptionMetrics' retained history.
 - Step 2 uses the 101 Formulaic Alphas. Calibration on BRAIN 2019–2023 (20 alphas, screenshots plus API PnL).
-- Consultant criteria; local IS 2014–2023, OS 2024 → today.
+- Consultant criteria. Local IS covers 2014–2023 and OS uses the available snapshot from 2024 onward.
 - Own pool with BRAIN names and syntax. BRAIN's correlation method is used as the approximation. No direct BRAIN
   submission.
 - Step 3 approach C with the five additions. Read-only BRAIN API for the catalog and calibration PnL.
@@ -461,9 +509,8 @@ way the crowding prior learns. `alab pool record` remains for manual corrections
 - The exact simulator step order and delay convention, the TOPN rule and the 1,236-day PnL calendar, all by
   calibration.
 - Normalized table schemas beyond the columns named here; partitioning; the local feature cache format.
-- The XBRL ↔ Compustat item mapping for fundamental6's ongoing source.
 - ATM IV by tenor from ThetaData contract-level greeks, matched to stdopd on the Q4-2025 overlap.
-- Prompt design for generation and revision; the hypothesis-card store format.
+- Prompt design for generation and revision.
 - Report layout.
 
 ## 10. Questions for the user
@@ -474,10 +521,11 @@ None open. Q1 (BRAIN time and read-only API scope) and Q2 (LLM channel) were ans
 
 | Milestone | Content | Closes |
 |---|---|---|
-| M0 (→ 12-09) | Finish and verify all pulls: manifests, row counts, spot checks vs known values; last ThetaData run on 12-08 | step 1 (raw) |
+| M0 | Verify the retained pulls with manifests, row counts and spot checks | step 1 (raw) |
 | M1 | Master + universes + equity_daily + pv1 features; simulator; calibration report; Alpha101 baseline | step 2 |
 | M2 | Test suite; pool registry, admission and export CLI | step 4 core |
 | M3 | fundamentals_pit → fundamental6, estimates → analyst4, model51; probe-alpha validation | step 1 (normalized, core) |
 | M4 | Search loop v1 locally: cards from JKP + catalog, generation, variants, screening, revision | step 3 |
 | M5 | Server deployment, nightly timers, daily report, BRAIN feedback | steps 5–6 |
-| M6 | Options, news and intraday features; ongoing-source stitching after 12-09; CLAUDE.md refresh | remaining |
+
+Additional options, news and intraday features can be considered separately after this roadmap.

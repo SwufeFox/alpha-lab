@@ -16,7 +16,7 @@ dependencies = [
     "arelle-release>=2.36.0",
     "dotenv>=0.9.9",
     "lxml>=6.0.2",
-    "polars>=1.36.1",
+    "polars>=1.36.1,<2",  # builders rely on 1.x semantics; uv.lock pins the exact version
     "pyarrow>=22.0.0",
     "pyyaml>=6.0.3",
     "rapidfuzz>=3.14.3",
@@ -29,6 +29,7 @@ dependencies = [
     "numba>=0.64.0",
     "boto3>=1.44.17",
     "psutil>=7.2.2",
+    "filelock>=3.20.2",
     "fastapi>=0.115",
     "pydantic>=2.7",
     "uvicorn>=0.34",
@@ -55,6 +56,8 @@ path = "src/alphalab/__init__.py"
 [tool.hatch.build.targets.wheel.force-include]
 "configs/alpha101_brain.yaml" = "alphalab/_config/alpha101_brain.yaml"
 "configs/brain_consultant_tests.yaml" = "alphalab/_config/brain_consultant_tests.yaml"
+"configs/fnd2_compustat.yaml" = "alphalab/_config/fnd2_compustat.yaml"
+"configs/fnd2_xbrl.yaml" = "alphalab/_config/fnd2_xbrl.yaml"
 "configs/field_map.yaml" = "alphalab/_config/field_map.yaml"
 "configs/repair_playbook.yaml" = "alphalab/_config/repair_playbook.yaml"
 "configs/sim_conventions.yaml" = "alphalab/_config/sim_conventions.yaml"
@@ -70,6 +73,7 @@ dev = [
     "jupyter>=1.1.1",
     "nbconvert>=7.17.0",
     "ipykernel>=7.2.0",
+    "hypothesis>=6.170.32",
 ]
 
 [tool.coverage.run]
