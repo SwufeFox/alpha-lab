@@ -17,6 +17,11 @@ uv run alab [OPTIONS]
 | `--top-3000` | Download monthly top 3000 universe snapshots |
 | `--features` | Build feature wide tables from raw data |
 | `--translate EXPR` | Print a local expression in BRAIN FASTEXPR |
+| `serve` | Open the local research dashboard on the loopback interface |
+| `search run` | Run a budgeted search on a historical snapshot or resume a checkpoint |
+| `search report` | Evaluate a frozen shortlist on the holdout and save a private report |
+| `search nightly` | Run or resume one scheduled search and publish its private report and status |
+| `search brief` | Show a date’s search status and expiring links to its private report |
 | `build check-vwap` | Check TOP3000 TAQ VWAP coverage, null-close rows and the rebuilt pv1 feature in the local mirror |
 | `sim calibrate --grid-size batch2 --local-only` | Compare batch-two simulator conventions and save the private report locally |
 | `sim calibrate --grid-size brain-full` | Compare the upstream VWAP execution, adjustment, and universe conventions |
@@ -85,4 +90,5 @@ Set in `.env` (see [`.env.example`](../.env.example)):
 | `ALPACA_API_SECRET` | Yes | Alpaca API secret |
 | `SEC_USER_AGENT` | Yes | Email for SEC EDGAR (e.g., `you@example.com`) |
 | `OpenFIGI_API_KEY` | No | OpenFIGI key for symbol rebrand detection |
+| `ALPHALAB_CALIB_DIR` | No | Private folder outside the checkout for calibration exports and field probes |
 | `ALPHALAB_CACHE_GB` | No | Enable automatic mirror pruning after `build fundamentals` and `build features`. Explicit `cache prune` defaults to 20 GB. |

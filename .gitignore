@@ -12,6 +12,7 @@ build/
 !src/alphalab/build/
 develop-eggs/
 dist/
+/pages/node_modules/
 downloads/
 eggs/
 .eggs/

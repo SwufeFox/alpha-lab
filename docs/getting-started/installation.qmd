@@ -12,7 +12,7 @@ title: "Installation"
 ## Install
 
 ```bash
-git clone https://github.com/dafu-zhu/alpha-lab.git
+git clone https://github.com/SwufeFox/alpha-lab.git
 cd alpha-lab
 uv sync
 cp .env.example .env   # then fill in credentials

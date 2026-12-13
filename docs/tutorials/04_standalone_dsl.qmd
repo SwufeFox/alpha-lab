@@ -99,7 +99,7 @@ print(alpha.head())
 
 Both approaches support:
 
-- All 68 operators (time-series, cross-sectional, group, etc.)
+- All 79 operators (time-series, cross-sectional, group, etc.)
 - Multi-line expressions with variables
 - Boolean conditions and `trade_when`
 

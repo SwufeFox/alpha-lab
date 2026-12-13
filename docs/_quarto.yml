@@ -23,7 +23,7 @@ website:
             href: cli.qmd
     right:
       - icon: github
-        href: https://github.com/dafu-zhu/alpha-lab
+        href: https://github.com/SwufeFox/alpha-lab/
   sidebar:
     - title: "Getting Started"
       contents:

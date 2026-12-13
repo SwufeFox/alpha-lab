@@ -2,7 +2,7 @@
 title: "Operator Optimization Methodology"
 ---
 
-AlphaLab operators work on wide Polars DataFrames with one row per date and one value column per security. Time-series operators work down each security column. Cross-sectional and group operators work across securities on each date. The operator wrappers keep the date column and rebuild a wide result. [Operator reference](../operators.qmd) · [Operator source](https://github.com/dafu-zhu/alpha-lab/tree/main/src/alphalab/dsl/operators)
+AlphaLab operators work on wide Polars DataFrames with one row per date and one value column per security. Time-series operators work down each security column. Cross-sectional and group operators work across securities on each date. The operator wrappers keep the date column and rebuild a wide result. [Operator reference](../operators.qmd) · [Operator source](https://github.com/SwufeFox/alpha-lab/tree/main/src/alphalab/dsl/operators)
 
 ## Time-Series Operators
 
@@ -34,9 +34,9 @@ For group backfill, let $C_g(k)$ count the valid observations of group $g$ in ro
 
 ## Historical Benchmarks
 
-The February 27, 2026 baseline and intermediate thread-pool reports record 2,262 rows × 5,705 DataFrame columns, including the date. For example, the baseline records 1,840.79 s for `ts_regression` and the intermediate report records 264.30 s after column parallelization. The separate dated time-series report records 1,970.01 s for the same operator. The original benchmark script timed a single call with `tracemalloc` enabled. The intermediate verification script timed one call after a warmup. [Baseline report](https://github.com/dafu-zhu/alpha-lab/blob/main/reports/benchmark_baseline.json) · [Intermediate report](https://github.com/dafu-zhu/alpha-lab/blob/main/reports/benchmark_optimized.json) · [Dated report](https://github.com/dafu-zhu/alpha-lab/blob/main/reports/benchmark_2026-02-27.json)
+The February 27, 2026 baseline and intermediate thread-pool reports record 2,262 rows × 5,705 DataFrame columns, including the date. For example, the baseline records 1,840.79 s for `ts_regression` and the intermediate report records 264.30 s after column parallelization. The separate dated time-series report records 1,970.01 s for the same operator. The original benchmark script timed a single call with `tracemalloc` enabled. The intermediate verification script timed one call after a warmup. [Baseline report](https://github.com/SwufeFox/alpha-lab/blob/main/reports/benchmark_baseline.json) · [Intermediate report](https://github.com/SwufeFox/alpha-lab/blob/main/reports/benchmark_optimized.json) · [Dated report](https://github.com/SwufeFox/alpha-lab/blob/main/reports/benchmark_2026-02-27.json)
 
-The later profiling notes in issue #50 report the following results on 4,455 rows × 4,887 securities. The profiling script warms both regression paths before measurement and times each quantile driver once, with no explicit quantile warmup. The quantile figures have an unspecified JIT cache state. Keep these measurements with their original workload and timing protocol. [Issue #50](https://github.com/dafu-zhu/alpha-lab/issues/50) · [Profiling script](https://github.com/dafu-zhu/alpha-lab/blob/main/scripts/profile_new_operators.py)
+The later profiling notes in issue #50 report the following results on 4,455 rows × 4,887 securities. The profiling script warms both regression paths before measurement and times each quantile driver once, with no explicit quantile warmup. The quantile figures have an unspecified JIT cache state. Keep these measurements with their original workload and timing protocol. [Upstream issue #50](https://github.com/dafu-zhu/alpha-lab/issues/50) · [Profiling script](https://github.com/SwufeFox/alpha-lab/blob/main/scripts/profile_new_operators.py)
 
 <div class="table-wrapper">
 
@@ -53,7 +53,7 @@ The later profiling notes in issue #50 report the following results on 4,455 row
 
 ## Benchmark One Operator
 
-From the repository root, run the Gaussian `quantile` benchmark on a seeded synthetic fixture of 1,000 rows × 1,000 securities with approximately 5% missing values. The test measures the full operator call, including DataFrame conversion and reconstruction. It runs one untimed warmup and reports the median of three timed calls in milliseconds. [Benchmark test](https://github.com/dafu-zhu/alpha-lab/blob/main/tests/performance/test_benchmark_operators.py)
+From the repository root, run the Gaussian `quantile` benchmark on a seeded synthetic fixture of 1,000 rows × 1,000 securities with approximately 5% missing values. The test measures the full operator call, including DataFrame conversion and reconstruction. It runs one untimed warmup and reports the median of three timed calls in milliseconds. [Benchmark test](https://github.com/SwufeFox/alpha-lab/blob/main/tests/performance/test_benchmark_operators.py)
 
 ```bash
 uv run --group dev pytest -s tests/performance/test_benchmark_operators.py::test_quantile

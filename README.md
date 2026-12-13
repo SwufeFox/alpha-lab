@@ -1,9 +1,9 @@
 # AlphaLab
 
-[![Tests](https://github.com/dafu-zhu/alpha-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/dafu-zhu/alpha-lab/actions/workflows/tests.yml)
+[![Tests](https://github.com/SwufeFox/alpha-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/SwufeFox/alpha-lab/actions/workflows/tests.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 
-AlphaLab is a local-first platform for US equity alpha research. Evaluate WorldQuant BRAIN-style expressions in Python and run backtests against a local market-data mirror.
+[AlphaLab](https://github.com/SwufeFox/alpha-lab/) is a local-first platform for US equity alpha research. Evaluate WorldQuant BRAIN-style expressions in Python and run backtests against a local market-data mirror.
 
 After building the public-data features, evaluate an expression with the Python API.
 
@@ -45,7 +45,7 @@ Data is sourced from [Alpaca](https://alpaca.markets/) (daily OHLCV, 2017+), [SE
 ### Install
 
 ```bash
-git clone https://github.com/dafu-zhu/alpha-lab.git
+git clone https://github.com/SwufeFox/alpha-lab.git
 cd alpha-lab
 uv sync
 cp .env.example .env
@@ -123,9 +123,34 @@ This project is under active development toward a full local WorldQuant BRAIN ex
 - [x] **Local backtests and dashboard** — Run individual expressions or Alpha101 on a lake mirror.
 - [x] **WQ field translation** — Translate mapped fields and supply account-specific identifiers when needed.
 - [x] **M3 field builders and probes** — Build lake features and score their BRAIN probe results.
-- [ ] **Simulator acceptance** — Verify the configured conventions against private BRAIN exports and market data. [Issue #54](https://github.com/dafu-zhu/alpha-lab/issues/54)
+- [ ] **Simulator acceptance** — Verify the configured conventions against private BRAIN exports and market data. [Acceptance checks](docs/reference/backtest.qmd)
 - [ ] **More operators** — Jump decay and the two turnover-targeted operators need reference results for calibration.
 - [ ] **More data fields** — Short interest, ETF holdings, and option-derived fields require source validation.
+
+## Public website
+
+The [Pages frontend](pages/) builds the landing page and searchable reference from the public chapters in [the documentation sidebar](docs/_quarto.yml). The examples use synthetic inputs. The build never runs the Python examples or needs market data, API keys, or a `.env` file. The [research dashboard](docs/reference/dashboard.qmd) runs separately on your machine.
+
+With Node.js 20 or later, run these commands from the repository root.
+
+```bash
+cd pages
+npm ci
+npm run build
+npm run preview
+```
+
+Open [the local preview](http://127.0.0.1:4173). To deploy on [Cloudflare Pages](https://developers.cloudflare.com/pages/framework-guides/deploy-anything/), connect [SwufeFox/alpha-lab](https://github.com/SwufeFox/alpha-lab/) with the following settings.
+
+| Setting | Value |
+| --- | --- |
+| Production branch | `main` |
+| Framework preset | None |
+| Root directory | `pages` |
+| Build command | `npm run build` |
+| Build output directory | `dist` |
+
+For a direct upload, publish only the contents of `pages/dist/`. Keep the repository root, local data and private reports out of the deployment.
 
 ## Development
 

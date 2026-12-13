@@ -4,7 +4,7 @@ title: "Data Fields"
 
 68 pre-built data fields stored as wide matrices (Date × security_id) in Arrow IPC format at `data/features/{field}.arrow`. Use any field name directly in alpha expressions.
 
-Source registry. [`src/alphalab/data/features/registry.py`](https://github.com/dafu-zhu/alpha-lab/blob/main/src/alphalab/data/features/registry.py)
+Source registry. [`src/alphalab/data/features/registry.py`](https://github.com/SwufeFox/alpha-lab/blob/main/src/alphalab/data/features/registry.py)
 
 ---
 

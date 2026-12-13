@@ -9,12 +9,12 @@ See the [full operator reference](../operators.qmd) for complete documentation.
 ## Categories
 
 - **Time-Series (26)**: `ts_mean`, `ts_delta`, `ts_rank`, etc.
-- **Cross-Sectional (7)**: `rank`, `zscore`, `scale`, etc.
-- **Group (6)**: `group_rank`, `group_neutralize`, etc.
-- **Arithmetic (15)**: `add`, `multiply`, `abs`, `log`, etc.
+- **Cross-Sectional (9)**: `rank`, `zscore`, `scale`, etc.
+- **Group (9)**: `group_rank`, `group_neutralize`, etc.
+- **Arithmetic (16)**: `add`, `multiply`, `abs`, `log`, etc.
 - **Logical (11)**: `if_else`, `and_`, `or_`, etc.
 - **Transformational (1)**: `trade_when`
-- **Vector (2)**: `vec_avg`, `vec_sum`
+- **Vector (7)**: `vec_avg`, `vec_sum`, etc.
 
 ## Quick Examples
 
