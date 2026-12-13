@@ -66,7 +66,6 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
     db_path = root / "alphas" / "alphas.db"
     if not db_path.resolve().is_relative_to(root):
         raise ValueError("the alpha journal must be inside LOCAL_STORAGE_PATH")
-    db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(AlphaRepository(db_path)):
         pass
 

@@ -182,6 +182,10 @@ def test_local_report_checks_post_crsp_tails_and_empty_calendar(tmp_path, monkey
         assert all("no expected sessions" in detail for name, detail in by_name.items() if name != "crsp:sessions")
     assert "[FAIL] taq:bars_1m" in capsys.readouterr().out
 
+    (tmp_path / ".git").mkdir()
+    with pytest.raises(ValueError, match="inside the git checkout"):
+        verify.run_verify(Lake(), upload=False)
+
 
 def test_spot_check_counts_and_threshold_for_every_five_point_plan():
     plan = _plan(5)

@@ -12,8 +12,9 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from alphalab.build.universe import UniverseRule
-from alphalab.lake.client import mirror_etag
-from alphalab.sim.store import FeatureStore, InputChanged
+from alphalab.lake import client as lake_client
+from alphalab.lake.client import _PENDING_ETAG, mirror_etag
+from alphalab.sim.store import FeatureStore, InputChanged, UnreadableInput
 from tests.unit.sim.conftest import FakeLake
 from tests.unit.sim.conftest import put_field as _put
 from tests.unit.sim.conftest import put_universe as _universe
@@ -29,6 +30,123 @@ def root(tmp_path):
     _universe(tmp_path, "top3000", [(d, 1) for d in D] + [(d, 2) for d in D[1:]] + [(D[3], 3)])
     _universe(tmp_path, "top1000", [(d, 1) for d in D])
     return tmp_path
+
+
+@pytest.mark.parametrize("target", ("calendar", "members", "rule", "coverage", "kind", "feature", "fingerprints"))
+@settings(max_examples=12, deadline=None)
+@given(year=st.integers(min_value=1990, max_value=2050), present=st.booleans(),
+       marker=st.sampled_from((b"", _PENDING_ETAG)))
+def test_standalone_store_rejects_pending_inputs_before_reading_them(target, year, present, marker):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        day = date(year, 1, 2)
+        write_calendar(root, [day])
+        _universe(root, "top3000", [(day, 1)])
+        _universe(root, "topsp500", [(day, 1)], rule=None)
+        coverage = root / f"universe/topsp500/year={year}.meta.json"
+        coverage.write_text('{"coverage_end": "' + day.isoformat() + '"}')
+        _put(root, "example", [(day, 1, 1.0)])
+        field = root / f"features/example/year={year}.meta.json"
+        field.write_text('{"kind": "VECTOR"}')
+        members = root / f"universe/top3000/year={year}.parquet"
+        path = {
+            "calendar": root / "master/calendar.parquet",
+            "members": members,
+            "rule": members.with_suffix(".meta.json"),
+            "coverage": coverage,
+            "kind": field,
+            "feature": field.with_name(f"year={year}.parquet"),
+            "fingerprints": members,
+        }[target]
+        if not present:
+            path.unlink()
+        sidecar = path.with_name(path.name + ".etag")
+        sidecar.write_bytes(marker)
+        store = FeatureStore(root)
+        calls = {
+            "calendar": lambda: store.sessions(day, day),
+            "members": lambda: store.columns(day, day),
+            "rule": lambda: store.universe("TOP3000", day, day, rule=UniverseRule()),
+            "coverage": lambda: store.universe("TOPSP500", day, day),
+            "kind": lambda: store.kind("example"),
+            "feature": lambda: store.load("example", day, day),
+            "fingerprints": lambda: store.universe_files("TOP3000"),
+        }
+        with pytest.raises(InputChanged, match="incomplete mirror publication") as err:
+            calls[target]()
+        assert path.name in str(err.value)
+        if target == "fingerprints":
+            assert store.universe_files("TOP3000", fingerprint_years={year + 1}) == {}
+
+
+@settings(max_examples=12, deadline=None)
+@given(offset=st.integers(min_value=0, max_value=25), suffix=st.sampled_from(("parquet", "meta.json")),
+       present=st.booleans())
+def test_universe_preflight_includes_failed_keys_without_local_files(offset, suffix, present):
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+        lake_root = Path(tmp)
+        root = lake_root / "alphalab"
+        older = date(1990 + offset, 1, 2)
+        newer = date(older.year + 1, 1, 2)
+        write_calendar(root, [older, newer])
+        _universe(root, "top3000", [(older, 1), (newer, 2)])
+        rel = f"universe/top3000/year={newer.year}.{suffix}"
+        dest = root / rel
+        lake = FakeLake(lake_root, {f"alphalab/{rel}": (dest.read_bytes(), "newer")})
+        if not present:
+            dest.unlink()
+        real_replace = lake_client._replace_file
+
+        def deny(path, target, **kwargs):
+            if target == dest:
+                raise PermissionError("open in another process")
+            return real_replace(path, target, **kwargs)
+
+        patch.setattr(lake_client, "_replace_file", deny)
+        store = FeatureStore(root, lake)
+        store.sync()
+        assert set(store.universe_files("TOP3000", fingerprint_years={older.year})) == {older.year}
+        store.sync(())
+        with pytest.raises(UnreadableInput, match="open in another process"):
+            store.universe_files("TOP3000")
+        with pytest.raises(UnreadableInput, match="open in another process"):
+            store.universe_files("TOP3000", rule=UniverseRule(), fingerprint_years={older.year})
+        (root / f"universe/top3000/year={older.year}.meta.json").write_text("invalid JSON")
+        with pytest.raises(UnreadableInput, match="open in another process"):
+            store.universe("TOP3000", older, newer, rule=UniverseRule())
+        patch.undo()
+        store.sync()
+        assert set(store.universe_files("TOP3000")) == {older.year, newer.year}
+
+
+@settings(max_examples=12, deadline=None)
+@given(year=st.integers(min_value=1980, max_value=2050), remove=st.booleans(),
+       years=st.sampled_from(("default", "explicit", "fingerprint")))
+def test_pinned_membership_change_takes_precedence_over_unreadable_metadata(year, remove, years):
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+        root = Path(tmp)
+        day = date(year, 1, 2)
+        _universe(root, "top3000", [(day, 1)])
+        data = root / f"universe/top3000/year={year}.parquet"
+        sidecar = data.with_suffix(".meta.json.etag")
+        store = FeatureStore(root)
+        store.universe_files("TOP3000")
+        if remove:
+            data.unlink()
+        else:
+            _universe(root, "top3000", [(day, 2)])
+        sidecar.write_text("etag")
+        stat = Path.stat
+
+        def deny(path, *args, **kwargs):
+            if path == sidecar:
+                raise PermissionError("unreadable metadata sidecar")
+            return stat(path, *args, **kwargs)
+
+        patch.setattr(Path, "stat", deny)
+        kwargs = {"default": {}, "explicit": {"years": [year]}, "fingerprint": {"fingerprint_years": {year}}}[years]
+        with pytest.raises(InputChanged, match=data.name):
+            store.universe_files("TOP3000", rule=UniverseRule(), **kwargs)
 
 
 def test_load_spans_years(root):
@@ -956,3 +1074,58 @@ def test_local_parquet_decodes_the_pinned_bytes_across_a_temporary_rewrite(schem
             assert store.load("x", day, day)["1"][0] == float(value)
         assert reads == 1
         assert path.read_bytes() == original
+
+
+# --- ENG-420 (its re-checks ENG-603, ENG-610): the load's year check refuses exactly what ``load`` cannot read ---
+
+_CHECK_DAYS = [date(2020, 6, 1), date(2020, 6, 2), date(2021, 6, 1), date(2021, 6, 2), date(2022, 6, 1),
+               date(2022, 6, 2)]
+
+
+def _rewrite(path: Path, how: str) -> None:
+    """Rewrite the year file at ``path``: ``truncated`` to half; or valid Parquet with security column ``1`` renamed,
+    holding text, lists of two values or of one value (``list1``), or integers (``int``, which ``load`` reads);
+    ``intact`` leaves it as it is."""
+    if how == "intact":
+        return
+    if how == "truncated":
+        path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+        return
+    df = pl.read_parquet(path)
+    one = pl.col("1")
+    df = (df.rename({"1": "x1"}) if how == "renamed" else
+          df.with_columns(pl.lit("n/a").alias("1")) if how == "text" else
+          df.with_columns(pl.concat_list([one, one]).alias("1")) if how == "lists" else
+          df.with_columns(pl.concat_list([one]).alias("1")) if how == "list1" else
+          df.with_columns(one.cast(pl.Int64)))
+    df.write_parquet(path)
+
+
+@settings(max_examples=60, deadline=None)
+@given(how=st.sampled_from(("intact", "int", "truncated", "renamed", "text", "lists", "list1")),
+       year=st.sampled_from((2020, 2021, 2022)), first=st.sampled_from((2020, 2021, 2022)))
+def test_the_year_check_refuses_exactly_what_load_cannot_read(how, year, first):
+    """A scalar field over three years with one year file rewritten. Over a window from ``first`` to the end,
+    ``check_years`` (the snapshot loader's check of the simulator's inputs) raises ``UnreadableInput`` naming that
+    file exactly when ``load`` over the same window fails, whether the file is the window's first (``load`` takes the
+    field's kind from it) or a later one; and only when the window reads the file (ENG-420, ENG-603, ENG-610)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_calendar(root, _CHECK_DAYS)
+        _put(root, "close", [(d, s, 10.0 * s + i) for i, d in enumerate(_CHECK_DAYS) for s in (1, 2)])
+        _universe(root, "top3000", [(d, s) for d in _CHECK_DAYS for s in (1, 2)])
+        _rewrite(root / "features" / "close" / f"year={year}.parquet", how)
+        start, end = date(first, 1, 1), _CHECK_DAYS[-1]
+        try:
+            FeatureStore(root).check_years("close", start, end)
+            refused = None
+        except UnreadableInput as e:
+            refused = e
+        try:
+            FeatureStore(root).load("close", start, end)
+            failed = None
+        except Exception as e:
+            failed = e
+        assert (refused is None) == (failed is None), (refused, failed)
+        if refused is not None:
+            assert year >= first and f"features/close/year={year}.parquet" in str(refused), refused

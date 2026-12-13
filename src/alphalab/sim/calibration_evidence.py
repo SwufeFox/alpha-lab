@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from alphalab.sim.settings import Conventions
+from alphalab.utils.private import refuse_inside_git
 
 _RECEIPT = "acceptance.json"
 _VERSION = 3  # Includes batch-two execution and universe conventions.
@@ -38,6 +39,7 @@ def write_calibration_receipt(report: Path, report_sha256: str, conventions: Con
         "conventions_sha256": hashlib.sha256(conventions_json(conventions)).hexdigest(),
     }
     path = report.with_name(_RECEIPT)
+    refuse_inside_git([path], "the calibration receipt")
     temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     try:
         with temp:

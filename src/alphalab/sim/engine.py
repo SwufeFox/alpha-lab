@@ -161,9 +161,9 @@ def _shift(df: pl.DataFrame, n: int) -> pl.DataFrame:
     return df if n == 0 else df.select(pl.col("date"), pl.exclude("date").shift(n))
 
 
-def _mask(df: pl.DataFrame, member: pl.DataFrame) -> pl.DataFrame:
-    """Null ``df`` (out of place) where the aligned Boolean ``member`` frame is False."""
-    dates, *values = df.get_columns()
+def _mask(df: pl.DataFrame, member: pl.DataFrame, shift: int = 0) -> pl.DataFrame:
+    """Shift each input and mask it against membership on the destination session."""
+    dates, *values = _shift(df, shift).get_columns()
     dtype = values[0].dtype if values else None
     null = pl.Series([None], dtype=dtype if isinstance(dtype, pl.List) else None)
     return pl.DataFrame([dates, *(v.zip_with(m, null) for v, m in zip(values, member.get_columns()[1:], strict=True))])
@@ -171,12 +171,19 @@ def _mask(df: pl.DataFrame, member: pl.DataFrame) -> pl.DataFrame:
 
 def _matrix(df: pl.DataFrame, cols: list[str]) -> np.ndarray:
     """Fresh writable float64 sessions × cols array (null -> NaN); never a view of a cached store frame."""
-    return df.select(pl.col(cols).cast(pl.Float64)).to_numpy(order="c", writable=True)
+    data = df[cols]
+    if any(dtype != pl.Float64 for dtype in data.dtypes):
+        data = data.cast(pl.Float64)
+    return data.to_numpy(order="c", writable=True)
 
 
 def _finite_or_zero(a: np.ndarray) -> np.ndarray:
     """Null, NaN and +-inf -> 0 (a non-finite return earns nothing)."""
-    a[~np.isfinite(a)] = 0.0
+    invalid = ~np.isfinite(a)
+    if invalid.any():
+        if not a.flags.writeable:
+            a = a.copy(order="C")
+        a[invalid] = 0.0
     return a
 
 
@@ -184,9 +191,10 @@ def _vwap_trade_returns(close: np.ndarray, vwap: np.ndarray) -> np.ndarray:
     """Raw fill-to-close returns for trades with positive, finite prices."""
     valid = np.isfinite(close) & (close > 0) & np.isfinite(vwap) & (vwap > 0)
     trade_ret = np.ones(close.shape, dtype=np.float64)
-    np.divide(close, vwap, out=trade_ret, where=valid)
+    with np.errstate(over="ignore"):
+        np.divide(close, vwap, out=trade_ret, where=valid)
     trade_ret -= 1.0
-    return trade_ret
+    return _finite_or_zero(trade_ret)
 
 
 def _vwap_pnl(
@@ -250,6 +258,57 @@ def _truncate(w: np.ndarray, cap: float, booksize: float, mode: str) -> np.ndarr
     return w
 
 
+_BOOK_ROWS = 256  # rows per block in _book
+
+
+def _blocks(n: int, size: int) -> list[tuple[int, int]]:
+    """[a, b) row ranges of ``size`` rows covering ``n`` rows; a lone last row is added to the range before it, so
+    a range has one row only when ``n`` is 1."""
+    out = [(a, min(a + size, n)) for a in range(0, n, size)]
+    if len(out) > 1 and out[-1][1] - out[-1][0] == 1:
+        out[-2:] = [(out[-2][0], n)]
+    return out
+
+
+def _book(w: np.ndarray, ret: np.ndarray, fill: np.ndarray | None, lag: int, first: int,
+          *, lagged_vwap: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Compute PnL and turnover with one block of target changes at a time.
+
+    A lagged fill earns the incoming book's return, then trades to the lagged target. A target-day
+    fill trades today and charges turnover on the held book. Other modes charge turnover on targets.
+    The first scored book starts flat for turnover only. Reduce entire blocks before shifting the
+    daily totals so NumPy never changes reduction order for a lone trailing wide row.
+    """
+    n, k = w.shape
+    return_lag = lag + int(lagged_vwap)
+    fill_lag = lag if lagged_vwap else 0
+    turnover_lag = lag if fill is not None and not lagged_vwap else 0
+    pnl = np.zeros(n)
+    if return_lag < n:
+        np.einsum("ij,ij->i", w[:n - return_lag], ret[return_lag:n], out=pnl[return_lag:])
+
+    traded = np.empty(n)
+    initial = first - turnover_lag
+    buffer = np.empty((min(n, _BOOK_ROWS + 1), k))
+    for a, b in _blocks(n, _BOOK_ROWS):
+        changes = buffer[:b - a]
+        start = max(1, a)
+        if a == 0:
+            changes[0] = w[0]
+        np.subtract(w[start:b], w[start - 1:b - 1], out=changes[start - a:])
+        if fill is not None and a + fill_lag < n:
+            stop = min(b, n - fill_lag)
+            rows = slice(a + fill_lag, stop + fill_lag)
+            pnl[rows] += np.einsum("ij,ij->i", changes[:stop - a], fill[rows])
+        if a <= initial < b:
+            changes[initial - a] = w[initial]
+        traded[a:b] = np.abs(changes, out=changes).sum(axis=1)
+    if turnover_lag:
+        traded[turnover_lag:] = traded[:-turnover_lag]
+    traded[:max(first, turnover_lag)] = 0.0
+    return pnl, traded
+
+
 def _kept(days: np.ndarray, start: date, windows: tuple[tuple[str, str], ...]) -> np.ndarray:
     ok = days >= np.datetime64(start, "D")
     for a0, b0 in windows:
@@ -286,10 +345,9 @@ def _signal(
         def load() -> pl.DataFrame:
             raw = (store.load_vector(src, lo, hi) if name in vectors
                    else store.load(src, lo, hi, adjust=conv.price_adjustment))
-            df = _shift(raw, delay)
-            return _mask(df, member) if masked else df
+            return _mask(raw, member, delay) if masked else _shift(raw, delay)
 
-        if inspect_output is not None or (not delay and not masked):
+        if store.lean or inspect_output is not None or (not delay and not masked):
             return load()
         key = (src, lo, hi, conv.price_adjustment, delay, universe if masked else None)
         return store._inputs.lookup(key, load)
@@ -314,7 +372,7 @@ def _signal(
         inspect_output("Expression output", out, member)
     a = _matrix(out, cols)
     a[~np.isfinite(a)] = np.nan
-    a[~member.select(cols).to_numpy()] = np.nan  # positions only in universe members, whatever pasteurization
+    a[~member[cols].to_numpy()] = np.nan  # positions only in universe members, whatever pasteurization
     return cols, a
 
 
@@ -357,6 +415,7 @@ def simulate(
     *,
     inspect_output: Callable[[str, pl.DataFrame, pl.DataFrame], None] | None = None,
     include_next_session: bool = True,
+    keep_weights: bool = True,
 ) -> SimResult:
     """Simulate ``expr`` (BRAIN FASTEXPR) under ``settings``; the steps are in the module docstring.
 
@@ -365,6 +424,8 @@ def simulate(
     ``inspect_output`` can sample aligned DSL assignments and the final output before portfolio processing.
     Set ``include_next_session`` to false when the local returns end with the requested window.
     Set ``read_until`` to cap preview and back-adjustment reads at that date. EndDate must be on or before it.
+    With ``keep_weights=False`` the result keeps just dates in ``weights``. PnL, turnover and position
+    counts remain available for sub-universe checks.
     """
     conv = Conventions.load() if conv is None else conv
     if read_until is not None:
@@ -380,16 +441,24 @@ def simulate(
         return cols, _position_targets(signal, settings, store, c, lo, hi, cols)
 
     sim = _simulate(settings, store, conv, include_next_session, weights, read_until=read_until)
-    kept = sim.targets[sim.keep]
     days = pl.Series("date", sim.dates)
+    if keep_weights:
+        kept = sim.targets[sim.keep]
+        result_weights = pl.DataFrame(kept, schema=sim.cols, orient="row").insert_column(0, days)
+        long_count = (kept > 0).sum(axis=1)
+        short_count = (kept < 0).sum(axis=1)
+    else:
+        result_weights = pl.DataFrame([days])
+        long_count = (sim.targets > 0).sum(axis=1)[sim.keep]
+        short_count = (sim.targets < 0).sum(axis=1)[sim.keep]
     return SimResult(
         dates=sim.dates.tolist(),
-        weights=pl.DataFrame(kept, schema=sim.cols, orient="row").insert_column(0, days),
+        weights=result_weights,
         pnl=pl.DataFrame({"date": days, "pnl": sim.pnl}),
         pnl_extended=pl.DataFrame({"date": pl.Series("date", sim.extended_dates), "pnl": sim.pnl_extended}),
         traded=pl.Series("traded", sim.traded),
-        long_count=pl.Series("long_count", (kept > 0).sum(axis=1)),
-        short_count=pl.Series("short_count", (kept < 0).sum(axis=1)),
+        long_count=pl.Series("long_count", long_count),
+        short_count=pl.Series("short_count", short_count),
         settings=settings,
         conventions=conv,
     )
@@ -450,48 +519,33 @@ def _simulate(
 
     nxt = store.sessions(end + timedelta(days=1), read_until or date.max)[:1] if include_next_session else sess[:0]
     next_end = nxt[0].item() if len(nxt) else end
-    ret = _finite_or_zero(store._raw_numeric("returns", lo, next_end, cols).copy(order="C"))
-    held = w[:max(0, len(w) - lag)]
-    pnl = np.zeros(len(w))
+
+    def returns() -> np.ndarray:
+        values = _finite_or_zero(store.matrix("returns", lo, next_end, cols))
+        values.setflags(write=False)
+        return values
+
+    ret = store.derived(("pnl_returns", lo, end, next_end), returns)
+    fill = None
     lagged_vwap = conv.execution_price == "vwap"
     target_vwap = conv.execution == "vwap"
     if lagged_vwap or target_vwap:
         vwap_field = "_vwap_all" if conv.vwap_source == "all" else "vwap"
-        close = store._raw_numeric("close", lo, end)
-        vwap = store._raw_numeric(vwap_field, lo, end)
-    if lagged_vwap:
-        if not (np.isfinite(close) & (close > 0)).any():
-            raise ValueError("VWAP execution requires positive finite 'close' data in the simulation window")
-        if not (np.isfinite(vwap) & (vwap > 0)).any():
-            raise ValueError(f"VWAP execution requires positive finite {vwap_field!r} data in the simulation window")
-        if len(held):
-            pnl[lag:lag + 1] = _vwap_pnl(np.zeros_like(held[:1]), held[:1], ret[lag:lag + 1],
-                                         close[lag:lag + 1], vwap[lag:lag + 1])
-            pnl[lag + 1:] = _vwap_pnl(held[:-1], held[1:], ret[lag + 1:len(sess)], close[lag + 1:], vwap[lag + 1:])
-    elif len(held):
-        np.einsum("ij,ij->i", held, ret[lag:len(sess)], out=pnl[lag:])
 
-    changes = w[warmup:].copy()
-    changes[1:] -= w[warmup:-1]
-    if target_vwap and warmup:
-        changes[0] -= w[warmup - 1]
+        def ratios() -> np.ndarray:
+            close = store.matrix("close", lo, end)
+            vwap = store.matrix(vwap_field, lo, end)
+            if lagged_vwap:
+                for name, price in (("close", close), (vwap_field, vwap)):
+                    if not (np.isfinite(price) & (price > 0)).any():
+                        raise ValueError(f"VWAP execution requires positive finite {name!r} data in the simulation window")
+            values = _vwap_trade_returns(close, vwap)
+            values.setflags(write=False)
+            return values
 
-    if target_vwap:
-        with np.errstate(over="ignore"):
-            fill = _finite_or_zero(_vwap_trade_returns(close[warmup:], vwap[warmup:]))
-        pnl[warmup:] += np.einsum("ij,ij->i", changes, fill)
-        del fill
-        # The held book starts flat and moves one session after the target changes used for PnL.
-        traded = np.empty(len(changes))
-        traded[0] = np.abs(w[warmup - 1]).sum() if warmup else 0.0
-        earlier = changes[:-1]
-        traded[1:] = np.abs(earlier, out=earlier).sum(axis=1)
-        del earlier
-    else:
-        traded = np.abs(changes, out=changes).sum(axis=1)
-    if lagged_vwap or target_vwap:
-        del close, vwap
-    del changes
+        # A cached target-day fill has not passed the stricter lagged-feed checks.
+        fill = store.derived(("fill_ratio", vwap_field, lo, end, lagged_vwap), ratios)
+    pnl, traded = _book(w, ret, fill, lag, warmup, lagged_vwap=lagged_vwap)
 
     keep = _kept(sess, start, conv.excluded_windows)
     days, daily_pnl = sess[keep], pnl[keep]
@@ -504,9 +558,9 @@ def _simulate(
             cols_n = cols
             target = w[len(w) - lag : len(w) - lag + 1] if lag <= len(w) else np.zeros((1, len(cols)))
         extra_ret = (ret[-1:] if cols_n == cols else
-                     _finite_or_zero(store._raw_numeric("returns", lo, next_end, cols_n, last_row=True).copy(order="C")))
+                     _finite_or_zero(store._raw_numeric("returns", lo, next_end, cols_n, last_row=True)))
         if lagged_vwap:
-            old = held[-1:] if len(held) else np.zeros((1, len(cols)))
+            old = w[-lag - 1:len(w) - lag] if lag < len(w) else np.zeros((1, len(cols)))
             if cols_n != cols:
                 by_col = dict(zip(cols, old[0], strict=True))
                 old = np.array([[by_col.get(col, 0.0) for col in cols_n]])
@@ -516,4 +570,4 @@ def _simulate(
         else:
             extra = float(target[0] @ extra_ret[0])
         ext_days, ext_pnl = np.append(ext_days, nxt), np.append(ext_pnl, extra)
-    return _Simulation(days, daily_pnl, ext_days, ext_pnl, traded[keep[warmup:]], cols, w, keep)
+    return _Simulation(days, daily_pnl, ext_days, ext_pnl, traded[keep], cols, w, keep)

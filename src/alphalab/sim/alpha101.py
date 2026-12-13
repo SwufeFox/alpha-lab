@@ -31,7 +31,7 @@ import numpy as np
 import polars as pl
 import yaml
 
-from alphalab.lake.client import clear_etag
+from alphalab.lake.client import check_mirror_destinations, clear_etag
 from alphalab.sim.calibration_evidence import CalibrationEvidenceError, require_accepted_calibration
 from alphalab.sim.engine import SimResult, _Simulation, _simulate_variants
 from alphalab.sim.metrics import _drawdown, _pnl_stats
@@ -107,6 +107,8 @@ def run_baseline(
 
         client = LakeClient.from_env()
     key = report_key(date.today() if day is None else day, tag)
+    path = _report_path(store, client, key)
+    check_mirror_destinations(path)
     settings = baseline_settings(store) if settings is None else settings
     lib = load_library()
     rows = []
@@ -116,7 +118,6 @@ def run_baseline(
         log.info("%s %s %.1fs%s", aid, "ok" if r["ok"] else "ERROR", r["seconds"],
                  f" sharpe {r['sharpe']:.2f}" if r["ok"] else f" {r['error'].splitlines()[0]}")
     df = pl.DataFrame(rows, schema=SCHEMA)
-    path = _report_path(store, client, key)
     path.parent.mkdir(parents=True, exist_ok=True)
     clear_etag(path)
     df.write_parquet(path)

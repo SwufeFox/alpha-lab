@@ -62,13 +62,14 @@ from alphalab.build.features_pv1 import FIELDS as PV1_FIELDS
 from alphalab.build.universe import DEFAULT_SIZES, UniverseRule, build_universes, rule_meta
 from alphalab.data.features.registry import VALID_FIELD_NAMES
 from alphalab.fields.field_map import FIELD_MAP_PATH, load_field_map
-from alphalab.lake.client import clear_etag
-from alphalab.sim.calibration_evidence import conventions_json, write_calibration_receipt
+from alphalab.lake.client import check_mirror_destinations, clear_etag
+from alphalab.sim.calibration_evidence import _RECEIPT, conventions_json, write_calibration_receipt
 from alphalab.sim.engine import WARMUP_SESSIONS, _Simulation, _simulate_variants, _validate
 from alphalab.sim.expr import _check_missing_expression, variable_names, vector_misuse
 from alphalab.sim.metrics import _pnl_stats, _sharpe
 from alphalab.sim.settings import CONFIG_DIR, CONVENTIONS_PATH, Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
+from alphalab.utils.private import private_temp_base, refuse_inside_git
 
 log = logging.getLogger(__name__)
 
@@ -619,6 +620,11 @@ def finish(results: list[tuple[Conventions, list[AlphaFit]]], brain: dict[str, B
            conventions_path: Path, client, report_key: str, meta: dict[str, str],
            grid_size: GridSize = "full", upload: bool = True) -> int:
     """Rank the fits and record the winning convention, receipt and private report."""
+    save_receipt = not dry_run and grid_size not in _SMOKE_GRIDS
+    path = Path(client.local_path(report_key))
+    check_mirror_destinations(path)
+    if save_receipt:
+        refuse_inside_git([path.with_name(_RECEIPT)], "the calibration receipt")
     sharpes = {k: v.sharpe for k, v in brain.items()}
     ranked = rank(results, sharpes)
     batch2 = grid_size == "batch2"
@@ -627,19 +633,16 @@ def finish(results: list[tuple[Conventions, list[AlphaFit]]], brain: dict[str, B
         ranked.sort(key=lambda r: bool(_failures(r[1], sharpes)))
     best, fits, _ = ranked[0]
     ok, _ = accept(fits, sharpes)
-    with tempfile.TemporaryDirectory() as tmp:
-        best.dump(Path(tmp) / "best.yaml")
-        best_yaml = (Path(tmp) / "best.yaml").read_text(encoding="utf-8")
+    best_yaml = best.to_yaml()
     if not dry_run:
         best.dump(conventions_path)
-    path = Path(client.local_path(report_key))
     path.parent.mkdir(parents=True, exist_ok=True)
     clear_etag(path)
     report = render_report(ranked, brain, best_yaml, dry_run=dry_run, conventions_path=conventions_path, meta=meta,
                            batch2=batch2, brain_grid=grid_size in ("brain-full", "brain-smoke"))
     report_bytes = report.replace("\n", os.linesep).encode("utf-8")
     path.write_bytes(report_bytes)
-    if not dry_run and grid_size not in _SMOKE_GRIDS:
+    if save_receipt:
         write_calibration_receipt(path, hashlib.sha256(report_bytes).hexdigest(), best, accepted=ok)
     if upload:
         client.put_file(path, report_key)
@@ -654,6 +657,7 @@ def write_rule_universes(root: Path, convs: list[Conventions], settings: Iterabl
     """Build each grid universe rule's universes (the sizes ``settings`` use) in memory with ``build_universes``,
     over the simulation windows of the store at ``root``, and park them as parquet in ``out_dir`` for the workers:
     {rule: {"TOP3000": path}}."""
+    refuse_inside_git([out_dir], "the calibration universe copy")
     store, settings = FeatureStore(Path(root)), list(settings)
     sizes = {3000} | {int(s.universe.upper().removeprefix("TOP")) for s in settings}
     windows = [_sim_window(store, s) for s in settings]
@@ -677,6 +681,7 @@ def write_rule_universes(root: Path, convs: list[Conventions], settings: Iterabl
                                     tuple(sorted(build_sizes, reverse=True)), rule)
         for n in sorted(sizes, reverse=True):
             path = Path(out_dir) / f"rule{k}_top{n}.parquet"
+            refuse_inside_git([path], "the calibration universe copy")
             universes[n].filter(pl.col("date").is_between(lo, hi)).write_parquet(path)
             files[rule][f"TOP{n}"] = str(path)
     return files
@@ -806,7 +811,6 @@ def open_run_file(run_dir: Path, grid_size: str, resume: bool, *, input_key: str
     resuming a checkpoint interrupted during an append.
     """
     run_dir = Path(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
     found = sorted(run_dir.glob(f"????-??-??-{grid_size}.jsonl")) if resume else []
     header = json.dumps({"inputs": input_key}) + "\n" if input_key is not None else ""
     if found and input_key is not None:
@@ -821,19 +825,21 @@ def open_run_file(run_dir: Path, grid_size: str, resume: bool, *, input_key: str
             print(f"{found[-1].name}: calibration inputs changed or were not recorded, starting a fresh run",
                   flush=True)
             found = []
+    path = found[-1] if found else run_dir / f"{date.today().isoformat()}-{grid_size}.jsonl"
+    refuse_inside_git([run_dir, path], "the calibration checkpoint")
+    run_dir.mkdir(parents=True, exist_ok=True)
     if not found:
-        path = run_dir / f"{date.today().isoformat()}-{grid_size}.jsonl"
         if path.exists() and path.stat().st_size > 0:
             stamp = datetime.now().strftime("%H%M%S")
             keep = path.with_name(f"{path.stem}.{stamp}.jsonl")
             n = 1
             while keep.exists():
                 keep, n = path.with_name(f"{path.stem}.{stamp}_{n}.jsonl"), n + 1
+            refuse_inside_git([keep], "the calibration checkpoint backup")
             path.rename(keep)
             print(f"{path.name} kept as {keep.name} (not resumed)", flush=True)
         path.write_text(header, encoding="utf-8")
         return path
-    path = found[-1]
     text = path.read_text(encoding="utf-8")
     if text and not text.endswith("\n"):
         print(f"{path}: dropping a partial last line (interrupted write)", flush=True)
@@ -859,6 +865,7 @@ def _checkpoint(path: Path | None, conv: Conventions, fits: list[AlphaFit]) -> N
         return
     key = conv_key(conv)
     knobs = _knobs(conv, batch2=True)
+    refuse_inside_git([path], "the calibration checkpoint")
     with open(path, "a", encoding="utf-8") as f:
         for fit in fits:
             f.write(json.dumps({"key": key, "id": fit.id, "conventions": knobs,
@@ -965,8 +972,13 @@ def run_grid(convs: list[Conventions], ids: list[str], root: Path, files: dict[U
     return [(c, [by_conv[i][a] for a in ids]) for i, c in enumerate(convs)], peaks
 
 
+def calibration_dir() -> Path:
+    configured = os.getenv("ALPHALAB_CALIB_DIR")
+    return Path(configured).expanduser() if configured else CALIB_DIR
+
+
 def run(grid_size: GridSize = "full", dry_run: bool = False, workers: int | None = None,
-        calib_dir: Path = CALIB_DIR, conventions_path: Path = CONVENTIONS_PATH, resume: bool = False, *,
+        calib_dir: Path | None = None, conventions_path: Path = CONVENTIONS_PATH, resume: bool = False, *,
         upload: bool = True) -> int:
     """``alab sim calibrate``: grid search, acceptance, outputs. Exit code 0 when acceptance passes, else 1.
 
@@ -978,9 +990,10 @@ def run(grid_size: GridSize = "full", dry_run: bool = False, workers: int | None
 
     t0 = time.monotonic()
     workers = workers or default_workers()
-    calib_dir = Path(calib_dir)
+    calib_dir = calibration_dir() if calib_dir is None else Path(calib_dir)
     if not (calib_dir / "summary.csv").exists():
         raise FileNotFoundError(f"{calib_dir}/summary.csv not found (local BRAIN calibration data)")
+    temp_base = private_temp_base("the calibration universe copies")
     client = LakeClient.from_env()
     root = client.local_path("alphalab")
     input_key = _checkpoint_inputs(calib_dir, root)
@@ -1001,7 +1014,7 @@ def run(grid_size: GridSize = "full", dry_run: bool = False, workers: int | None
                if any((key, aid) not in done for aid in brain)]
     print(f"calibrating {len(convs)} conventions x {len(brain)} alphas on {workers} workers; run file {run_file}"
           f" ({len(done)} finished pairs reused)", flush=True)
-    with tempfile.TemporaryDirectory(prefix="alab-calibrate-") as tmp:
+    with tempfile.TemporaryDirectory(dir=temp_base, prefix="alab-calibrate-") as tmp:
         files = {}
         if pending:
             with _spawn_pool(max_workers=1) as ex:  # the panel scan's memory leaves with the process

@@ -1,6 +1,9 @@
 """Database schema and connection management."""
+import os
 import sqlite3
 from pathlib import Path
+
+from alphalab.utils.private import refuse_inside_git, sqlite_write_paths
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS alphas (
@@ -60,7 +63,13 @@ def init_db(db_path: Path | str) -> sqlite3.Connection:
     Returns:
         Open connection to database
     """
-    conn = sqlite3.connect(db_path)
+    # SQLite treats an empty name as an anonymous database whose storage it chooses.
+    name = os.fspath(db_path) or ":memory:"
+    if name != ":memory:":
+        path = Path(name)
+        refuse_inside_git(sqlite_write_paths(path), "the alpha journal")
+        path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(name)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
     extensions = {

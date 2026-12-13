@@ -17,7 +17,7 @@ from typing import Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from alphalab.lake.client import LakeClient, clear_etag
+from alphalab.lake.client import LakeClient, check_mirror_destinations, clear_etag
 from alphalab.lake.sessions import crsp_sessions
 
 Status = Literal["PASS", "FAIL", "WARN"]
@@ -287,6 +287,7 @@ def run_verify(client: LakeClient, *, upload: bool = True) -> tuple[list[Check],
         client.put_bytes(report, key)
     else:
         path = Path(client.local_path(key))
+        check_mirror_destinations(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         clear_etag(path)
         path.write_bytes(report)

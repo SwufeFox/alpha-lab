@@ -7,6 +7,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from alphalab.utils.private import refuse_inside_git, sqlite_write_paths
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempts (
@@ -36,11 +38,13 @@ class RepairJournal:
 
     def __init__(self, lake_root: Path):
         self.db_path = lake_root / self.RELATIVE_PATH
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as conn, conn:
+        with closing(self._connect(create=True)) as conn, conn:
             conn.execute(_SCHEMA)
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, create: bool = False) -> sqlite3.Connection:
+        refuse_inside_git(sqlite_write_paths(self.db_path), "the repair journal")
+        if create:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         return sqlite3.connect(self.db_path)
 
     def usage(self, card_id: str) -> tuple[int, int]:

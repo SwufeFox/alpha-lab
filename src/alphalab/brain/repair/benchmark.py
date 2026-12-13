@@ -22,6 +22,7 @@ from alphalab.sim.expr import referenced_fields
 from alphalab.sim.metrics import metrics
 from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
+from alphalab.utils.private import private_temp_base, refuse_inside_git
 
 from .expression import adjacent_window
 from .journal import RepairJournal
@@ -149,7 +150,7 @@ def run_benchmark(store: FeatureStore, conventions: Conventions, capabilities: R
     arms = {policy: {} for policy in ("playbook", "random", "no_repair")}
     if capabilities.operators is None or capabilities.settings is None:
         raise ValueError("The repair benchmark requires the account's operator and settings snapshot.")
-    with TemporaryDirectory(prefix="alab-repair-benchmark-") as tmp:
+    with TemporaryDirectory(prefix="alab-repair-benchmark-", dir=private_temp_base("the repair benchmark")) as tmp:
         workflow = RepairWorkflow(store, conventions, journal=RepairJournal(Path(tmp)))
         panel = _validation_panel(workflow.store, (library[aid] for aid in ids))
         budget = 3 * workflow.playbook.max_repair_trials_per_card  # repair and up to two neighbors per revision
@@ -215,10 +216,11 @@ def run_benchmark(store: FeatureStore, conventions: Conventions, capabilities: R
 
 def write_report(lake_root: Path, report: dict) -> Path:
     directory = lake_root / "reports" / "repair"
-    directory.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     path = directory / f"alpha101-{timestamp}.json"
     temp = path.with_suffix(".tmp")
+    refuse_inside_git([path, temp], "the repair benchmark report")
+    directory.mkdir(parents=True, exist_ok=True)
     try:
         temp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         temp.replace(path)

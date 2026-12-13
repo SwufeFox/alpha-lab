@@ -24,22 +24,24 @@ It applies to every agent (Claude Code, Codex, Antigravity, Cursor), interactive
    `request_confirmation` card whose title starts `WRDS: ` or `Server change: `, then wait. A server
    change is installing or changing services, timers, packages, config or containers outside our
    own job containers.
-6. **Merges need the user's yes** in this repo: open the PR, get it reviewed, then ask with an
-   approval card on the task, never by handing the task to the user: a `request_confirmation`
-   (`"resolverPolicy": "human_only"`, `"continuationPolicy": "wake_assignee"`) titled as the
-   question ("Merge PR #68 (stricter S&P 500 list checks)?"), with `detailsMarkdown` explaining
-   in plain words what the PR does, why it matters and what happens on yes or no, concrete
-   buttons ("Merge PR #68" / "Don't merge") and `"allowDeclineReason": false` (the user explains
-   in the task's chat). The agent holding the card merges when it is accepted; never ask the user
-   to merge on GitHub. A "Don't merge" starts a change: the router hands the task to the first
-   engineer with usage, who reads the user's explanation, posts a short plan in plain words,
-   changes the same PR and sends it back through review and a new card.
+6. **Agents merge on their own, after an independent review; never ask the user** (the user's
+   rule, Dec 9; same in event-study and ashare-trader). Open the PR and file "Review PR #<n>" for
+   an agent who did not write it (Reviewer; Engineer if Reviewer wrote it). The reviewer merges
+   from that review task once the review is clean (`gh pr merge <n> --delete-branch --repo
+   dafu-zhu/alpha-lab`); no card. The gate enforces it: a merge passes only on a task whose
+   title starts "Review PR #<n>" (or "Re-review"/"Re-check ... PR #<n>"), in Alpha Lab, filed
+   by an agent other than the one merging. Never merge from your own task or from a review task
+   you filed; never ask the user to merge on GitHub.
    After a merge, delete the branch on GitHub only (`gh pr merge --delete-branch`, then
    `git fetch --prune`). Never remove a task's worktree folder or local branch, yours or another
    agent's (no `git worktree remove`, no `git branch -D`): Paperclip ties each task to its
    folder, and once it is gone every later run on that task fails ("original repository could
    not be verified"), so a merged task can't be closed and everything behind it waits (Dec 6).
-   Paperclip removes a finished task's folder itself a day after it is done.
+   The router removes a finished task's folder a day after the task closes, once the folder is
+   clean and its work is on GitHub.
+   Scratch files go in `D:\agent-temp\<task id>` (the PC's TEMP folder), never at the top of
+   `D:\` or `C:\`: pytest's `--basetemp`, PR-body drafts, one-off scripts, downloads you won't
+   keep. Delete your task's folder there before you close the task (the user's rule, Dec 8).
 7. **Data stays in the bucket** (`s3://qr-data-2026`): alpha-lab writes only under `alphalab/`,
    never into another dataset. The local mirror is a capped cache; don't bulk-sync to the PC.
 8. **Big data jobs never run on the user's PC.** Several agents share it with the user's own
@@ -48,7 +50,11 @@ It applies to every agent (Claude Code, Codex, Antigravity, Cursor), interactive
    as a long job (`systemd-run --user --unit=al-job-<name> -p Nice=10 -p MemoryMax=3G --collect`,
    one compute job at a time; a download, a unit with `wrds` or `theta` in its name, doesn't
    count, so one compute job may run beside it when `ssh server free -m` shows 3.5 GB available);
-   on the PC, work on small samples only. If one of our own rules makes a task wait more than an
+   on the PC, work on small samples only. Tests on the PC run with at most 4 workers (`-n 4`;
+   `-n auto` starts 16 here): agents' `pytest -n 8` and `-n 4` runs beside other jobs froze the
+   PC on Dec 6 and Dec 9. Paperclip caps each process at 8 GB and all agent work at 18 GB, so a
+   `MemoryError` on the PC means the job is too big for it: move it to the server, don't retry
+   it. If one of our own rules makes a task wait more than an
    hour while others wait on it, ask the user with a card (what it waits for, how long, whether
    to relax the rule) instead of stopping with "no action needed". GitHub goes through
    Paperclip's own `gh` and `git` (the Paperclip GitHub connection): in bash just run them; in
@@ -78,11 +84,13 @@ same team, loop and review rubric as the Event Study Engine (see `CLAUDE.md` in
   - Reviewer (Gemini) reviews and analyses.
   - Reporter (Gemini) tells the user in plain words, as phone pushes: a morning brief, a report
     when a phase closes, and a ping when something waits on the user.
-  - Engineer 2 (the user's own Claude, Engineer's backup in every project), Coder (Claude via
-    Cursor) and Builder (GPT), in that order, stand in when Engineer is at its usage limit
-    (Developer is paused and out of the line), server and WRDS tasks included: one
-    gate (es-gate) holds every model to the same rules, and the WRDS and server-change yeses
-    still apply.
+  - Engineer 2 (the user's own Claude) works beside Engineer in every project: the router shares
+    ready code tasks (todo, no open blocker) that their current holder has not started between
+    the two, even ones the other worked on before (continue from its branch and comments), and
+    each takes the other's when one is at its usage limit. Coder (Claude via Cursor) and Builder
+    (GPT), in that order, stand in when both are at their limits (Developer is paused and out of
+    the line), server and WRDS tasks included: one gate (es-gate) holds every model to the same
+    rules, and the WRDS and server-change yeses still apply.
 - **One task per run.** End every run at a clean point: branch pushed, a handoff comment saying
   what is done, what is next and how to resume.
 - **Review:** must-fix is only wrong results, look-ahead, broken tests, a bug fix without a test
@@ -263,7 +271,7 @@ uv run pytest --cov=src/alphalab     # All tests with coverage
 uv run pytest -m unit               # Unit tests only (fast)
 uv run pytest -m integration        # Integration tests only
 uv run pytest tests/unit/collection/test_fundamental.py  # Single file
-uv run pytest -n auto               # Parallel execution
+uv run pytest -n 4                  # Parallel: at most 4 workers on the PC (rule 8)
 ```
 
 ### Data Operations
