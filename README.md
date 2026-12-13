@@ -152,6 +152,24 @@ Open [the local preview](http://127.0.0.1:4173). To deploy on [Cloudflare Pages]
 
 For a direct upload, publish only the contents of `pages/dist/`. Keep the repository root, local data and private reports out of the deployment.
 
+### AlphaLab badge
+
+[![AlphaLab](pages/public/badge.svg)](https://github.com/SwufeFox/alpha-lab/)
+
+Add this link to your README. The badge adapts to light and dark themes.
+
+```markdown
+[![AlphaLab](https://raw.githubusercontent.com/SwufeFox/alpha-lab/main/pages/public/badge.svg)](https://github.com/SwufeFox/alpha-lab/)
+```
+
+For a smaller badge, set the width in HTML.
+
+```html
+<a href="https://github.com/SwufeFox/alpha-lab/">
+  <img src="https://raw.githubusercontent.com/SwufeFox/alpha-lab/main/pages/public/badge.svg" width="136" alt="AlphaLab">
+</a>
+```
+
 ## Development
 
 GitHub Actions runs the unit tests on pushes and pull requests. [CI workflow](.github/workflows/tests.yml)
