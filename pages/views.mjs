@@ -26,18 +26,30 @@ export function codeBlock(text, language, name = '', context = '') {
   </div>`;
 }
 
-function chapterNav({ docs, sections }, current) {
-  return sections.map(({ title }) => `
-    <section><h2>${escape(title)}</h2>
-      ${docs.filter(doc => doc.section === title).map(doc => `<a href="${doc.href}"${doc.href === current ? ' aria-current="page"' : ''}>${escape(doc.title)}</a>`).join('')}
-    </section>`).join('');
+function chapterNav({ docs, sections }, current, prefix = 'chapters') {
+  return sections.map(({ title }, index) => {
+    const id = `${prefix}-group-${index}`;
+    const items = docs
+      .filter(doc => doc.section === title)
+      .map(doc => `<li><a href="${doc.href}"${doc.href === current ? ' aria-current="page"' : ''}>${escape(doc.title)}</a></li>`)
+      .join('');
+    return `
+    <section aria-labelledby="${id}"><p class="nav-group-title" id="${id}">${escape(title)}</p>
+      <ul>${items}</ul>
+    </section>`;
+  }).join('');
 }
 
-export function layout(site, { title, href, main }) {
+function breadcrumb(current) {
+  const sectionItem = current.section !== current.title ? `<li>${escape(current.section)}</li>` : '';
+  return `<nav class="crumb" aria-label="Breadcrumb"><ol><li><a href="${install}">Docs</a></li>${sectionItem}<li aria-current="page">${escape(current.title)}</li></ol></nav>`;
+}
+
+export function layout(site, { title, href, main, body }) {
   const home = href === '/';
   const nav = links.map(([name, url]) => {
     const active = url === href || (url === install && href.startsWith('/docs/') && !links.some(([, link]) => link === href));
-    return `<a href="${url}"${active ? ` aria-current="${url === href ? 'page' : 'location'}"` : ''}>${name}</a>`;
+    return `<li><a href="${url}"${active ? ` aria-current="${url === href ? 'page' : 'location'}"` : ''}>${name}</a></li>`;
   }).join('');
   return `<!doctype html>
 <html lang="en">
@@ -59,18 +71,18 @@ export function layout(site, { title, href, main }) {
   <header class="masthead">
     <div class="wrap header-content">
       ${brand}
-      <nav aria-label="Main" class="main-links">${nav}</nav>
+      <nav aria-label="Main" class="main-links"><ul>${nav}</ul></nav>
       <div class="tools">
-        <button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="/ Control+k Meta+k" aria-haspopup="dialog">${icon('search', 17)}<span>Search docs…</span><kbd>/</kbd></button>
+        <button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog">${icon('search', 17)}<span>Search docs…</span><kbd>Ctrl+K</kbd></button>
         <button type="button" class="round theme" aria-label="Toggle light theme">${icon('sun')}${icon('moon')}</button>
         <a class="round repo" href="${site.repo}/" aria-label="AlphaLab on GitHub">${icon('github', 21)}</a>
         <button class="round menu" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Navigation menu">${icon('menu', 23)}${icon('close', 23)}</button>
       </div>
     </div>
-    <nav aria-label="Mobile navigation" id="mobile-nav" hidden>${nav}${chapterNav(site, href)}</nav>
+    <nav aria-label="Mobile navigation" id="mobile-nav" hidden><ul>${nav}</ul>${chapterNav(site, href, 'mobile')}</nav>
   </header>
-  <main id="main">${main}</main>
-  <footer class="wrap">${brand}<nav aria-label="Footer"><a href="${install}">Documentation</a><a href="/docs/api/">API reference</a><a href="${site.repo}/">GitHub ${icon('upRight', 15)}</a></nav></footer>
+  ${body ?? `<main id="main" tabindex="-1">${main}</main>`}
+  <footer class="wrap">${brand}<nav aria-label="Footer"><ul><li><a href="${install}">Documentation</a></li><li><a href="/docs/api/">API reference</a></li><li><a href="${site.repo}/">GitHub ${icon('upRight', 15)}</a></li></ul></nav></footer>
   <dialog class="search-dialog" aria-label="Search documentation">
     <div class="search-box">${icon('search', 22)}<input type="search" name="q" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search documentation" placeholder="Search guides, operators and fields…"><button class="round close-search" type="button" aria-label="Close search">${icon('close')}</button></div>
     <p class="search-status" role="status"></p><div class="results"></div>
@@ -147,15 +159,17 @@ export function documentPage(site, index, { html, toc }) {
   const neighbour = (doc, label) => doc ? `<a href="${doc.href}"><span>${label}</span>${escape(doc.title)}</a>` : '<span></span>';
   return {
     href: current.href, title: `${current.title} | AlphaLab`,
-    main: `<div class="wrap docs">
-      <nav class="chapters" aria-label="Documentation chapters">${chapterNav(site, current.href)}</nav>
-      <article>
-        <div class="crumb"><a href="${install}">Docs</a> / ${escape(current.section)}</div>
-        <h1>${escape(current.title)}</h1>${html}
-        <a class="source text-link" href="${site.repo}/blob/main/docs/${current.file}">${icon('github', 16)} View source ${icon('upRight', 14)}</a>
-        <nav class="pager" aria-label="Adjacent chapters">${neighbour(site.docs[index - 1], 'Previous')}${neighbour(site.docs[index + 1], 'Next')}</nav>
-      </article>
-      ${toc.length ? `<nav class="toc" aria-label="On this page"><h2>On this page</h2>${toc.map(({ label, id }) => `<a href="#${id}">${escape(label)}</a>`).join('')}</nav>` : ''}
+    body: `<div class="wrap docs">
+      <nav class="chapters" aria-label="Documentation chapters">${chapterNav(site, current.href, 'chapters')}</nav>
+      <main id="main" tabindex="-1">
+        <article>
+          ${breadcrumb(current)}
+          <h1>${escape(current.title)}</h1>${html}
+          <a class="source text-link" href="${site.repo}/blob/main/docs/${current.file}">${icon('github', 16)} View source ${icon('upRight', 14)}</a>
+          <nav class="pager" aria-label="Adjacent chapters">${neighbour(site.docs[index - 1], 'Previous')}${neighbour(site.docs[index + 1], 'Next')}</nav>
+        </article>
+      </main>
+      ${toc.length ? `<nav class="toc" aria-label="On this page"><h2>On this page</h2><ul>${toc.map(({ label, id }) => `<li><a href="#${id}">${escape(label)}</a></li>`).join('')}</ul></nav>` : ''}
     </div>`,
   };
 }

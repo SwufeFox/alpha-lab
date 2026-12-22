@@ -46,6 +46,8 @@ RANKED_UNIVERSES = ("TOP3000", "TOP2000", "TOP1000", "TOP500", "TOP200")  # buil
 UNIVERSES = (*RANKED_UNIVERSES, "TOPSP500")  # TOPSP500: CRSP membership, valid through its meta's coverage_end
 _YEAR_CACHE = 48
 _WINDOW_CACHE = 6
+_FRAME_CACHE_BYTES = 512 * 2**20
+_MASK_CACHE_BYTES = 64 * 2**20
 _PREPARED_INPUT_BYTES = 256 * 2**20
 
 log = logging.getLogger(__name__)
@@ -69,22 +71,53 @@ class _LRU(OrderedDict):
         return val
 
 
-class _InputFrames:
-    def __init__(self) -> None:
+class _FrameCache:
+    """Byte-bounded LRU cache for Polars DataFrames using ``frame.estimated_size()``."""
+
+    def __init__(self, max_bytes: int, *, max_entries: int | None = None) -> None:
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
+        if max_entries is not None and max_entries < 0:
+            raise ValueError(f"max_entries must be >= 0, got {max_entries}")
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
         self.frames: OrderedDict[tuple, tuple[pl.DataFrame, int]] = OrderedDict()
         self.bytes = 0
+        self.evictions = 0
 
-    def lookup(self, key, make) -> pl.DataFrame:
+    def __len__(self) -> int:
+        return len(self.frames)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.frames
+
+    def values(self):
+        return (frame for frame, _ in self.frames.values())
+
+    def set_max_bytes(self, max_bytes: int) -> None:
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
+        self.max_bytes = max_bytes
+        while self.frames and self.bytes > self.max_bytes:
+            _, (_, old_size) = self.frames.popitem(last=False)
+            self.bytes -= old_size
+            self.evictions += 1
+
+    def lookup(self, key: tuple, make) -> pl.DataFrame:
         found = self.frames.get(key)
         if found is not None:
             self.frames.move_to_end(key)
             return found[0]
         frame = make()
         size = frame.estimated_size()
-        if size <= _PREPARED_INPUT_BYTES:
-            while self.bytes + size > _PREPARED_INPUT_BYTES or len(self.frames) >= 32:
+        if self.max_bytes > 0 and size <= self.max_bytes and (self.max_entries is None or self.max_entries > 0):
+            while self.frames and (
+                self.bytes + size > self.max_bytes
+                or (self.max_entries is not None and len(self.frames) >= self.max_entries)
+            ):
                 _, (_, old_size) = self.frames.popitem(last=False)
                 self.bytes -= old_size
+                self.evictions += 1
             self.frames[key] = (frame, size)
             self.bytes += size
         return frame
@@ -92,6 +125,7 @@ class _InputFrames:
     def clear(self) -> None:
         self.frames.clear()
         self.bytes = 0
+        self.evictions = 0
 
 
 class _Sources:
@@ -213,7 +247,16 @@ def _local_years(d: Path) -> dict[int, Path]:
 
 
 class FeatureStore:
-    def __init__(self, root: Path, client=None, *, _sources: _Sources | None = None):
+    def __init__(
+        self,
+        root: Path,
+        client=None,
+        *,
+        frame_cache_bytes: int = _FRAME_CACHE_BYTES,
+        mask_cache_bytes: int = _MASK_CACHE_BYTES,
+        input_cache_bytes: int = _PREPARED_INPUT_BYTES,
+        _sources: _Sources | None = None,
+    ):
         """``root``: the ``alphalab`` directory of the local mirror. ``client`` (a ``LakeClient``, optional): a
         feature year file missing locally is downloaded on first use, and ``fields()`` includes the fields in S3."""
         self.root = Path(root)
@@ -221,8 +264,9 @@ class FeatureStore:
         self._sources = _Sources() if _sources is None else _sources
         self._uyears = _LRU(32)  # (name, year) -> (dates, sec_ids) | None
         self._arrays = _LRU(_WINDOW_CACHE)  # aligned features and corporate-action multipliers
-        self._frames = _LRU(_WINDOW_CACHE)  # (kind, name, start, end, adjust) -> DataFrame
-        self._inputs = _InputFrames()
+        self._frames = _FrameCache(frame_cache_bytes)  # ("f", field, start, end, adjust) -> DataFrame
+        self._masks = _FrameCache(mask_cache_bytes)  # (universe, start, end) -> Boolean DataFrame
+        self._inputs = _FrameCache(input_cache_bytes)  # prepared (shifted/masked) input DataFrames
         self._meta = _LRU(32)  # (start, end) -> (sessions, sec_ids)
         self._derived = _LRU(_WINDOW_CACHE)  # what the simulator computes once per window (``derived``)
         self._calendar: np.ndarray | None = None
@@ -231,10 +275,26 @@ class FeatureStore:
         self._memory: dict[str, pl.DataFrame] = {}  # universe name -> long (date, sec_id); see with_universes
         self._urules: dict[tuple[str, int], dict | None] = {}  # (name, year) -> meta "rule" of the universe file
         self._sources.views.add(self)
-        # lean: cache each window (its arrays, frames and masks) but not the year files and member lists a window is
-        # assembled from, nor a frame's array beside the frame: a search snapshot's store, which reads one window
-        # again and again. Off: those are kept too, for callers that assemble many windows (calibration's views).
+        # lean: cache each window (its arrays, frames, masks and prepared inputs under byte budgets) but not the year
+        # files and member lists a window is assembled from, nor a frame's array beside the frame: a search snapshot's
+        # store, which reads one window again and again. Off: those are kept too, for callers that assemble many
+        # windows (calibration's views).
         self.lean = False
+
+    def set_cache_budgets(
+        self,
+        *,
+        frame_bytes: int | None = None,
+        mask_bytes: int | None = None,
+        input_bytes: int | None = None,
+    ) -> None:
+        """Configure byte caps for cached feature frames, universe masks, and prepared inputs."""
+        if frame_bytes is not None:
+            self._frames.set_max_bytes(frame_bytes)
+        if mask_bytes is not None:
+            self._masks.set_max_bytes(mask_bytes)
+        if input_bytes is not None:
+            self._inputs.set_max_bytes(input_bytes)
 
     @classmethod
     def from_env(cls, *, fetch_missing: bool = False) -> FeatureStore:
@@ -246,7 +306,13 @@ class FeatureStore:
 
     def snapshot_view(self) -> FeatureStore:
         """An independent view of the same sources, with fresh listings, pins and read caches."""
-        view = FeatureStore(self.root, self._client)
+        view = FeatureStore(
+            self.root,
+            self._client,
+            frame_cache_bytes=self._frames.max_bytes,
+            mask_cache_bytes=self._masks.max_bytes,
+            input_cache_bytes=self._inputs.max_bytes,
+        )
         view._memory = self._memory.copy()
         view._cutoff = self._cutoff
         return view
@@ -272,7 +338,14 @@ class FeatureStore:
             if key not in UNIVERSES:
                 raise KeyError(f"unknown universe {name!r}; valid: {', '.join(UNIVERSES)}")
             memory[key] = df.select(pl.col("date").cast(pl.Date), pl.col("sec_id").cast(pl.Int64))
-        view = FeatureStore(self.root, self._client, _sources=self._sources)
+        view = FeatureStore(
+            self.root,
+            self._client,
+            frame_cache_bytes=self._frames.max_bytes,
+            mask_cache_bytes=self._masks.max_bytes,
+            input_cache_bytes=self._inputs.max_bytes,
+            _sources=self._sources,
+        )
         view._calendar, view._pinned_calendar = self._calendar, self._pinned_calendar
         view._cutoff, view._memory = self._cutoff, memory
         view.lean = self.lean
@@ -354,7 +427,7 @@ class FeatureStore:
             if reset_calendar:
                 view._pinned_calendar = None
             for cache in (view._uyears, view._urules, view._meta, view._arrays, view._frames,
-                          view._inputs, view._derived):
+                          view._masks, view._inputs, view._derived):
                 cache.clear()
 
     def _check_pin(self, rel: str, path: Path) -> None:
@@ -1008,4 +1081,4 @@ class FeatureStore:
                 mask[ri[ok], ci[ok]] = True
             return self._frame(mask, start, end, pl.Boolean)
 
-        return self._frames.lookup(("u", key, start, end, ""), make)
+        return self._masks.lookup((key, start, end), make)

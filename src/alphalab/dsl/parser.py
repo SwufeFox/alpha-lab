@@ -12,6 +12,7 @@ allowing clean expressions without 'ops.' prefix:
 from __future__ import annotations
 
 import ast
+import math
 import operator
 import textwrap
 from collections.abc import Callable
@@ -19,7 +20,7 @@ from typing import Any
 
 import polars as pl
 
-from alphalab.dsl.core import Alpha, _get_value_cols
+from alphalab.dsl.core import Alpha
 from alphalab.dsl.operators.arithmetic import extreme
 from alphalab.dsl.operators.logical import if_else
 from alphalab.dsl.types import AlphaLike, Scalar
@@ -27,6 +28,30 @@ from alphalab.dsl.types import AlphaLike, Scalar
 
 class AlphaParseError(Exception):
     """Raised when expression parsing fails."""
+
+
+# Maximum AST depth allowed before running recursive visitors or unparsing.
+# Matches alphalab.sim.expr.MAX_DEPTH.
+MAX_AST_DEPTH = 100
+
+
+def _ast_depth(tree: ast.AST) -> int:
+    """Return the depth of an AST iteratively without recursion."""
+    depth = 0
+    stack: list[tuple[ast.AST, int]] = [(tree, 1)]
+    while stack:
+        node, current = stack.pop()
+        if current > depth:
+            depth = current
+        stack.extend((child, current + 1) for child in ast.iter_child_nodes(node))
+    return depth
+
+
+def _validate_ast_depth(tree: ast.AST, max_depth: int = MAX_AST_DEPTH) -> None:
+    """Raise AlphaParseError if an AST exceeds ``max_depth`` levels."""
+    depth = _ast_depth(tree)
+    if depth > max_depth:
+        raise AlphaParseError(f"Expression nested {depth} levels deep (at most {max_depth})")
 
 
 # Safe binary operators
@@ -74,19 +99,18 @@ def _apply_unary(x: AlphaLike, op: str) -> Alpha:
         raise TypeError(f"Cannot apply {op} to {type(x)}")
 
     date_col = df.columns[0]
-    value_cols = _get_value_cols(df)
+    vals = pl.exclude(date_col)
 
     if op == "log":
-        exprs = [pl.col(c).log() for c in value_cols]
+        expr = vals.log()
     elif op == "sqrt":
-        exprs = [pl.col(c).sqrt() for c in value_cols]
+        expr = vals.sqrt()
     elif op == "sign":
-        exprs = [pl.col(c).sign() for c in value_cols]
+        expr = vals.sign()
     else:
         raise ValueError(f"Unknown unary op: {op}")
 
-    result = df.select(pl.col(date_col), *exprs)
-    return Alpha(result)
+    return Alpha(df.select(pl.first(), expr))
 
 
 def _elem_minmax(func_name: str, use_less_than: bool, args: tuple[AlphaLike, ...]) -> Alpha:
@@ -149,14 +173,22 @@ class SafeEvaluator(ast.NodeVisitor):
         self.variables = variables
         self.ops = ops
         self._inspect_assignment = inspect_assignment
-        # Track which functions are operator functions (for Alpha unwrapping)
-        self._op_funcs: set[int] = set()
+        # Build explicit allowlist of public callable operator functions
+        self._allowed_ops: dict[str, Callable[..., Any]] = {}
         if ops is not None:
-            for name in dir(ops):
-                if not name.startswith('_'):
-                    func = getattr(ops, name, None)
-                    if callable(func):
-                        self._op_funcs.add(id(func))
+            all_names = getattr(ops, "__all__", None)
+            if all_names is not None:
+                for name in all_names:
+                    if isinstance(name, str) and not name.startswith("_"):
+                        func = getattr(ops, name, None)
+                        if callable(func):
+                            self._allowed_ops[name] = func
+            else:
+                for name, func in vars(ops).items():
+                    if not name.startswith("_") and callable(func):
+                        self._allowed_ops[name] = func
+        # Track which functions are operator functions (for Alpha unwrapping)
+        self._op_funcs: set[int] = {id(func) for func in self._allowed_ops.values()}
 
     def visit_Module(self, node: ast.Module) -> Any:
         """Handle multi-statement sequences (exec mode)."""
@@ -196,18 +228,16 @@ class SafeEvaluator(ast.NodeVisitor):
             return val
         if name in _BUILTINS:
             return _BUILTINS[name]  # type: ignore[return-value]
-        # Check if it's an operator function (injected directly)
-        if self.ops is not None and hasattr(self.ops, name):
-            func = getattr(self.ops, name)
-            if callable(func):
-                return func  # type: ignore[no-any-return]
+        # Check if it's an allowlisted operator function (injected directly)
+        if name in self._allowed_ops:
+            return self._allowed_ops[name]  # type: ignore[return-value]
         raise AlphaParseError(f"Unknown variable: {name}")
 
     def visit_Attribute(self, node: ast.Attribute) -> Any:
         # Handle ops.func_name
         value = self.visit(node.value)
-        if value is self.ops:
-            func = getattr(self.ops, node.attr, None)
+        if self.ops is not None and value is self.ops:
+            func = self._allowed_ops.get(node.attr)
             if func is None:
                 raise AlphaParseError(f"Unknown operator: ops.{node.attr}")
             return func
@@ -219,6 +249,8 @@ class SafeEvaluator(ast.NodeVisitor):
         op_type = type(node.op)
         if op_type not in _BINARY_OPS:
             raise AlphaParseError(f"Unsupported operator: {op_type.__name__}")
+        if op_type is ast.Pow and isinstance(left, (int, float)) and isinstance(right, (int, float)):
+            return math.pow(left, right)
         return _BINARY_OPS[op_type](left, right)
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> Any:
@@ -334,8 +366,12 @@ def _evaluate(
     except SyntaxError:
         try:
             tree = ast.parse(expr, mode="exec")
-        except SyntaxError as e:
+        except (SyntaxError, RecursionError) as e:
             raise AlphaParseError(f"Invalid expression syntax: {e}") from e
+    except RecursionError as e:
+        raise AlphaParseError(f"Invalid expression syntax: {e}") from e
+
+    _validate_ast_depth(tree)
 
     eval_vars: dict[str, Any] = dict(variables)
     if ops is not None:
@@ -392,8 +428,10 @@ def alpha_eval(
     """
     try:
         tree = ast.parse(expr, mode="eval")
-    except SyntaxError as e:
+    except (SyntaxError, RecursionError) as e:
         raise AlphaParseError(f"Invalid expression syntax: {e}") from e
+
+    _validate_ast_depth(tree)
 
     # Inject ops as a variable if provided
     eval_vars: dict[str, Any] = dict(variables)
@@ -430,8 +468,10 @@ def alpha_query(
     """
     try:
         tree = ast.parse(expr, mode="exec")
-    except SyntaxError as e:
+    except (SyntaxError, RecursionError) as e:
         raise AlphaParseError(f"Invalid expression syntax: {e}") from e
+
+    _validate_ast_depth(tree)
 
     eval_vars: dict[str, Any] = dict(variables)
     if ops is not None:

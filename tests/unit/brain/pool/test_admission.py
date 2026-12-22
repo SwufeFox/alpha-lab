@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 import polars as pl
 
-from alphalab.brain.checks import CheckLine, CheckReport
-from alphalab.brain.pool.admission import admit, correlation_check, pool_pnls
+from alphalab.brain.checks import CheckLine, CheckReport, CorrResult
+from alphalab.brain.pool.admission import MIN_OVERLAP, PoolCorrIndex, _beats, _window_start, admit, correlation_check, pool_pnls
 from alphalab.brain.pool.registry import Pool, PoolStateError
 from alphalab.sim.metrics import Metrics
 from alphalab.sim.settings import SimSettings
@@ -256,3 +256,155 @@ def test_admit_reuses_preloaded_others_and_excludes_self(tmp_path, monkeypatch):
 
     with pytest.raises(PoolStateError, match="requires status candidate, got pooled"):
         admit(pool, new, others=others)
+
+
+def _reference_correlation_check(
+    new_pnl: pl.DataFrame, new_sharpe: float, others: dict[str, tuple[pl.DataFrame, float]],
+    window_years: int = 4, threshold: float = 0.7, improvement: float = 0.10,
+) -> CorrResult:
+    """Exact Polars inner-join reference implementation of ``correlation_check``."""
+    new = new_pnl.select("date", pl.col("pnl").cast(pl.Float64).alias("new")).sort("date")
+    if new.height:
+        new = new.filter(pl.col("date") >= _window_start(new["date"].max(), window_years))
+    best: tuple[float, str] | None = None
+    blocking: list[str] = []
+    for oid, (o_pnl, o_sharpe) in others.items():
+        j = new.join(o_pnl.select("date", pl.col("pnl").cast(pl.Float64).alias("other")), on="date", how="inner")
+        j = j.drop_nulls().filter(pl.col("new").is_finite() & pl.col("other").is_finite())
+        if j.height < MIN_OVERLAP:
+            continue
+        x, y = j["new"].to_numpy(), j["other"].to_numpy()
+        c = 0.0 if x.std() == 0 or y.std() == 0 else float(np.corrcoef(x, y)[0, 1])
+        if best is None or c > best[0]:
+            best = (c, oid)
+        if c >= threshold and not _beats(new_sharpe, o_sharpe, improvement):
+            blocking.append(oid)
+    blocking.sort()
+    return CorrResult(passed=not blocking, max_corr=best[0] if best else None,
+                      max_corr_id=best[1] if best else None, blocking=blocking)
+
+
+def test_pool_corr_index_missing_dates_and_nonfinite_values():
+    days = _days(350)
+    a = _rand(10, 350)
+    b = a * 0.8 + 0.2 * _rand(11, 350)
+    c = _rand(12, 350)
+
+    cand_vals: list[float | None] = [float(v) for v in a]
+    cand_vals[5] = float("nan")
+    cand_vals[15] = float("inf")
+    cand_vals[25] = -float("inf")
+    cand_vals[35] = None
+    cand = pl.DataFrame({"date": days, "pnl": cand_vals})
+
+    # Member 1: missing some dates and has NaN/inf/None
+    m1_idx = [i for i in range(350) if i % 9 != 0]
+    m1_vals: list[float | None] = [float(b[i]) for i in m1_idx]
+    m1_vals[10] = float("nan")
+    m1_vals[20] = float("inf")
+    m1_vals[30] = None
+    m1 = pl.DataFrame({"date": [days[i] for i in m1_idx], "pnl": m1_vals})
+
+    # Member 2: shifted dates with > MIN_OVERLAP overlap
+    m2_idx = list(range(30, 350))
+    m2 = pl.DataFrame({"date": [days[i] for i in m2_idx], "pnl": [float(c[i]) for i in m2_idx]})
+
+    # Member 3: 251 shared dates, but 2 NaNs reduce finite overlap to 249 (< MIN_OVERLAP)
+    m3_vals: list[float | None] = [float(a[i]) for i in range(40, 291)]
+    m3_vals[0] = float("nan")
+    m3_vals[1] = float("inf")
+    m3 = pl.DataFrame({"date": days[40:291], "pnl": m3_vals})
+
+    others = {"P000001": (m1, 2.0), "P000002": (m2, 2.0), "P000003": (m3, 1.0)}
+    expected = _reference_correlation_check(cand, 2.0, others)
+    idx = PoolCorrIndex(others)
+    got_idx = correlation_check(cand, 2.0, idx)
+    got_dict = correlation_check(cand, 2.0, others)
+
+    assert got_idx.passed == expected.passed and got_idx.blocking == expected.blocking
+    assert got_idx.max_corr_id == expected.max_corr_id == "P000001"
+    assert got_idx.max_corr == pytest.approx(expected.max_corr, abs=1e-12)
+    assert got_dict == got_idx
+    assert "P000003" not in idx.corrs(cand)
+
+
+def test_window_anchor_uses_max_date_before_dropping_nonfinite_tail():
+    # Build 5 years of daily dates; put NaN/None on the last 30 days of new_pnl
+    start = date(2018, 1, 1)
+    n = 1800
+    days = _days(n, start)
+    a = _rand(20, n)
+    b = a.copy()
+    # Diverge only in the 30 days that fall OUTSIDE the 4y window anchored at days[-1],
+    # but WOULD fall INSIDE if the window were wrongly anchored at the last finite date.
+    cut_from_max = _window_start(days[-1], 4)
+    cut_from_finite = _window_start(days[-31], 4)
+    for i, d in enumerate(days):
+        if cut_from_finite <= d < cut_from_max:
+            b[i] = -a[i]
+
+    cand_vals: list[float | None] = [float(v) for v in a]
+    for i in range(n - 30, n):
+        cand_vals[i] = float("nan") if i % 2 == 0 else None
+    cand = pl.DataFrame({"date": days, "pnl": cand_vals})
+    others = {"P000001": (pl.DataFrame({"date": days, "pnl": b}), 2.0)}
+
+    expected = _reference_correlation_check(cand, 2.0, others)
+    got = correlation_check(cand, 2.0, PoolCorrIndex(others))
+    assert got.max_corr == pytest.approx(1.0, abs=1e-12)
+    assert got.max_corr == pytest.approx(expected.max_corr, abs=1e-12)
+
+
+def test_zero_variance_and_first_member_tie_breaking():
+    a = _rand(30, 300)
+    const = np.full(300, 1.0)
+    # Candidate constant -> 0.0 against both members, first member wins tie
+    others = {"P000002": (_series(a), 2.0), "P000001": (_series(_rand(31, 300)), 2.0)}
+    r_const_cand = correlation_check(_series(const), 2.0, PoolCorrIndex(others))
+    assert r_const_cand.passed and r_const_cand.max_corr == 0.0 and r_const_cand.max_corr_id == "P000002"
+
+    # Identical members -> exact tie at 1.0, first member in insertion order wins
+    tied = {"P000009": (_series(a), 2.0), "P000001": (_series(a), 2.0)}
+    r_tie = correlation_check(_series(a), 2.0, PoolCorrIndex(tied))
+    assert r_tie.max_corr == pytest.approx(1.0, abs=1e-12)
+    assert r_tie.max_corr_id == "P000009"
+    assert r_tie.blocking == ["P000001", "P000009"]
+
+    # Member constant -> 0.0 correlation contributes to max_corr/max_corr_id
+    r_const_mem = correlation_check(_series(a), 2.0, PoolCorrIndex({"P000001": (_series(const), 2.0)}))
+    assert r_const_mem.passed and r_const_mem.max_corr == 0.0 and r_const_mem.max_corr_id == "P000001"
+
+
+def test_duplicate_dates_fallback_preserves_join_multiplicity():
+    days = _days(260)
+    a = _rand(40, 260)
+    b = a * 0.5 + 0.5 * _rand(41, 260)
+    # Duplicate the first 20 rows in member (changes correlation weight via join multiplicity)
+    dup_member = pl.concat([_series(b), _series(b[:20])])
+    others = {"P000001": (dup_member, 2.0), "P000002": (_series(b), 2.0)}
+    cand = _series(a)
+
+    expected = _reference_correlation_check(cand, 2.0, others)
+    got = correlation_check(cand, 2.0, PoolCorrIndex(others))
+    assert got.passed == expected.passed and got.blocking == expected.blocking
+    assert got.max_corr_id == expected.max_corr_id
+    assert got.max_corr == pytest.approx(expected.max_corr, abs=1e-12)
+
+    # Duplicate dates in candidate as well
+    dup_cand = pl.concat([cand, _series(a[:15])])
+    expected_dup_cand = _reference_correlation_check(dup_cand, 2.0, others)
+    got_dup_cand = correlation_check(dup_cand, 2.0, PoolCorrIndex(others))
+    assert got_dup_cand.passed == expected_dup_cand.passed
+    assert got_dup_cand.max_corr_id == expected_dup_cand.max_corr_id
+    assert got_dup_cand.max_corr == pytest.approx(expected_dup_cand.max_corr, abs=1e-12)
+
+
+def test_pool_corr_index_summarize_subset_ids():
+    a = _rand(50, 300)
+    b = _rand(51, 300)
+    idx = PoolCorrIndex({"P000001": (_series(b), 2.0), "P000002": (_series(a), 2.0)})
+    corrs = idx.corrs(_series(a))
+    sub_res = idx.summarize(corrs, 2.0, ids=("P000001",))
+    assert sub_res.passed and sub_res.max_corr_id == "P000001" and sub_res.max_corr < 0.7
+    full_res = idx.summarize(corrs, 2.0)
+    assert not full_res.passed and full_res.max_corr_id == "P000002" and full_res.blocking == ["P000002"]

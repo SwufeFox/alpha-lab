@@ -71,6 +71,68 @@ class AlphaLabClient:
         """
         return self._security_master.resolve(identifier, as_of)
 
+    def _resolve_sid_to_symbol(
+        self,
+        symbols: Sequence[str] | None,
+        universe: str | None,
+        as_of: date,
+    ) -> dict[str, str] | None:
+        """Resolve universe or symbol list to a security_id -> symbol mapping."""
+        if universe:
+            symbol_list = self.universe(universe)
+        elif symbols is not None:
+            symbol_list = list(symbols)
+        else:
+            return None
+
+        sid_to_symbol: dict[str, str] = {}
+        for sym in symbol_list:
+            info = self._security_master.resolve(sym, as_of=as_of)
+            if info is not None:
+                sid_to_symbol[info.security_id] = sym
+        return sid_to_symbol
+
+    def _get_field(
+        self,
+        field: str,
+        start: date,
+        end: date,
+        sid_to_symbol: dict[str, str] | None,
+    ) -> pl.DataFrame:
+        """Load a single feature wide table using a pre-resolved symbol mapping."""
+        from alphalab.data.features.registry import VALID_FIELD_NAMES
+
+        if field not in VALID_FIELD_NAMES:
+            raise ValidationError(
+                f"Unknown feature field: '{field}'. "
+                f"Valid fields: {sorted(VALID_FIELD_NAMES)[:10]}..."
+            )
+
+        # Read feature file
+        path = f"data/features/{field}.arrow"
+        df = self._storage.read_ipc(path)
+
+        # Cast date if needed
+        if "Date" in df.columns and df.schema["Date"] == pl.String:
+            df = df.with_columns(pl.col("Date").str.to_date())
+
+        # Filter date range
+        if "Date" in df.columns:
+            df = df.filter(
+                (pl.col("Date") >= start) & (pl.col("Date") <= end)
+            )
+
+        # Map security_id columns to symbols
+        if sid_to_symbol is not None:
+            sid_cols = [sid for sid in sid_to_symbol if sid in df.columns]
+            if not sid_cols:
+                raise DataNotFoundError("features", f"field={field}")
+            df = df.select("Date", *sid_cols)
+            rename_map = {sid: sid_to_symbol[sid] for sid in sid_cols}
+            df = df.rename(rename_map)
+
+        return df.sort("Date")
+
     def get(
         self,
         field: str,
@@ -100,45 +162,8 @@ class AlphaLabClient:
             )
 
         start, end = _date_bounds(start, end)
-
-        # Resolve symbols
-        if universe:
-            symbol_list = self.universe(universe)
-        elif symbols is not None:
-            symbol_list = list(symbols)
-        else:
-            symbol_list = None
-
-        # Read feature file
-        path = f"data/features/{field}.arrow"
-        df = self._storage.read_ipc(path)
-
-        # Cast date if needed
-        if "Date" in df.columns and df.schema["Date"] == pl.String:
-            df = df.with_columns(pl.col("Date").str.to_date())
-
-        # Filter date range
-        if "Date" in df.columns:
-            df = df.filter(
-                (pl.col("Date") >= start) & (pl.col("Date") <= end)
-            )
-
-        # Map security_id columns to symbols
-        if symbol_list is not None:
-            sid_to_symbol: dict[str, str] = {}
-            for sym in symbol_list:
-                info = self._security_master.resolve(sym, as_of=start)
-                if info is not None:
-                    sid_to_symbol[info.security_id] = sym
-
-            sid_cols = [sid for sid in sid_to_symbol if sid in df.columns]
-            if not sid_cols:
-                raise DataNotFoundError("features", f"field={field}")
-            df = df.select("Date", *sid_cols)
-            rename_map = {sid: sid_to_symbol[sid] for sid in sid_cols}
-            df = df.rename(rename_map)
-
-        return df.sort("Date")
+        sid_to_symbol = self._resolve_sid_to_symbol(symbols, universe, as_of=start)
+        return self._get_field(field, start=start, end=end, sid_to_symbol=sid_to_symbol)
 
     def _extract_field_refs(self, expr: str) -> set[str]:
         """Parse expression AST to find field names that need auto-loading."""
@@ -190,10 +215,19 @@ class AlphaLabClient:
         # Auto-detect field references
         fields = self._extract_field_refs(expr)
 
+        # Resolve universe and symbol mapping once across all fields
+        sid_to_symbol = (
+            self._resolve_sid_to_symbol(symbols, universe, as_of=start)
+            if fields
+            else None
+        )
+
         # Load each field
         variables: dict[str, pl.DataFrame] = {}
         for f in fields:
-            variables[f] = self.get(f, symbols=symbols, universe=universe, start=start, end=end)
+            variables[f] = self._get_field(
+                f, start=start, end=end, sid_to_symbol=sid_to_symbol
+            )
 
         return compute(expr, **variables)
 

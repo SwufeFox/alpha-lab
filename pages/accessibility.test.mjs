@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
+import vm from 'node:vm';
 
 const pagesDir = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(pagesDir, 'dist');
@@ -261,5 +262,164 @@ describe('pages accessibility build and labels', () => {
     } finally {
       networkFailure.cleanup();
     }
+  });
+
+  it('advertises only modifier search shortcuts (Control+k Meta+k) across every built HTML route', () => {
+    const htmlFiles = [];
+    const walk = dir => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith('.html')) htmlFiles.push(full);
+      }
+    };
+    walk(distDir);
+    assert.ok(htmlFiles.length >= 21, `Expected at least 21 built HTML files, found ${htmlFiles.length}`);
+
+    for (const file of htmlFiles) {
+      const html = readFileSync(file, 'utf8');
+      assert.match(
+        html,
+        /<button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="Control\+k Meta\+k" aria-haspopup="dialog">[\s\S]*?<kbd>Ctrl\+K<\/kbd><\/button>/,
+        `Expected modifier-only search shortcut button in ${path.relative(distDir, file)}`,
+      );
+      assert.doesNotMatch(
+        html,
+        /aria-keyshortcuts="[^"]*\//,
+        `Unexpected slash shortcut in aria-keyshortcuts in ${path.relative(distDir, file)}`,
+      );
+    }
+  });
+
+  it('ignores unmodified slash and opens or refocuses search only on Ctrl+K / Meta+K / click', async () => {
+    const appSource = readFileSync(path.join(pagesDir, 'public', 'app.js'), 'utf8');
+
+    function mountApp({ platform = 'Linux x86_64', userAgentDataPlatform } = {}) {
+      const docListeners = new Map();
+      const kbd = { textContent: 'Ctrl+K' };
+      const openSearchBtn = makeElement();
+      openSearchBtn.querySelector = sel => (sel === 'kbd' ? kbd : null);
+
+      const closeSearchBtn = makeElement();
+      const searchInput = makeElement();
+      let focusCount = 0;
+      let selectCount = 0;
+      searchInput.focus = () => { focusCount += 1; };
+      searchInput.select = () => { selectCount += 1; };
+
+      const statusText = makeElement();
+      const results = makeElement();
+      results.replaceChildren = () => {};
+      results.scrollTop = 0;
+
+      const dialog = makeElement();
+      dialog.open = false;
+      dialog.showModal = () => { dialog.open = true; };
+      dialog.close = () => { dialog.open = false; };
+      dialog.querySelector = sel => {
+        if (sel === 'input') return searchInput;
+        if (sel === '.search-status') return statusText;
+        if (sel === '.results') return results;
+        if (sel === '.close-search') return closeSearchBtn;
+        return null;
+      };
+
+      const theme = makeElement();
+      const metaTheme = { content: '' };
+      const menuButton = makeElement();
+      menuButton.focus = () => {};
+      const menu = makeElement();
+      menu.hidden = true;
+      const notice = makeElement();
+
+      const document = {
+        documentElement: { dataset: { theme: 'dark' } },
+        querySelector(sel) {
+          if (sel === '.theme') return theme;
+          if (sel === 'meta[name="theme-color"]') return metaTheme;
+          if (sel === '.menu') return menuButton;
+          if (sel === '#mobile-nav') return menu;
+          if (sel === '.search-dialog') return dialog;
+          if (sel === '.open-search') return openSearchBtn;
+          if (sel === '.notice') return notice;
+          if (sel === '.toc') return null;
+          return null;
+        },
+        querySelectorAll: () => [],
+        addEventListener(type, fn) {
+          if (!docListeners.has(type)) docListeners.set(type, []);
+          docListeners.get(type).push(fn);
+        },
+      };
+
+      const context = {
+        document,
+        navigator: {
+          platform,
+          ...(userAgentDataPlatform ? { userAgentData: { platform: userAgentDataPlatform } } : {}),
+        },
+        matchMedia: () => ({ addEventListener: () => {} }),
+        fetch: async () => ({ ok: true, json: async () => [] }),
+        localStorage: { setItem: () => {} },
+        setTimeout,
+        clearTimeout,
+      };
+
+      vm.runInNewContext(appSource, context);
+
+      const dispatchKeydown = init => {
+        let prevented = false;
+        const event = {
+          key: '',
+          ctrlKey: false,
+          metaKey: false,
+          target: { closest: () => null, matches: () => false },
+          preventDefault() { prevented = true; },
+          ...init,
+        };
+        for (const fn of docListeners.get('keydown') ?? []) fn(event);
+        return { prevented };
+      };
+
+      return {
+        kbd,
+        dialog,
+        openSearchBtn,
+        dispatchKeydown,
+        get focusCount() { return focusCount; },
+        get selectCount() { return selectCount; },
+      };
+    }
+
+    const linux = mountApp({ platform: 'Linux x86_64' });
+    assert.equal(linux.kbd.textContent, 'Ctrl+K');
+
+    // Unmodified slash must not open search or preventDefault
+    const slashEvent = linux.dispatchKeydown({ key: '/' });
+    assert.equal(slashEvent.prevented, false);
+    assert.equal(linux.dialog.open, false);
+    assert.equal(linux.focusCount, 0);
+
+    // Ctrl+K opens search and focuses/selects input
+    const ctrlK = linux.dispatchKeydown({ key: 'k', ctrlKey: true });
+    assert.equal(ctrlK.prevented, true);
+    assert.equal(linux.dialog.open, true);
+    assert.equal(linux.focusCount, 1);
+    assert.equal(linux.selectCount, 1);
+
+    // Meta+K while dialog is already open refocuses the input
+    const metaKWhileOpen = linux.dispatchKeydown({ key: 'K', metaKey: true });
+    assert.equal(metaKWhileOpen.prevented, true);
+    assert.equal(linux.dialog.open, true);
+    assert.equal(linux.focusCount, 2);
+
+    // Closing dialog and clicking button opens search again
+    linux.dialog.close();
+    linux.openSearchBtn.click();
+    assert.equal(linux.dialog.open, true);
+
+    // Apple platforms display Cmd+K
+    const mac = mountApp({ platform: 'MacIntel', userAgentDataPlatform: 'macOS' });
+    assert.equal(mac.kbd.textContent, 'Cmd+K');
   });
 });

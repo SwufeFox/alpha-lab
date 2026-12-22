@@ -89,7 +89,7 @@ def _member_ops(member: pl.DataFrame) -> SimpleNamespace:
     """The DSL operator namespace with ``MASKED_OPERATORS`` seeing only each row's universe members.
 
     Built once per evaluation with stable function objects: the DSL evaluator registers the namespace's callables
-    (``dir(ops)``) to know which calls take DataFrames.
+    to know which calls take DataFrames.
     """
 
     def masked(f):
@@ -100,7 +100,7 @@ def _member_ops(member: pl.DataFrame) -> SimpleNamespace:
 
         return g
 
-    ns = {n: getattr(operators, n) for n in dir(operators) if not n.startswith("_")}
+    ns = {n: getattr(operators, n) for n in operators.__all__}
     return SimpleNamespace(**{n: masked(f) if n in MASKED_OPERATORS else f for n, f in ns.items()})
 
 
@@ -347,7 +347,7 @@ def _signal(
                    else store.load(src, lo, hi, adjust=conv.price_adjustment))
             return _mask(raw, member, delay) if masked else _shift(raw, delay)
 
-        if store.lean or inspect_output is not None or (not delay and not masked):
+        if inspect_output is not None or (not delay and not masked):
             return load()
         key = (src, lo, hi, conv.price_adjustment, delay, universe if masked else None)
         return store._inputs.lookup(key, load)

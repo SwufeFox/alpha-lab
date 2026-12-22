@@ -1,12 +1,17 @@
 """Unit tests for master.security_master module."""
 import datetime as dt
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 import polars as pl
 import pytest
 import requests
+from hypothesis import given, strategies as st
 
+from alphalab.data._utils import RateLimiter
 from alphalab.data.master.security_master import SecurityMaster, SymbolNormalizer
 
 
@@ -644,6 +649,205 @@ class TestSecurityMasterSecOperations:
         assert 'exchange' in result.columns
 
         assert result['ticker'][0] == 'AAPL'
+
+    def test_fetch_sec_exchange_mapping_caches_repeated_calls(self):
+        """Repeated calls reuse cached DataFrame even on __new__ instances."""
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+
+        mock_response = Mock()
+        mock_response.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [[320193, 'Apple Inc', 'AAPL', 'Nasdaq']],
+        }
+
+        with patch('alphalab.data.master.security_master.requests.get', return_value=mock_response) as mock_get:
+            first = sm._fetch_sec_exchange_mapping()
+            second = sm._fetch_sec_exchange_mapping()
+
+        assert mock_get.call_count == 1
+        assert first is second
+        assert first['ticker'][0] == 'AAPL'
+
+    def test_fetch_sec_exchange_mapping_concurrent_100_threads_single_request(self):
+        """100 concurrent threads share a single HTTP download."""
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+        sm._sec_exchange_mapping = None
+        sm._sec_exchange_lock = threading.Lock()
+        sm._sec_rate_limiter = Mock()
+
+        payload = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [[320193, 'Apple Inc', 'AAPL', 'Nasdaq']],
+        }
+
+        def slow_get(*args, **kwargs):
+            time.sleep(0.02)
+            resp = Mock()
+            resp.json.return_value = payload
+            return resp
+
+        barrier = threading.Barrier(100)
+
+        def worker():
+            barrier.wait()
+            return sm._fetch_sec_exchange_mapping()
+
+        with patch('alphalab.data.master.security_master.requests.get', side_effect=slow_get) as mock_get:
+            with ThreadPoolExecutor(max_workers=100) as executor:
+                results = list(executor.map(lambda _: worker(), range(100)))
+
+        assert mock_get.call_count == 1
+        assert sm._sec_rate_limiter.acquire.call_count == 1
+        assert all(df is results[0] for df in results)
+
+    def test_fetch_sec_exchange_mapping_refresh_bypasses_cache(self):
+        """refresh=True bypasses cache and replaces cached DataFrame."""
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+
+        resp1 = Mock()
+        resp1.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [[320193, 'Apple Inc', 'AAPL', 'Nasdaq']],
+        }
+        resp2 = Mock()
+        resp2.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [[789019, 'Microsoft Corp', 'MSFT', 'Nasdaq']],
+        }
+
+        with patch('alphalab.data.master.security_master.requests.get', side_effect=[resp1, resp2]) as mock_get:
+            first = sm._fetch_sec_exchange_mapping()
+            refreshed = sm._fetch_sec_exchange_mapping(refresh=True)
+            cached_after = sm._fetch_sec_exchange_mapping()
+
+        assert mock_get.call_count == 2
+        assert first['ticker'].to_list() == ['AAPL']
+        assert refreshed['ticker'].to_list() == ['MSFT']
+        assert cached_after is refreshed
+
+    def test_fetch_sec_exchange_mapping_invokes_rate_limiter_before_get(self, tmp_path):
+        """Rate limiter acquire() runs before requests.get and not on cache hits."""
+        parquet_path = tmp_path / "security_master.parquet"
+        pl.DataFrame({
+            'security_id': [1],
+            'permno': [100],
+            'symbol': ['AAPL'],
+            'company': ['Apple Inc'],
+            'cik': ['0000320193'],
+            'start_date': [dt.date(2020, 1, 1)],
+            'end_date': [dt.date(2025, 12, 31)],
+            'exchange': ['Nasdaq'],
+            'sector': ['IT'],
+            'industry': ['Hardware'],
+            'subindustry': ['Hardware'],
+        }).write_parquet(parquet_path)
+
+        events = []
+        custom_limiter = Mock()
+        custom_limiter.acquire.side_effect = lambda: events.append('acquire')
+
+        sm_default = SecurityMaster(local_path=parquet_path)
+        assert isinstance(sm_default._sec_rate_limiter, RateLimiter)
+        assert sm_default._sec_rate_limiter.max_rate == 9.5
+
+        sm = SecurityMaster(local_path=parquet_path, sec_rate_limiter=custom_limiter)
+        mock_response = Mock()
+        mock_response.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [[320193, 'Apple Inc', 'AAPL', 'Nasdaq']],
+        }
+
+        def fake_get(*args, **kwargs):
+            events.append('get')
+            return mock_response
+
+        with patch('alphalab.data.master.security_master.requests.get', side_effect=fake_get):
+            sm._fetch_sec_exchange_mapping()
+            sm._fetch_sec_exchange_mapping()
+
+        assert events == ['acquire', 'get']
+        assert custom_limiter.acquire.call_count == 1
+
+    def test_fetch_sec_exchange_mapping_retries_after_failure(self):
+        """Failed first request is not cached so subsequent call retries and succeeds."""
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+
+        ok_response = Mock()
+        ok_response.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [[320193, 'Apple Inc', 'AAPL', 'Nasdaq']],
+        }
+
+        with patch(
+            'alphalab.data.master.security_master.requests.get',
+            side_effect=[requests.RequestException("transient 503"), ok_response],
+        ) as mock_get:
+            with pytest.raises(requests.RequestException):
+                sm._fetch_sec_exchange_mapping()
+            assert getattr(sm, '_sec_exchange_mapping', None) is None
+
+            result = sm._fetch_sec_exchange_mapping()
+            cached = sm._fetch_sec_exchange_mapping()
+
+        assert mock_get.call_count == 2
+        assert result['ticker'].to_list() == ['AAPL']
+        assert cached is result
+
+    def test_update_passes_refresh_true_to_sec_mapping(self):
+        """SecurityMaster.update() always requests fresh SEC mapping via refresh=True."""
+        master_tb = pl.DataFrame({
+            'security_id': [101],
+            'symbol': ['AAPL'],
+            'company': ['Apple Inc'],
+            'permno': [555],
+            'cik': ['0000320193'],
+            'start_date': [dt.date(2009, 1, 1)],
+            'end_date': [dt.date(2024, 12, 31)],
+            'exchange': ['Nasdaq'],
+            'sector': ['Information Technology'],
+            'industry': ['Technology Hardware & Equipment'],
+            'subindustry': ['Technology Hardware, Storage & Peripherals'],
+        })
+        sm = _make_security_master(master_tb, _gics_mapping=None)
+        sec_df = pl.DataFrame({
+            'ticker': ['AAPL'],
+            'cik': ['0000320193'],
+            'company': ['Apple Inc'],
+            'exchange': ['Nasdaq'],
+        })
+
+        with patch.object(sm, '_fetch_sec_exchange_mapping', return_value=sec_df) as mock_fetch, \
+             patch.object(sm, '_fetch_nasdaq_universe', return_value={'AAPL'}), \
+             patch.object(sm, '_load_prev_universe', return_value=({'AAPL'}, '2025-02-01')), \
+             patch.object(sm, '_save_prev_universe'), \
+             patch.object(sm, 'save_local'):
+            sm.update()
+
+        mock_fetch.assert_called_once_with(refresh=True)
+
+    @given(refresh_flags=st.lists(st.booleans(), min_size=1, max_size=15))
+    def test_fetch_sec_exchange_mapping_property_call_count(self, refresh_flags):
+        """Property: requests.get count equals 1 (cold miss) + subsequent refresh=True calls."""
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+
+        mock_response = Mock()
+        mock_response.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [[320193, 'Apple Inc', 'AAPL', 'Nasdaq']],
+        }
+
+        with patch('alphalab.data.master.security_master.requests.get', return_value=mock_response) as mock_get:
+            for flag in refresh_flags:
+                df = sm._fetch_sec_exchange_mapping(refresh=flag)
+                assert df['ticker'].to_list() == ['AAPL']
+
+        expected_calls = 1 + sum(1 for flag in refresh_flags[1:] if flag)
+        assert mock_get.call_count == expected_calls
 
     def test_auto_resolve_null_candidates_warning(self):
         """Raises error when security not active on query date."""

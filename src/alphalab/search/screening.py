@@ -65,7 +65,7 @@ from typing import Any
 import polars as pl
 
 from alphalab.brain.checks import CheckLine, CorrResult, is_ladder, load_config, run_checks
-from alphalab.brain.pool.admission import DEFAULT_AGAINST, correlation_check
+from alphalab.brain.pool.admission import DEFAULT_AGAINST, PoolCorrIndex
 from alphalab.brain.pool.export import score_of
 from alphalab.brain.pool.registry import Pool, PoolEntry
 from alphalab.search.generation import Candidate, Generation
@@ -331,7 +331,8 @@ def _span(result: SimResult) -> tuple[date, date]:
 
 def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | None = None,
              view: PoolView | None = None, cfg: Mapping[str, Any] | None = None,
-             pool_inputs: tuple[Others, Others] | None = None) -> ScreenResult:
+             pool_inputs: tuple[Others, Others] | None = None,
+             _corr_index: PoolCorrIndex | None = None) -> ScreenResult:
     """The screen of a selection-window simulation ``result`` and its sub-universe simulations ``sub`` (same
     settings). Every setting and day of them must lie inside the snapshot's selection window (``SELECTION_START``
     -> ``SELECTION_END``), else ``ValueError``.
@@ -357,16 +358,24 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
     sub_m = {name: metrics(r, extended=False) for name, r in sorted(sub.items())}
     corr = to_submitted = None
     if pool is not None:
-        if pool_inputs is not None:
+        if _corr_index is not None:
+            if view is None:
+                raise ValueError("preloaded correlation index requires a pool view")
+            corr_index = _corr_index
+        elif pool_inputs is not None:
             against, submitted = pool_inputs
+            corr_index = PoolCorrIndex({**against, **submitted})
         elif view is None:
             view, (against, submitted) = PoolView._load(pool)
+            corr_index = PoolCorrIndex({**against, **submitted})
         else:
             against, submitted = view.inputs(pool)
+            corr_index = PoolCorrIndex({**against, **submitted})
         rule = _corr_rule(cfg)
-        corr = correlation_check(result.pnl, m.sharpe, against, **rule)
-        if submitted:
-            to_submitted = correlation_check(result.pnl, m.sharpe, submitted, **rule).max_corr
+        corrs = corr_index.corrs(result.pnl)
+        corr = corr_index.summarize(corrs, m.sharpe, ids=view.against, **rule)
+        if view.submitted:
+            to_submitted = max((corrs[oid] for oid in view.submitted if oid in corrs), default=None)
     report = run_checks(result, m, sub_m, corr, dict(cfg))
     end = date.fromisoformat(result.settings.endDate)
     plateau = is_ladder(result.pnl, end, m.turnover, result.settings.delay, scale=PLATEAU_SCALE, cfg=dict(cfg),
@@ -379,7 +388,8 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
 
 def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = None, *, view: PoolView | None = None,
            cfg: Mapping[str, Any] | None = None,
-           pool_inputs: tuple[Others, Others] | None = None) -> ScreenResult:
+           pool_inputs: tuple[Others, Others] | None = None,
+           _corr_index: PoolCorrIndex | None = None) -> ScreenResult:
     """Simulate ``candidate`` on the selection window of ``snapshot`` (search universe and sub-universes) and screen
     it (``evaluate``). Settings outside the selection window, or a snapshot whose selection window is not
     ``SELECTION_START`` -> ``SELECTION_END``, raise ``ValueError`` before anything is read."""
@@ -394,7 +404,7 @@ def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = N
     # the sub-universe runs are read for their PnL, turnover and counts only: no weights frame is built for them
     sub = {u: snapshot.simulate(candidate.expression, s, universe_override=u, keep_weights=False)
            for u in cfg["sub_universes"]}
-    return evaluate(result, sub, pool=pool, view=view, cfg=cfg, pool_inputs=pool_inputs)
+    return evaluate(result, sub, pool=pool, view=view, cfg=cfg, pool_inputs=pool_inputs, _corr_index=_corr_index)
 
 
 # -- a run -----------------------------------------------------------------------------------------------------------
@@ -473,6 +483,10 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                 pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was screened against other pool data: {e}") from e
+    corr_index: PoolCorrIndex | None = None
+    if view is not None and pool is not None:
+        against_inputs, submitted_inputs = view.inputs(pool) if pool_inputs is None else pool_inputs
+        corr_index = PoolCorrIndex({**against_inputs, **submitted_inputs})
     results: dict[str, ScreenResult] = {}
     failed: dict[str, str] = {}
     for c in generation.candidates:
@@ -482,7 +496,7 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
         try:
             t = state.run_trial(c.hypothesis_id, c.expression, c.settings,
                                 lambda c=c: screen(c, snapshot, pool, view=view, cfg=cfg,
-                                                   pool_inputs=pool_inputs).to_dict())
+                                                   pool_inputs=pool_inputs, _corr_index=corr_index).to_dict())
         except (BudgetExhausted, RunClosed) as e:
             return Screening(results, failed, str(e))
         if t.status == "failed":

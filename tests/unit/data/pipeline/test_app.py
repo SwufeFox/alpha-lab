@@ -92,6 +92,9 @@ class TestUploadAppInitialization:
         assert app.validator == mock_validator.return_value
         assert app.alpaca_ticks == mock_ticks.return_value
         assert app.security_master == mock_security_master.return_value
+        mock_security_master.assert_called_once_with(
+            sec_rate_limiter=mock_rate_limiter.return_value
+        )
         assert app.universe_manager == mock_universe.return_value
         assert app.calendar == mock_calendar.return_value
         assert app.sec_rate_limiter == mock_rate_limiter.return_value
