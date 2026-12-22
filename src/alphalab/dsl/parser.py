@@ -20,7 +20,7 @@ from typing import Any
 
 import polars as pl
 
-from alphalab.dsl.core import Alpha, _get_value_cols
+from alphalab.dsl.core import Alpha
 from alphalab.dsl.operators.arithmetic import extreme
 from alphalab.dsl.operators.logical import if_else
 from alphalab.dsl.types import AlphaLike, Scalar
@@ -99,19 +99,18 @@ def _apply_unary(x: AlphaLike, op: str) -> Alpha:
         raise TypeError(f"Cannot apply {op} to {type(x)}")
 
     date_col = df.columns[0]
-    value_cols = _get_value_cols(df)
+    vals = pl.exclude(date_col)
 
     if op == "log":
-        exprs = [pl.col(c).log() for c in value_cols]
+        expr = vals.log()
     elif op == "sqrt":
-        exprs = [pl.col(c).sqrt() for c in value_cols]
+        expr = vals.sqrt()
     elif op == "sign":
-        exprs = [pl.col(c).sign() for c in value_cols]
+        expr = vals.sign()
     else:
         raise ValueError(f"Unknown unary op: {op}")
 
-    result = df.select(pl.col(date_col), *exprs)
-    return Alpha(result)
+    return Alpha(df.select(pl.first(), expr))
 
 
 def _elem_minmax(func_name: str, use_less_than: bool, args: tuple[AlphaLike, ...]) -> Alpha:

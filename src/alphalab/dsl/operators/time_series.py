@@ -170,69 +170,50 @@ def ts_product(x: pl.DataFrame, d: int) -> pl.DataFrame:
 def ts_count_nans(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Count nulls in rolling window of d periods (partial windows allowed)."""
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
     return x.select(
-        pl.col(date_col),
-        *[
-            pl.col(c).is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1).alias(c)
-            for c in value_cols
-        ],
+        pl.first(),
+        pl.exclude(date_col).is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
     )
 
 
 def ts_zscore(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Rolling z-score: (x - rolling_mean) / rolling_std (partial windows, min 2 for std)."""
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
+    vals = pl.exclude(date_col)
     return x.select(
-        pl.col(date_col),
-        *[
-            (
-                (pl.col(c) - pl.col(c).rolling_mean(window_size=d, min_samples=1))
-                / pl.col(c).rolling_std(window_size=d, min_samples=2)
-            ).alias(c)
-            for c in value_cols
-        ],
+        pl.first(),
+        (vals - vals.rolling_mean(window_size=d, min_samples=1))
+        / vals.rolling_std(window_size=d, min_samples=2),
     )
 
 
 def ts_scale(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
     """Scale to [constant, 1+constant] based on rolling min/max (partial windows, min 2)."""
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[
-            (
-                (pl.col(c) - pl.col(c).rolling_min(window_size=d, min_samples=2))
-                / (pl.col(c).rolling_max(window_size=d, min_samples=2) - pl.col(c).rolling_min(window_size=d, min_samples=2))
-                + constant
-            ).alias(c)
-            for c in value_cols
-        ],
-    )
+    if len(x.columns) == 1:
+        return x.select(pl.first())
+    vals = x.drop(date_col)
+    rmin = x.select(pl.exclude(date_col).rolling_min(window_size=d, min_samples=2))
+    rmax = x.select(pl.exclude(date_col).rolling_max(window_size=d, min_samples=2))
+    scaled = (vals - rmin) / (rmax - rmin)
+    if constant != 0:
+        scaled = scaled.select(pl.all() + constant)
+    return scaled.insert_column(0, x[date_col])
 
 
 def ts_av_diff(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Difference from rolling mean: x - rolling_mean(x, d)."""
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[(pl.col(c) - pl.col(c).rolling_mean(d)).alias(c) for c in value_cols],
-    )
+    vals = pl.exclude(date_col)
+    return x.select(pl.first(), vals - vals.rolling_mean(d))
 
 
 def ts_step(x: pl.DataFrame) -> pl.DataFrame:
     """Row counter: 1, 2, 3, ..."""
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
-    n = len(x)
-    step_values = list(range(1, n + 1))
-    return x.select(
-        pl.col(date_col),
-        *[pl.lit(step_values).alias(c).explode() for c in value_cols],
-    )
+    step = pl.int_range(1, len(x) + 1, eager=True, dtype=pl.Int64)
+    return pl.DataFrame([x[date_col], *(step.alias(c) for c in value_cols)])
 
 
 # Phase 2: Arg Ops
@@ -276,21 +257,13 @@ def ts_arg_min(x: pl.DataFrame, d: int) -> pl.DataFrame:
 def ts_backfill(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Fill NaN with last valid value within d periods."""
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).forward_fill(limit=d).alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), pl.exclude(date_col).forward_fill(limit=d))
 
 
 def kth_element(x: pl.DataFrame, d: int, k: int) -> pl.DataFrame:  # noqa: ARG001
     """Get k-th element in lookback window (k=0 is current, k=1 is prev, etc)."""
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).shift(k).alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), pl.exclude(date_col).shift(k))
 
 
 def last_diff_value(x: pl.DataFrame, d: int) -> pl.DataFrame:
