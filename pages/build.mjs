@@ -34,9 +34,13 @@ function render(doc) {
     return id;
   }
   class Chapter extends Renderer {
+    section = doc.title;
+    tableCounts = new Map();
+    codeCounts = new Map();
     heading({ depth, tokens, text }) {
       const label = text.replaceAll('`', '');
       const id = anchor(label);
+      this.section = label;
       if (depth === 2) toc.push({ label, id });
       return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
     }
@@ -64,10 +68,16 @@ function render(doc) {
           first.tokens.unshift({ type: 'html', text: `<span id="${id}"></span>` });
         }
       }
-      return `<div class="table-wrapper" tabindex="0">${super.table(token)}</div>`;
+      const count = (this.tableCounts.get(this.section) ?? 0) + 1;
+      this.tableCounts.set(this.section, count);
+      const label = count > 1 ? `${this.section} table ${count}` : `${this.section} table`;
+      return `<div class="table-wrapper" tabindex="0" role="region" aria-label="${escape(label)}">${super.table(token)}</div>`;
     }
     code({ text, lang = '' }) {
-      return codeBlock(text.replace(/^#\| .*\n/gm, ''), lang.replace(/[{}]/g, ''));
+      const count = (this.codeCounts.get(this.section) ?? 0) + 1;
+      this.codeCounts.set(this.section, count);
+      const context = count > 1 ? `${this.section} (${count})` : this.section;
+      return codeBlock(text.replace(/^#\| .*\n/gm, ''), lang.replace(/[{}]/g, ''), '', context);
     }
   }
   const markdown = new Marked().setOptions({ renderer: new Chapter() });

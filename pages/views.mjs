@@ -13,14 +13,16 @@ const links = [
   ['Overview', '/'], ['Documentation', install], ['Operators', '/docs/operators/'], ['Data fields', '/docs/fields/'],
 ];
 
-export function codeBlock(text, language, name = '') {
+export function codeBlock(text, language, name = '', context = '') {
   const html = hljs.getLanguage(language) ? hljs.highlight(text, { language }).value : escape(text);
   const label = name || ({ python: 'Python', bash: 'Shell' }[language] ?? 'Text');
+  const regionLabel = context ? `${label} code: ${context}` : `${label} code`;
+  const copyLabel = context ? `Copy ${label} code for ${context}` : `Copy ${label} code`;
   return `<div class="snippet">
     <div class="filebar"><span>${icon(language === 'bash' ? 'terminal' : 'code', 17)} ${escape(label)}</span>
-      <button class="copy" type="button" aria-label="Copy code">${icon('copy', 16)}${icon('check', 16)}<span>Copy</span></button>
+      <button class="copy" type="button" aria-label="${escape(copyLabel)}">${icon('copy', 16)}${icon('check', 16)}<span>Copy</span></button>
     </div>
-    <pre tabindex="0"><code translate="no">${html}</code></pre>
+    <pre tabindex="0" role="region" aria-label="${escape(regionLabel)}"><code translate="no">${html}</code></pre>
   </div>`;
 }
 
@@ -91,7 +93,7 @@ function exampleSection() {
     <div class="demo">
       <div class="demo-code">${examples.map(([op, name, description, days], i) => `
         <div data-op="${op}" data-days="${days}"${i ? ' hidden' : ''}>
-          ${codeBlock(`import polars as pl\nfrom alphalab.dsl import compute\n\nprices = pl.read_csv(\n    "prices.csv", try_parse_dates=True\n)\nsignal = compute(\n    "${op}(close, ${days})", close=prices\n)\nprint(signal.tail())`, 'python', 'signal.py')}
+          ${codeBlock(`import polars as pl\nfrom alphalab.dsl import compute\n\nprices = pl.read_csv(\n    "prices.csv", try_parse_dates=True\n)\nsignal = compute(\n    "${op}(close, ${days})", close=prices\n)\nprint(signal.tail())`, 'python', 'signal.py', name)}
           <div class="code-caption">${description}</div>
         </div>`).join('')}
       </div>

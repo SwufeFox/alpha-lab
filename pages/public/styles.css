@@ -194,6 +194,7 @@ code, pre { font-family: var(--mono); font-weight: 400; }
 :not(pre) > code { padding: .12em .32em; background: var(--raised); font-size: .86em; border-radius: 4px; }
 h3 code { color: var(--accent); font-size: .9em; line-height: 1.6; letter-spacing: -.03em; }
 .table-wrapper { max-width: 100%; overflow: auto; margin-block: 22px; }
+.table-wrapper:focus-visible { outline-offset: -3px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.65; text-align: left; }
 th, td { padding: 11px 14px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: normal; }
 th { background: var(--surface); color: var(--text); }
@@ -228,9 +229,8 @@ html:has(dialog[open]) { overflow: hidden; }
 .search-dialog { position: fixed; margin: 12vh auto auto; width: min(620px, 92vw); max-height: 76dvh; border-radius: 16px; background: var(--surface); color: var(--text); padding: 0; border: 1px solid var(--stroke); overscroll-behavior: contain; box-shadow: 0 28px 70px #0004; }
 .search-dialog::backdrop { background: #05070ba8; backdrop-filter: blur(5px); }
 .search-box { gap: 14px; padding: 12px 17px; border-bottom: 1px solid var(--border); color: var(--muted); }
-.search-box:focus-within { border-color: var(--accent); }
-.search-box input { flex: 1; min-width: 0; color: var(--text); min-height: 42px; }
-.search-box input:focus-visible { outline: none; }
+.search-box input { flex: 1; min-width: 0; color: var(--text); min-height: 42px; padding-inline: 8px; border-radius: 6px; }
+.search-box input:focus-visible { outline-offset: -2px; }
 .search-box input::placeholder { color: var(--quiet); }
 .search-status { font-size: 14px; color: var(--muted); margin: 17px 22px 8px; }
 .results { padding: 0 9px 10px; max-height: 50dvh; overflow: auto; overscroll-behavior: contain; }
