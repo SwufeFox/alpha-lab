@@ -113,7 +113,7 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
             return result, metrics(result), samples
         except (OSError, pl.exceptions.PolarsError) as exc:
             raise HTTPException(503, f"Could not read or process the local market data: {exc}") from exc
-        except (AlphaError, AlphaParseError, DashboardDataError, ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        except (AlphaError, AlphaParseError, DashboardDataError, ArithmeticError, KeyError, TypeError, ValueError, RecursionError) as exc:
             raise HTTPException(422, str(exc)) from exc
 
     def serve_asset(request: Request) -> Response:

@@ -9,6 +9,7 @@ They detect input types and delegate to built-ins when appropriate.
 """
 
 import builtins
+import math
 from typing import Any
 
 import numpy as np
@@ -335,7 +336,7 @@ def power(x: pl.DataFrame | float | int, y: pl.DataFrame | float | int) -> pl.Da
     """
     # Case 0: both scalars
     if isinstance(x, (int, float)) and isinstance(y, (int, float)):
-        return x**y
+        return math.pow(x, y)
 
     # Case 1: x is scalar, y is DataFrame
     if isinstance(x, (int, float)):

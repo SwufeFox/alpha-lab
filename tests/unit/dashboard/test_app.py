@@ -181,3 +181,34 @@ def test_validation_and_missing_data(client, tmp_path):
     assert client.post("/api/evaluate", json={**QUERY, "expression": "truncate(close, 2)"}).status_code == 422
     with pytest.raises(DashboardDataError, match="missing simulator calendar"):
         create_app(tmp_path / "empty", conventions=CONVENTIONS)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "- " * 1200 + "close",
+        "truncate(" + "- " * 1200 + "close, 0.25)",
+        "x = 2**2**20\nclose",
+        "x = power(2, power(2, 20))\nclose",
+        "x = signed_power(2, signed_power(2, 20))\nclose",
+        "x = (-2.0) ** 0.5\nclose",
+        "x = power(-2, 0.5)\nclose",
+    ],
+)
+def test_deep_expressions_and_unbounded_powers_return_422(client, expression):
+    response = client.post("/api/evaluate", json={**QUERY, "expression": expression})
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "close",
+        "close ** 2",
+        "power(2, 3) + close",
+        "x = power(2, 3)\nclose * x",
+    ],
+)
+def test_normal_power_expressions_succeed(client, expression):
+    response = client.post("/api/evaluate", json={**QUERY, "expression": expression})
+    assert response.status_code == 200, response.text
