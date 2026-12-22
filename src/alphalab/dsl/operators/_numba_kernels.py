@@ -862,6 +862,82 @@ def trade_when_column(
 
 
 @njit(cache=True)
+def factorize_float64_bits(bits: np.ndarray) -> np.ndarray:
+    """Map IEEE-754 float64 bit patterns (viewed as 1D uint64) to dense int32 codes 0..K-1.
+
+    Non-finite values (NaN, +inf, -inf) map to -1, and -0.0 is normalized to +0.0.
+    Uses an open-addressing hash table that doubles capacity whenever load factor exceeds 0.5.
+    """
+    n = bits.shape[0]
+    out = np.empty(n, dtype=np.int32)
+
+    cap = 64
+    mask = np.uint64(cap - 1)
+    threshold = cap >> 1
+    empty = np.uint64(0x7FF8000000000000)  # Canonical quiet NaN: never a finite float
+    exp_mask = np.uint64(0x7FF0000000000000)
+    neg_zero = np.uint64(0x8000000000000000)
+    zero = np.uint64(0)
+    mix = np.uint64(0xFF51AFD7ED558CCD)
+    shift33 = np.uint64(33)
+    one = np.uint64(1)
+
+    keys = np.full(cap, empty, dtype=np.uint64)
+    vals = np.empty(cap, dtype=np.int32)
+    next_code = np.int32(0)
+
+    for i in range(n):
+        b = bits[i]
+        if (b & exp_mask) == exp_mask:
+            out[i] = -1
+            continue
+        if b == neg_zero:
+            b = zero
+
+        h = b ^ (b >> shift33)
+        h = h * mix
+        h = h ^ (h >> shift33)
+        slot = h & mask
+
+        while True:
+            k = keys[slot]
+            if k == b:
+                out[i] = vals[slot]
+                break
+            if k == empty:
+                code = next_code
+                keys[slot] = b
+                vals[slot] = code
+                out[i] = code
+                next_code = np.int32(code + 1)
+                if next_code >= threshold:
+                    new_cap = cap << 1
+                    new_mask = np.uint64(new_cap - 1)
+                    new_keys = np.full(new_cap, empty, dtype=np.uint64)
+                    new_vals = np.empty(new_cap, dtype=np.int32)
+                    for j in range(cap):
+                        old_k = keys[j]
+                        if old_k != empty:
+                            nh = old_k ^ (old_k >> shift33)
+                            nh = nh * mix
+                            nh = nh ^ (nh >> shift33)
+                            nslot = nh & new_mask
+                            while new_keys[nslot] != empty:
+                                nslot = (nslot + one) & new_mask
+                            new_keys[nslot] = old_k
+                            new_vals[nslot] = vals[j]
+                    keys = new_keys
+                    vals = new_vals
+                    cap = new_cap
+                    mask = new_mask
+                    threshold = cap >> 1
+                break
+            slot = (slot + one) & mask
+
+    return out
+
+
+@njit(cache=True)
 def group_neutralize_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     """Subtract group mean from each value, row by row."""
     n_rows, n_cols = values.shape

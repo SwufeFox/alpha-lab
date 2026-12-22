@@ -13,6 +13,7 @@ import polars as pl
 
 from alphalab.dsl.operators.cross_sectional import finite_values
 from alphalab.dsl.operators._numba_kernels import (
+    factorize_float64_bits,
     group_backfill_kernel,
     group_extreme_rows,
     group_mean_rows,
@@ -34,16 +35,28 @@ def _dense_codes(group: pl.DataFrame) -> np.ndarray:
     The kernels size their per-row buffers by the largest code, so raw ids (8-digit GICS codes) are factorized
     first: allocation then scales with the number of distinct groups, not the code values.
     """
+    if group.width == 0 or group.height == 0:
+        return np.empty(group.shape, dtype=np.int32)
     if any(dt in (pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum) for dt in group.dtypes):
-        raw = group.select(pl.all().cast(pl.Utf8)).to_numpy().astype(object)
-        valid = np.not_equal(raw, None)
+        # Local Polars category table encodes non-null labels to dense 0..K-1 in Rust without Python objects.
+        dtype = pl.Categorical(pl.Categories.random())
+        return (
+            group.select(
+                pl.all().cast(pl.Utf8).cast(dtype).to_physical().cast(pl.Int32).fill_null(-1)
+            )
+            .to_numpy()
+        )
+    if all(dt == pl.Float64 for dt in group.dtypes):
+        raw = group.to_numpy()
     else:
         raw = group.select(pl.all().cast(pl.Float64)).to_numpy()
-        valid = np.isfinite(raw)  # null/NaN and +-inf codes: no group
-    codes = np.full(raw.shape, -1, dtype=np.int32)
-    if valid.any():
-        codes[valid] = np.unique(raw[valid], return_inverse=True)[1]
-    return codes
+    if raw.flags.f_contiguous:
+        flat = raw.ravel(order="K")
+        order = "F"
+    else:
+        flat = np.ascontiguousarray(raw, dtype=np.float64).ravel()
+        order = "C"
+    return factorize_float64_bits(flat.view(np.uint64)).reshape(raw.shape, order=order)
 
 
 def _aligned_codes(group: pl.DataFrame, value_cols: list[str]) -> np.ndarray:
