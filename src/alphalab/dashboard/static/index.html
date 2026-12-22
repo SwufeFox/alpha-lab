@@ -9,7 +9,7 @@
   <script src="./app.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#expression">Skip to expression</a>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <header class="app-header">
     <div class="toolbar page-width">
       <h1 class="wordmark">AlphaLab</h1>
@@ -30,7 +30,7 @@
     </div>
   </header>
 
-  <main class="page-width">
+  <main id="main" class="page-width" tabindex="-1">
     <noscript><p class="notice">Enable JavaScript to use the AlphaLab dashboard.</p></noscript>
     <p id="error" class="notice" role="alert" hidden></p>
     <button id="retry" class="retry" type="button" hidden>Retry loading workspace</button>
