@@ -149,14 +149,22 @@ class SafeEvaluator(ast.NodeVisitor):
         self.variables = variables
         self.ops = ops
         self._inspect_assignment = inspect_assignment
-        # Track which functions are operator functions (for Alpha unwrapping)
-        self._op_funcs: set[int] = set()
+        # Build explicit allowlist of public callable operator functions
+        self._allowed_ops: dict[str, Callable[..., Any]] = {}
         if ops is not None:
-            for name in dir(ops):
-                if not name.startswith('_'):
-                    func = getattr(ops, name, None)
-                    if callable(func):
-                        self._op_funcs.add(id(func))
+            all_names = getattr(ops, "__all__", None)
+            if all_names is not None:
+                for name in all_names:
+                    if isinstance(name, str) and not name.startswith("_"):
+                        func = getattr(ops, name, None)
+                        if callable(func):
+                            self._allowed_ops[name] = func
+            else:
+                for name, func in vars(ops).items():
+                    if not name.startswith("_") and callable(func):
+                        self._allowed_ops[name] = func
+        # Track which functions are operator functions (for Alpha unwrapping)
+        self._op_funcs: set[int] = {id(func) for func in self._allowed_ops.values()}
 
     def visit_Module(self, node: ast.Module) -> Any:
         """Handle multi-statement sequences (exec mode)."""
@@ -196,18 +204,16 @@ class SafeEvaluator(ast.NodeVisitor):
             return val
         if name in _BUILTINS:
             return _BUILTINS[name]  # type: ignore[return-value]
-        # Check if it's an operator function (injected directly)
-        if self.ops is not None and hasattr(self.ops, name):
-            func = getattr(self.ops, name)
-            if callable(func):
-                return func  # type: ignore[no-any-return]
+        # Check if it's an allowlisted operator function (injected directly)
+        if name in self._allowed_ops:
+            return self._allowed_ops[name]  # type: ignore[return-value]
         raise AlphaParseError(f"Unknown variable: {name}")
 
     def visit_Attribute(self, node: ast.Attribute) -> Any:
         # Handle ops.func_name
         value = self.visit(node.value)
-        if value is self.ops:
-            func = getattr(self.ops, node.attr, None)
+        if self.ops is not None and value is self.ops:
+            func = self._allowed_ops.get(node.attr)
             if func is None:
                 raise AlphaParseError(f"Unknown operator: ops.{node.attr}")
             return func

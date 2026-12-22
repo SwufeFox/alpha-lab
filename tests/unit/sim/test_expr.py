@@ -501,7 +501,10 @@ def test_renamed_operators(expr, fields, allowed, renamed):
 
 def test_is_operator_name():
     assert all(is_operator_name(n) for n in ("rank", "ts_delay", "abs", "log", "ops", "ts_std_dev", "ts_std"))
-    assert not any(is_operator_name(n) for n in ("close", "x", "time_series", "group"))  # modules are not callable
+    assert not any(
+        is_operator_name(n)
+        for n in ("close", "x", "time_series", "group", "profiled", "_rank", "__dir__", "__builtins__")
+    )
 
 
 _OFFSET_OPS = {"ts_delay": "{f}(a, {o})", "ts_delta": "{f}(a, {o})", "kth_element": "{f}(a, 5, {o})",
