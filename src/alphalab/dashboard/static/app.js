@@ -567,9 +567,10 @@ function drawChart() {
   };
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
+  const zeroLineColor = getComputedStyle(document.documentElement).getPropertyValue("--chart-zero-line").trim() || "#6c7f93";
   levels.forEach((level, index) => {
     const lineY = y(level);
-    drawLine(left, lineY, right, lineY, Math.abs(level) < step / 2 ? "#a1b5c8" : "#dee6ee");
+    drawLine(left, lineY, right, lineY, Math.abs(level) < step / 2 ? zeroLineColor : "#dee6ee");
     ctx.fillText(labels[index], left - 8, lineY);
   });
 
