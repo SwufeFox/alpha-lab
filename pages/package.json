@@ -11,8 +11,8 @@
   "devDependencies": {
     "@fontsource-variable/manrope": "5.3.2",
     "@fontsource/ibm-plex-mono": "^5.2.0",
-    "highlight.js": "^11.11.1",
-    "marked": "18.4.1",
+    "highlight.js": "^11.13.0",
+    "marked": "18.4.4",
     "sirv-cli": "^3.0.0",
     "yaml": "^2.8.1"
   }

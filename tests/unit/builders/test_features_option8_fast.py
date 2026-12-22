@@ -55,11 +55,11 @@ def _ref_brackets(opt: pl.DataFrame, spot: pl.DataFrame, moneyness=m.SKEW_MONEYN
         for side, keep in (("lo", pl.col("strike") <= target), ("hi", pl.col("strike") >= target)):
             parts.append(x.filter(keep).select("secid", "date", "exdate", "cp_flag", pl.lit(mm).alias("m"),
                                                pl.lit(side).alias("side"), "strike", "iv", "n"))
-    return _ref_pick(pl.concat(parts)).collect()
+    return _ref_pick(pl.concat(parts)).collect(engine="in-memory")
 
 
 def _ref_combine(parts: pl.DataFrame) -> pl.DataFrame:
-    return _ref_pick(parts.lazy()).collect()
+    return _ref_pick(parts.lazy()).collect(engine="in-memory")
 
 
 def _ref_skew_fields(brackets, spot, tenors=m.IV_TENORS, moneyness=m.SKEW_MONEYNESS) -> pl.DataFrame:
