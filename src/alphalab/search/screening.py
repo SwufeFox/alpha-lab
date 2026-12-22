@@ -65,7 +65,7 @@ from typing import Any
 import polars as pl
 
 from alphalab.brain.checks import CheckLine, CorrResult, is_ladder, load_config, run_checks
-from alphalab.brain.pool.admission import DEFAULT_AGAINST, correlation_check
+from alphalab.brain.pool.admission import DEFAULT_AGAINST, PoolCorrIndex
 from alphalab.brain.pool.export import score_of
 from alphalab.brain.pool.registry import Pool
 from alphalab.search.generation import Candidate, Generation
@@ -312,7 +312,8 @@ def _span(result: SimResult) -> tuple[date, date]:
 
 
 def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | None = None,
-             view: PoolView | None = None, cfg: Mapping[str, Any] | None = None) -> ScreenResult:
+             view: PoolView | None = None, cfg: Mapping[str, Any] | None = None,
+             _corr_index: PoolCorrIndex | None = None) -> ScreenResult:
     """The screen of a selection-window simulation ``result`` and its sub-universe simulations ``sub`` (same
     settings). Every setting and day of them must lie inside the snapshot's selection window (``SELECTION_START``
     -> ``SELECTION_END``), else ``ValueError``.
@@ -336,11 +337,16 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
     corr = to_submitted = None
     if pool is not None:
         view = PoolView.of(pool) if view is None else view
-        against, submitted = view.inputs(pool)
+        if _corr_index is None:
+            against, submitted = view.inputs(pool)
+            corr_index = PoolCorrIndex({**against, **submitted})
+        else:
+            corr_index = _corr_index
         rule = _corr_rule(cfg)
-        corr = correlation_check(result.pnl, m.sharpe, against, **rule)
-        if submitted:
-            to_submitted = correlation_check(result.pnl, m.sharpe, submitted, **rule).max_corr
+        corrs = corr_index.corrs(result.pnl)
+        corr = corr_index.summarize(corrs, m.sharpe, ids=view.against, **rule)
+        if view.submitted:
+            to_submitted = max((corrs[oid] for oid in view.submitted if oid in corrs), default=None)
     report = run_checks(result, m, sub_m, corr, dict(cfg))
     end = date.fromisoformat(result.settings.endDate)
     plateau = is_ladder(result.pnl, end, m.turnover, result.settings.delay, scale=PLATEAU_SCALE, cfg=dict(cfg),
@@ -352,7 +358,7 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
 
 
 def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = None, *, view: PoolView | None = None,
-           cfg: Mapping[str, Any] | None = None) -> ScreenResult:
+           cfg: Mapping[str, Any] | None = None, _corr_index: PoolCorrIndex | None = None) -> ScreenResult:
     """Simulate ``candidate`` on the selection window of ``snapshot`` (search universe and sub-universes) and screen
     it (``evaluate``). Settings outside the selection window, or a snapshot whose selection window is not
     ``SELECTION_START`` -> ``SELECTION_END``, raise ``ValueError`` before anything is read."""
@@ -367,7 +373,7 @@ def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = N
     # the sub-universe runs are read for their PnL, turnover and counts only: no weights frame is built for them
     sub = {u: snapshot.simulate(candidate.expression, s, universe_override=u, keep_weights=False)
            for u in cfg["sub_universes"]}
-    return evaluate(result, sub, pool=pool, view=view, cfg=cfg)
+    return evaluate(result, sub, pool=pool, view=view, cfg=cfg, _corr_index=_corr_index)
 
 
 # -- a run -----------------------------------------------------------------------------------------------------------
@@ -414,6 +420,7 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                                      f"not {ref.snapshot_id} ({ref.key()[:12]})")
     cfg = load_config() if cfg is None else cfg
     fixed = run_inputs(state)
+    pool_inputs: tuple[Others, Others] | None = None
     if view is not None:
         if pool is None:
             raise ValueError("a pool view needs its pool")
@@ -424,7 +431,7 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
             raise IncompatibleCheckpoint(f"run {run_id} was screened with another pool view than the one given")
         if fixed is None:
             try:
-                view.inputs(pool)
+                pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was set up against other pool data: {e}") from e
     if fixed is None:
@@ -441,9 +448,13 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                                          f"{sorted(set(against))}")
         if view is not None:
             try:
-                view.inputs(pool)
+                pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was screened against other pool data: {e}") from e
+    corr_index: PoolCorrIndex | None = None
+    if view is not None and pool is not None:
+        against_inputs, submitted_inputs = view.inputs(pool) if pool_inputs is None else pool_inputs
+        corr_index = PoolCorrIndex({**against_inputs, **submitted_inputs})
     results: dict[str, ScreenResult] = {}
     failed: dict[str, str] = {}
     for c in generation.candidates:
@@ -452,7 +463,8 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                                          f"{c.attempt}) does not match its trial key in run {run_id}")
         try:
             t = state.run_trial(c.hypothesis_id, c.expression, c.settings,
-                                lambda c=c: screen(c, snapshot, pool, view=view, cfg=cfg).to_dict())
+                                lambda c=c: screen(c, snapshot, pool, view=view, cfg=cfg,
+                                                   _corr_index=corr_index).to_dict())
         except (BudgetExhausted, RunClosed) as e:
             return Screening(results, failed, str(e))
         if t.status == "failed":

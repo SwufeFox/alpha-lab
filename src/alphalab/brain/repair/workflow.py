@@ -11,7 +11,7 @@ from random import Random
 import polars as pl
 
 from alphalab.brain.checks import CheckReport, is_ladder, load_config, run_checks
-from alphalab.brain.pool.admission import DEFAULT_AGAINST, correlation_check
+from alphalab.brain.pool.admission import DEFAULT_AGAINST, PoolCorrIndex, correlation_check
 from alphalab.brain.pool.export import IS_END, IS_START
 from alphalab.brain.pool.registry import Pool
 from alphalab.sim.calibration_evidence import CalibrationEvidenceError, require_accepted_calibration
@@ -92,6 +92,7 @@ class RepairWorkflow:
             e.pool_id: (pool.pnl(e.pool_id, "IS"), e.is_metrics.sharpe)
             for e in pool.members(set(DEFAULT_AGAINST))
         }
+        self._corr_index = PoolCorrIndex(self._against)
 
     def _require_current_calibration(self) -> None:
         current = require_accepted_calibration(self.store.root, self.conventions)
@@ -107,7 +108,7 @@ class RepairWorkflow:
             for u in self._config["sub_universes"]
         }
         cc = self._config["correlation"]
-        corr = correlation_check(result.pnl, overall.sharpe, self._against, threshold=cc["max_corr"],
+        corr = correlation_check(result.pnl, overall.sharpe, self._corr_index, threshold=cc["max_corr"],
                                  improvement=cc["sharpe_margin"] - 1)
         checks = run_checks(result, overall, sub, corr, self._config)
         year_sharpes = dict(yearly(result).select("year", "sharpe").iter_rows())
