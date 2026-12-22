@@ -209,6 +209,8 @@ WIDE = (8193, 9001, 16385)  # rows wider than numpy's 8192-element buffer: a lon
        seed=st.integers(0, 2**31 - 1), lag=st.integers(0, 3), first=st.integers(0, 720), vwap=st.booleans())
 @example(n=600, k=9001, seed=7, lag=1, first=300, vwap=True)  # several blocks, rows wider than numpy's buffers
 @example(n=257, k=9001, seed=7, lag=1, first=256, vwap=True)  # review of PR #99: a one-row last block
+@example(n=609, k=9001, seed=0, lag=2, first=0, vwap=True)  # fill_lag trims the last block to one row
+@example(n=3, k=9001, seed=0, lag=2, first=0, vwap=True)  # n - fill_lag == 1 on a multi-row wide book
 @example(n=513, k=16385, seed=1, lag=0, first=0, vwap=False)
 @example(n=257, k=3, seed=1, lag=0, first=0, vwap=False)
 def test_book_blocks_are_the_whole_matrix_formulas(n, k, seed, lag, first, vwap):
