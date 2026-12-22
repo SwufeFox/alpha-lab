@@ -296,3 +296,48 @@ def test_as_reported_dataset_treats_a_compustat_zero_as_missing(tmp_path):
     build(tmp_path, rows, [fnd2, fnd6])
     assert at(read(tmp_path, "fn_fx_a"), D(2020, 3, 3)) is None and at(read(tmp_path, "fn_fx_a"), D(2020, 3, 3), sec=2) == 5.0
     assert at(read(tmp_path, "fnd6_cicurr"), D(2020, 3, 3)) == 0.0  # fundamental6 keeps Compustat's zero
+
+
+def test_build_features_fnd6_uploads_via_put_files_with_valid_etags(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from unittest.mock import MagicMock
+
+    from alphalab.lake.client import LakeClient, mirror_etag
+
+    s3 = MagicMock()
+    uploaded: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        data = Body.read() if hasattr(Body, "read") else Body
+        etag = hashlib.md5(data).hexdigest()
+        with lock:
+            uploaded[Key] = data
+        return {"ETag": f'"{etag}"'}
+
+    s3.put_object.side_effect = put_object
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    pit_path = client.local_path(f"{f.PIT_PREFIX}table=q/year=2020.parquet")
+    pit_path.parent.mkdir(parents=True, exist_ok=True)
+    pit([row("atq", D(2020, 3, 31), 42.0, D(2020, 5, 1))]).collect().write_parquet(pit_path)
+    cal_path = client.local_path(f.CALENDAR_KEY)
+    cal_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"date": CAL}).write_parquet(cal_path)
+
+    test_spec = spec("assets", "atq")
+    monkeypatch.setattr("alphalab.fields.field_map.load_field_map", lambda: {"assets": test_spec})
+
+    names = f.build_features_fnd6(client, years=range(2020, 2021), fields={"assets"})
+    assert names == ["assets"]
+    expected_keys = {f"{f.UPLOAD_PREFIX}assets/year=2020.{suf}" for suf in ("parquet", "meta.json")}
+    assert set(uploaded) == expected_keys
+    s3.head_object.assert_not_called()
+    for key, payload in uploaded.items():
+        local = client.local_path(key)
+        assert local.read_bytes() == payload
+        assert mirror_etag(local) == hashlib.md5(payload).hexdigest()
+
