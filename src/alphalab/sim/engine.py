@@ -270,6 +270,13 @@ def _blocks(n: int, size: int) -> list[tuple[int, int]]:
     return out
 
 
+def _row_dot(a: np.ndarray, b: np.ndarray, *, multi_row: bool) -> np.ndarray:
+    """Row-wise dot product matching multi-row einsum reduction order when the full matrix has > 1 row."""
+    if multi_row and len(a) == 1:
+        return np.einsum("ij,ij->i", np.broadcast_to(a, (2, a.shape[1])), np.broadcast_to(b, (2, b.shape[1])))[:1]
+    return np.einsum("ij,ij->i", a, b)
+
+
 def _book(w: np.ndarray, ret: np.ndarray, fill: np.ndarray | None, lag: int, first: int,
           *, lagged_vwap: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Compute PnL and turnover with one block of target changes at a time.
@@ -285,7 +292,7 @@ def _book(w: np.ndarray, ret: np.ndarray, fill: np.ndarray | None, lag: int, fir
     turnover_lag = lag if fill is not None and not lagged_vwap else 0
     pnl = np.zeros(n)
     if return_lag < n:
-        np.einsum("ij,ij->i", w[:n - return_lag], ret[return_lag:n], out=pnl[return_lag:])
+        pnl[return_lag:] = _row_dot(w[:n - return_lag], ret[return_lag:n], multi_row=n > 1)
 
     traded = np.empty(n)
     initial = first - turnover_lag
@@ -299,7 +306,7 @@ def _book(w: np.ndarray, ret: np.ndarray, fill: np.ndarray | None, lag: int, fir
         if fill is not None and a + fill_lag < n:
             stop = min(b, n - fill_lag)
             rows = slice(a + fill_lag, stop + fill_lag)
-            pnl[rows] += np.einsum("ij,ij->i", changes[:stop - a], fill[rows])
+            pnl[rows] += _row_dot(changes[:stop - a], fill[rows], multi_row=n > 1)
         if a <= initial < b:
             changes[initial - a] = w[initial]
         traded[a:b] = np.abs(changes, out=changes).sum(axis=1)
