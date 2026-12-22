@@ -162,7 +162,10 @@ def test_migrates_legacy_journal_in_place(storage):
 
 
 def test_static_and_origin_access(client):
-    assert client.get("/").status_code == 200
+    home = client.get("/")
+    assert home.status_code == 200
+    assert '<a class="skip-link" href="#main">Skip to main content</a>' in home.text
+    assert '<main id="main" class="page-width" tabindex="-1">' in home.text
     assert client.get("/app.js").headers["Content-Type"].startswith("text/javascript")
     assert client.get("/styles.css").headers["Content-Type"].startswith("text/css")
     assert client.get("/api/alphas", headers={"Host": "external.example"}).status_code == 400
