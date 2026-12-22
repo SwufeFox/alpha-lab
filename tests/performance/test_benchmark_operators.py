@@ -543,6 +543,27 @@ def test_group_ops_simple(op_name, op_func, benchmark_df, benchmark_group_mask):
     print(f"{op_name}: {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
 
 
+def test_group_rank_coarse_market():
+    """Benchmark group_rank_rows with 1 market group on a 2500x3000 panel."""
+    import numpy as np
+
+    from alphalab.dsl.operators._numba_kernels import group_rank_rows
+
+    rng = np.random.default_rng(42)
+    n_rows, n_cols = 2500, 3000
+    values = rng.standard_normal((n_rows, n_cols))
+    values[rng.random((n_rows, n_cols)) < 0.05] = np.nan
+    groups = np.zeros((n_rows, n_cols), dtype=np.int32)
+
+    threshold_ms = PERFORMANCE_THRESHOLDS_MS["group_rank"]
+    elapsed_ms = benchmark_operator(group_rank_rows, values, groups)
+
+    assert elapsed_ms < threshold_ms, (
+        f"group_rank_rows (1 market group, 2500x3000): {elapsed_ms:.1f}ms > {threshold_ms}ms threshold"
+    )
+    print(f"group_rank_rows (1 market group, 2500x3000): {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
+
+
 def test_group_mean(benchmark_df, benchmark_group_mask):
     """Benchmark group_mean operator (df, weights, group)."""
     threshold_ms = PERFORMANCE_THRESHOLDS_MS["group_mean"]
