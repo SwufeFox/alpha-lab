@@ -41,6 +41,16 @@ let plotBounds = null;
 let evaluatedRun = null;
 let runCheck = null;
 let savedCheck = null;
+let correlationRequestId = 0;
+let correlationAbortController = null;
+
+function cancelCorrelationRequest() {
+  correlationRequestId += 1;
+  if (correlationAbortController) {
+    correlationAbortController.abort();
+    correlationAbortController = null;
+  }
+}
 
 function readRun() {
   return {
@@ -76,9 +86,59 @@ const alphaURL = alpha => `/api/alphas/${encodeURIComponent(alpha.id)}`;
 const versionName = version => `Version ${version.version}`;
 const allowDiscard = dirty => !dirty || window.confirm("Discard unsaved changes?");
 
-function showError(message = "") {
+const STALE_RESULTS_MESSAGE = "These results are from the previous run. Run again to apply your edits.";
+const invalidFields = new Set();
+const liveMessages = new WeakMap();
+
+function setErrorBanner(message = "") {
+  ui.error.classList.toggle("live-hidden", !message);
   ui.error.textContent = message;
-  ui.error.hidden = !message;
+}
+
+function setFieldError(field, message) {
+  clearAllFieldErrors();
+  if (field) {
+    field.setAttribute("aria-invalid", "true");
+    const ids = (field.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+    if (!ids.includes("error")) ids.push("error");
+    field.setAttribute("aria-describedby", ids.join(" "));
+    invalidFields.add(field);
+  }
+  setErrorBanner(message);
+  field?.focus();
+}
+
+function clearFieldError(field) {
+  if (!field) return;
+  if (field.hasAttribute("aria-invalid")) field.removeAttribute("aria-invalid");
+  const describedBy = field.getAttribute("aria-describedby");
+  if (describedBy) {
+    const ids = describedBy.split(/\s+/).filter(id => id && id !== "error");
+    if (ids.length) field.setAttribute("aria-describedby", ids.join(" "));
+    else field.removeAttribute("aria-describedby");
+  }
+  invalidFields.delete(field);
+}
+
+function clearAllFieldErrors() {
+  for (const field of [...invalidFields]) clearFieldError(field);
+}
+
+function setLiveStatus(element, text, visible = Boolean(text)) {
+  const nextText = visible ? text : "";
+  const previous = liveMessages.get(element) ?? element.textContent;
+  element.classList.toggle("live-hidden", !visible);
+  if (previous !== nextText) {
+    element.textContent = nextText;
+    liveMessages.set(element, nextText);
+  } else if (!liveMessages.has(element)) {
+    liveMessages.set(element, nextText);
+  }
+}
+
+function showError(message = "") {
+  clearAllFieldErrors();
+  setErrorBanner(message);
 }
 
 class RequestError extends Error {
@@ -89,8 +149,9 @@ class RequestError extends Error {
   }
 }
 
-async function request(url, method = "GET", data) {
+async function request(url, method = "GET", data, signal) {
   const options = {method, headers: {Accept: "application/json"}};
+  if (signal) options.signal = signal;
   if (data !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(data);
@@ -113,6 +174,7 @@ async function perform(progress, operation) {
   const focused = document.activeElement;
   busy = true;
   ui.status.textContent = progress;
+  clearAllFieldErrors();
   showError();
   syncControls();
   try {
@@ -150,12 +212,16 @@ function syncControls() {
   ui["active-alpha"].textContent = ui["alpha-name"].value.trim() || "Untitled draft";
   ui["editor-state"].textContent = unsavedRun || unsavedDetails ? "Unsaved changes" :
     activeVersion ? versionName(activeVersion) : "Draft";
-  ui["stale-results"].hidden = !evaluatedRun || sameRun(evaluatedRun, readRun());
-  const submissionStatus = ui["submission-status"];
-  submissionStatus.hidden = !activeAlpha?.status;
-  if (activeVersion && !latestVersion) submissionStatus.textContent = "Select the latest version to submit.";
-  else if (unsavedRun) submissionStatus.textContent = "Save a version to submit your edits.";
-  else submissionStatus.textContent = activeAlpha?.status === "submitted" ? "Submitted locally" : "Draft";
+  const stale = Boolean(evaluatedRun && !sameRun(evaluatedRun, readRun()));
+  setLiveStatus(ui["stale-results"], STALE_RESULTS_MESSAGE, stale);
+  const submissionVisible = Boolean(activeAlpha?.status);
+  let submissionMessage = "";
+  if (submissionVisible) {
+    if (activeVersion && !latestVersion) submissionMessage = "Select the latest version to submit.";
+    else if (unsavedRun) submissionMessage = "Save a version to submit your edits.";
+    else submissionMessage = activeAlpha.status === "submitted" ? "Submitted locally" : "Draft";
+  }
+  setLiveStatus(ui["submission-status"], submissionMessage, submissionVisible);
 }
 
 function renderAlphaOptions() {
@@ -233,12 +299,33 @@ function initialize() {
 }
 
 function resetDraft() {
+  cancelCorrelationRequest();
   useDetails(null);
   versions = [];
   savedCheck = null;
   useVersion(null);
   renderAlphaOptions();
   renderEvaluation(null);
+}
+
+async function loadSavedCorrelations(alpha, latest) {
+  cancelCorrelationRequest();
+  const requestId = correlationRequestId;
+  const controller = new AbortController();
+  correlationAbortController = controller;
+  try {
+    const rows = await request(`${alphaURL(alpha)}/correlations`, "GET", undefined, controller.signal);
+    if (requestId !== correlationRequestId || activeAlpha !== alpha || versions[0] !== latest) return;
+    savedCheck = rows;
+    if (!evaluatedRun) renderSavedCorrelations();
+  } catch (error) {
+    if (error?.name === "AbortError" || requestId !== correlationRequestId || activeAlpha !== alpha || versions[0] !== latest) {
+      return;
+    }
+    showError(error.message);
+  } finally {
+    if (correlationAbortController === controller) correlationAbortController = null;
+  }
 }
 
 async function selectAlpha() {
@@ -248,24 +335,25 @@ async function selectAlpha() {
     ui["alpha-select"].value = activeAlpha?.id ?? "";
     return;
   }
+  let latest = null;
   try {
     await perform("Loading alpha…", async () => {
+      cancelCorrelationRequest();
       const path = alphaURL(next);
-      const [versionResult, correlationResult] = await Promise.allSettled([
-        request(`${path}/versions`), request(`${path}/correlations`),
-      ]);
-      if (versionResult.status === "rejected") throw versionResult.reason;
-      versions = versionResult.value.sort((a, b) => b.version - a.version);
+      const rows = await request(`${path}/versions`);
+      versions = rows.sort((a, b) => b.version - a.version);
       useDetails(next);
-      const latest = versions[0];
-      savedCheck = latest && correlationResult.status === "fulfilled" ? correlationResult.value : null;
-      useVersion(latest ?? null);
+      latest = versions[0] ?? null;
+      savedCheck = null;
+      useVersion(latest);
       renderEvaluation(null);
-      if (latest && correlationResult.status === "rejected") throw correlationResult.reason;
       return "Alpha loaded";
     });
   } finally {
     ui["alpha-select"].value = activeAlpha?.id ?? "";
+  }
+  if (activeAlpha === next && latest) {
+    loadSavedCorrelations(next, latest);
   }
 }
 
@@ -276,6 +364,7 @@ function selectVersion() {
     ui["version-select"].value = activeVersion?.id ?? "";
     return;
   }
+  clearAllFieldErrors();
   showError();
   useVersion(next);
   renderEvaluation(null);
@@ -293,25 +382,45 @@ function updateAlpha(saved) {
 
 function validateDetails() {
   if (readDetails().name) return true;
-  showError("Enter a name for this alpha.");
-  ui["alpha-name"].focus();
+  setFieldError(ui["alpha-name"], "Enter a name for this alpha.");
   return false;
 }
 
 function validateRun() {
   if (!ui.expression.value.trim()) {
-    showError("Enter an alpha expression.");
-    ui.expression.focus();
+    setFieldError(ui.expression, "Enter an alpha expression.");
+    return false;
+  }
+  if (!ui.universe.value) {
+    setFieldError(ui.universe, "Select a universe.");
     return false;
   }
   const start = ui["start-date"];
   const end = ui["end-date"];
-  for (const field of [ui.universe, start, end]) {
-    if (!field.reportValidity()) return false;
+  if (!start.value) {
+    setFieldError(start, "Enter a start date.");
+    return false;
+  }
+  if (!start.checkValidity()) {
+    const message = start.min && start.max ?
+      `Choose a start date between ${start.min} and ${start.max}.` :
+      start.validationMessage || "Enter a valid start date.";
+    setFieldError(start, message);
+    return false;
+  }
+  if (!end.value) {
+    setFieldError(end, "Enter an end date.");
+    return false;
+  }
+  if (!end.checkValidity()) {
+    const message = end.min && end.max ?
+      `Choose an end date between ${end.min} and ${end.max}.` :
+      end.validationMessage || "Enter a valid end date.";
+    setFieldError(end, message);
+    return false;
   }
   if (start.value > end.value) {
-    showError("The end date must be on or after the start date.");
-    end.focus();
+    setFieldError(end, "The end date must be on or after the start date.");
     return false;
   }
   return true;
@@ -331,6 +440,7 @@ async function saveDetails() {
 async function saveVersion() {
   if (!validateRun() || (!activeAlpha && !validateDetails())) return;
   await perform("Saving version…", async () => {
+    cancelCorrelationRequest();
     const input = readRun();
     if (!activeAlpha) {
       const created = await request("/api/alphas", "POST", readDetails());
@@ -350,6 +460,7 @@ async function saveVersion() {
 function deleteAlpha() {
   if (!activeAlpha || !window.confirm(`Delete “${activeAlpha.name}” and all its versions?`)) return;
   return perform("Deleting alpha…", async () => {
+    cancelCorrelationRequest();
     await request(alphaURL(activeAlpha), "DELETE");
     alphas = alphas.filter(alpha => alpha !== activeAlpha);
     resetDraft();
@@ -359,6 +470,7 @@ function deleteAlpha() {
 
 function submitAlpha() {
   return perform("Checking saved version…", async () => {
+    cancelCorrelationRequest();
     try {
       const result = await request(`${alphaURL(activeAlpha)}/submit`, "POST");
       savedCheck = result.correlations;
@@ -378,6 +490,7 @@ function submitAlpha() {
 function evaluate() {
   if (ui.run.disabled || !validateRun()) return;
   return perform("Running backtest…", async () => {
+    cancelCorrelationRequest();
     const input = readRun();
     const data = await request("/api/evaluate", "POST", input);
     renderEvaluation(data, input);
@@ -402,6 +515,14 @@ function highlightExpression() {
   fragment.append(`${source.slice(offset)}\n`);
   ui.highlight.replaceChildren(fragment);
   scrollHighlight();
+  syncEditorOverlay();
+}
+
+function syncEditorOverlay() {
+  const wrap = ui.expression.parentElement;
+  if (!wrap) return;
+  const drifted = Boolean(ui.expression.value) && Math.abs(ui.highlight.scrollWidth - ui.expression.scrollWidth) > 2;
+  wrap.classList.toggle("plain-editor", drifted);
 }
 
 function scrollHighlight() {
@@ -567,9 +688,10 @@ function drawChart() {
   };
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
+  const zeroLineColor = getComputedStyle(document.documentElement).getPropertyValue("--chart-zero-line").trim() || "#6c7f93";
   levels.forEach((level, index) => {
     const lineY = y(level);
-    drawLine(left, lineY, right, lineY, Math.abs(level) < step / 2 ? "#a1b5c8" : "#dee6ee");
+    drawLine(left, lineY, right, lineY, Math.abs(level) < step / 2 ? zeroLineColor : "#dee6ee");
     ctx.fillText(labels[index], left - 8, lineY);
   });
 
@@ -624,16 +746,29 @@ function drawChart() {
 }
 
 ui.expression.addEventListener("input", () => {
+  clearFieldError(ui.expression);
   highlightExpression();
   syncControls();
 });
 ui.expression.addEventListener("scroll", scrollHighlight);
-ui["run-settings"].addEventListener("input", syncControls);
-ui.metadata.addEventListener("input", syncControls);
+ui["run-settings"].addEventListener("input", event => {
+  if (event.target instanceof HTMLElement) {
+    clearFieldError(event.target);
+    if (event.target === ui["start-date"] && ui["start-date"].value <= ui["end-date"].value) {
+      clearFieldError(ui["end-date"]);
+    }
+  }
+  syncControls();
+});
+ui.metadata.addEventListener("input", event => {
+  if (event.target instanceof HTMLElement) clearFieldError(event.target);
+  syncControls();
+});
 ui["alpha-select"].addEventListener("change", selectAlpha);
 ui["version-select"].addEventListener("change", selectVersion);
 ui["new-alpha"].addEventListener("click", () => {
   if (!allowDiscard(runDirty() || detailsDirty())) return;
+  clearAllFieldErrors();
   showError();
   resetDraft();
   ui.status.textContent = "Draft ready";
@@ -662,4 +797,6 @@ document.addEventListener("keydown", event => {
   if (!event.repeat) evaluate();
 });
 new ResizeObserver(drawChart).observe(ui["pnl-chart"]);
+new ResizeObserver(syncEditorOverlay).observe(ui.expression);
+document.fonts?.ready.then(syncEditorOverlay);
 initialize();

@@ -482,12 +482,12 @@ def build_features_option8(client: LakeClient, years: range = DEFAULT_YEARS, fie
     meta0 = {"kind": "MATRIX", "dataset": DATASET, "git_commit": commit, "built_at": built_at}
     written: dict[str, None] = {}
 
-    def upload(field: str, year: int) -> None:
-        for suffix in ("parquet", "meta.json"):
-            path = out_root / field / f"year={year}.{suffix}"
-            if path.exists():
-                client.put_file(path, f"{UPLOAD_PREFIX}{field}/{path.name}")
-        written[field] = None
+    def collect_uploads(field: str, year: int) -> list[tuple[Path, str]]:
+        return [
+            (path, f"{UPLOAD_PREFIX}{field}/{path.name}")
+            for suffix in ("parquet", "meta.json")
+            if (path := out_root / field / f"year={year}.{suffix}").exists()
+        ]
 
     opv_scan = None
     if any(f in want for f in HV_FIELDS + PCR_FIELDS):
@@ -502,6 +502,7 @@ def build_features_option8(client: LakeClient, years: range = DEFAULT_YEARS, fie
     price_paths = {f: {int(p.stem.split("=")[1]): p for p in Path(client.mirror(f"{UPLOAD_PREFIX}{f}/")).glob("year=*.parquet")}
                    for f in PRICE_FIELDS} if any(f in want for f in HV_FIELDS) else {}
     for year in years:
+        year_uploads: list[tuple[Path, str]] = []
         iv_want = [f for f in want if f in IV_FIELDS]
         if iv_want:
             keys = client.list_keys(f"{OM_PREFIX}stdopd{year}/")
@@ -517,20 +518,26 @@ def build_features_option8(client: LakeClient, years: range = DEFAULT_YEARS, fie
                         continue
                     rule = {"source": f"{OM_PREFIX}stdopd{year}", "recipe": "stdopd ATM-forward IV, see module doc"}
                     write_wide(long, f, out_root, meta={**meta0, "rule": rule})
-                    upload(f, year)
+                    year_uploads.extend(collect_uploads(f, year))
+                    written[f] = None
                 del iv
         skew_want = [f for f in want if f in SKEW_FIELDS]
         if skew_want and (sk := skew_year(client, year, id_map, workers=workers, chunk_rows=skew_chunk_rows,
                                           buckets=skew_buckets)) is not None:
             rule = {"source": f"{OM_PREFIX}opprcd_slim{year} + secprd{year}", "recipe": "Quantcha 90%-110% skew"}
-            def write_skew(f: str) -> None:
+            def write_skew(f: str) -> tuple[str, list[tuple[Path, str]]] | None:
                 long = sk.select("date", "sec_id", f).filter(pl.col(f).is_finite())
                 if not long.is_empty():
                     write_wide(long, f, out_root, meta={**meta0, "rule": rule})
-                    upload(f, year)
+                    return f, collect_uploads(f, year)
+                return None
 
             with ThreadPoolExecutor(4) as px:  # a ~6000-column file takes about 1 s to pivot and write
-                list(px.map(write_skew, skew_want))
+                for item in px.map(write_skew, skew_want):
+                    if item is not None:
+                        f, files = item
+                        year_uploads.extend(files)
+                        written[f] = None
             del sk
         pcr_want = [f for f in want if f in PCR_FIELDS]
         opv = opv_years([year - 1, year])
@@ -540,7 +547,8 @@ def build_features_option8(client: LakeClient, years: range = DEFAULT_YEARS, fie
                 long = pcr.select("date", "sec_id", f).filter(pl.col(f).is_not_null())
                 if not long.is_empty():
                     write_wide(long, f, out_root, meta={**meta0, "rule": {"source": f"{OM_PREFIX}opvold"}})
-                    upload(f, year)
+                    year_uploads.extend(collect_uploads(f, year))
+                    written[f] = None
         hv_want = [f for f in want if f in HV_FIELDS]
         if hv_want and year in price_paths.get("returns", {}):
             ys = [y for y in (year - 1, year)]
@@ -569,6 +577,8 @@ def build_features_option8(client: LakeClient, years: range = DEFAULT_YEARS, fie
                 wide = pl.DataFrame(mat, schema=names, orient="row", nan_to_null=True).with_columns(
                     pl.Series("date", [dates[i] for i in rows], dtype=pl.Date)).select("date", *names)
                 _write(wide, f, out_root, year, {**meta0, "rule": {"inputs": list(PRICE_FIELDS), "mask": "opvold 30d"}})
-                upload(f, year)
+                year_uploads.extend(collect_uploads(f, year))
+                written[f] = None
+        client.put_files(year_uploads)
         log.info("%d: %d fields written so far", year, len(written))
     return [f for f in want if f in written]

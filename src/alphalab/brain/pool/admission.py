@@ -8,8 +8,8 @@ series; others with fewer than ``MIN_OVERLAP`` overlapping days are skipped.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
-from datetime import timedelta
+from collections.abc import Iterable, Mapping
+from datetime import date, timedelta
 
 import numpy as np
 import polars as pl
@@ -20,6 +20,7 @@ from alphalab.brain.pool.registry import Pool, PoolStateError
 MIN_OVERLAP = 250
 DEFAULT_AGAINST = frozenset({"pooled", "handed_off", "brain_checked", "submitted"})
 CORR_LINE = "correlation"
+_EPOCH = date(1970, 1, 1)
 
 
 def _window_start(last, years: int):
@@ -38,29 +39,226 @@ def _beats(new: float, other: float, improvement: float) -> bool:
     return new >= other + improvement * abs(other) - 1e-12
 
 
+def _exact_pair_corr(new: pl.DataFrame, other_pnl: pl.DataFrame) -> float | None:
+    """Exact Polars inner-join Pearson correlation for a single pair (used as fallback on duplicate dates)."""
+    j = new.join(other_pnl.select("date", pl.col("pnl").cast(pl.Float64).alias("other")), on="date", how="inner")
+    j = j.drop_nulls().filter(pl.col("new").is_finite() & pl.col("other").is_finite())
+    if j.height < MIN_OVERLAP:
+        return None
+    x, y = j["new"].to_numpy(), j["other"].to_numpy()
+    return 0.0 if x.std() == 0 or y.std() == 0 else float(np.corrcoef(x, y)[0, 1])
+
+
+def _extract_finite_date_pnl(
+    df: pl.DataFrame, start_int: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, bool] | None:
+    """Extract sorted physical int32 dates, finite float64 PnL values, and duplicate-date flag.
+    Returns None if the ``date`` column is not ``pl.Date`` (caller falls back to exact join)."""
+    if df.height == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float64), False
+    if df.schema.get("date") != pl.Date:
+        return None
+    d_ser = df["date"]
+    p_ser = df["pnl"]
+    if d_ser.null_count() == 0 and p_ser.null_count() == 0:
+        dates = d_ser.to_physical().to_numpy()
+        vals = p_ser.to_numpy() if p_ser.dtype == pl.Float64 else p_ser.cast(pl.Float64).to_numpy()
+        mask = np.isfinite(vals) if start_int is None else (dates >= start_int) & np.isfinite(vals)
+        if not bool(mask.all()):
+            dates = dates[mask]
+            vals = vals[mask]
+    else:
+        d_null = d_ser.is_null().to_numpy()
+        dates = d_ser.to_physical().fill_null(0).to_numpy()
+        vals = p_ser.cast(pl.Float64).fill_null(float("nan")).to_numpy()
+        mask = (~d_null) & np.isfinite(vals)
+        if start_int is not None:
+            mask &= dates >= start_int
+        dates = dates[mask]
+        vals = vals[mask]
+    if dates.size == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float64), False
+    if dates.size > 1 and bool(np.any(dates[1:] < dates[:-1])):
+        order = np.argsort(dates, kind="stable")
+        dates = dates[order]
+        vals = vals[order]
+    has_dups = dates.size > 1 and bool(np.any(dates[1:] == dates[:-1]))
+    return dates, vals, has_dups
+
+
+class PoolCorrIndex:
+    """Pre-aligned NumPy correlation index over a fixed set of pool members.
+
+    Aligns member ``date`` and ``pnl`` series once into a dense ``float64`` matrix (``np.nan`` for missing or
+    non-finite entries) so repeated candidate evaluations avoid per-member Polars joins. Members or candidates
+    with duplicate dates fall back to the exact inner-join path to preserve join multiplicity.
+    """
+
+    def __init__(self, others: Mapping[str, tuple[pl.DataFrame, float]]):
+        self._ids: tuple[str, ...] = tuple(others.keys())
+        self._sharpes: dict[str, float] = {oid: sharpe for oid, (_, sharpe) in others.items()}
+        self._raw: dict[str, tuple[pl.DataFrame, float]] = dict(others)
+        self._fallback: list[tuple[str, pl.DataFrame]] = []
+
+        entries: list[tuple[str, np.ndarray, np.ndarray]] = []
+        for oid, (o_pnl, _) in others.items():
+            extracted = _extract_finite_date_pnl(o_pnl)
+            if extracted is None or extracted[2]:
+                self._fallback.append((oid, o_pnl))
+                continue
+            dates, vals, _ = extracted
+            if dates.size >= MIN_OVERLAP:
+                entries.append((oid, dates, vals))
+
+        if entries:
+            first_dates = entries[0][1]
+            if all(d.shape == first_dates.shape and np.array_equal(d, first_dates) for _, d, _ in entries[1:]):
+                self._dates = first_dates.copy()
+                self._matrix = np.vstack([v for _, _, v in entries])
+            else:
+                self._dates = np.unique(np.concatenate([d for _, d, _ in entries]))
+                mat = np.full((len(entries), self._dates.size), np.nan, dtype=np.float64)
+                for row, (_, d, v) in enumerate(entries):
+                    pos = np.searchsorted(self._dates, d)
+                    mat[row, pos] = v
+                self._matrix = mat
+            self._indexed_ids: tuple[str, ...] = tuple(oid for oid, _, _ in entries)
+        else:
+            self._dates = np.empty(0, dtype=np.int32)
+            self._matrix = np.empty((0, 0), dtype=np.float64)
+            self._indexed_ids = ()
+
+    def corrs(self, new_pnl: pl.DataFrame, window_years: int = 4) -> dict[str, float]:
+        """Compute Pearson correlation of ``new_pnl`` against every qualifying member (``>= MIN_OVERLAP`` days)."""
+        if not self._ids or new_pnl.height == 0:
+            return {}
+        d_ser = new_pnl["date"]
+        if d_ser.dtype == pl.Date and d_ser.null_count() == 0:
+            last_int = int(d_ser.to_physical().to_numpy().max())
+            last_date = _EPOCH + timedelta(days=last_int)
+            start_date = _window_start(last_date, window_years)
+            start_int: int | None = (start_date - _EPOCH).days
+        else:
+            last_date = d_ser.max()
+            if last_date is None:
+                return {}
+            start_date = _window_start(last_date, window_years)
+            start_int = (start_date - _EPOCH).days if d_ser.dtype == pl.Date else None
+
+        extracted = _extract_finite_date_pnl(new_pnl, start_int=start_int)
+        if extracted is None or extracted[2]:
+            new_df = (
+                new_pnl.select("date", pl.col("pnl").cast(pl.Float64).alias("new"))
+                .sort("date")
+                .filter(pl.col("date") >= start_date)
+            )
+            out: dict[str, float] = {}
+            for oid in self._ids:
+                c = _exact_pair_corr(new_df, self._raw[oid][0])
+                if c is not None:
+                    out[oid] = c
+            return out
+
+        cand_dates, cand_vals, _ = extracted
+        out = {}
+        if self._indexed_ids and cand_dates.size >= MIN_OVERLAP:
+            idx = np.searchsorted(self._dates, cand_dates)
+            in_bounds = idx < self._dates.size
+            safe_idx = np.where(in_bounds, idx, 0)
+            hit = in_bounds & (self._dates[safe_idx] == cand_dates)
+            n_hit = int(hit.sum())
+            if n_hit >= MIN_OVERLAP:
+                col_idx = idx[hit]
+                x = cand_vals[hit]
+                if col_idx[-1] - col_idx[0] + 1 == n_hit:
+                    Y = self._matrix[:, col_idx[0]:col_idx[-1] + 1]
+                else:
+                    Y = self._matrix[:, col_idx]
+                valid = ~np.isnan(Y)
+                counts = valid.sum(axis=1)
+                eligible = counts >= MIN_OVERLAP
+                if np.any(eligible):
+                    all_elig = bool(eligible.all())
+                    Y_e = Y if all_elig else Y[eligible]
+                    valid_e = valid if all_elig else valid[eligible]
+                    if bool(valid_e.all()):
+                        dx = x - x.mean()
+                        x_ss = float(np.dot(dx, dx))
+                        if x_ss == 0.0:
+                            corrs_arr = np.zeros(Y_e.shape[0], dtype=np.float64)
+                        else:
+                            dY = Y_e - Y_e.mean(axis=1, keepdims=True)
+                            y_ss = np.einsum("ij,ij->i", dY, dY)
+                            cov = dY @ dx
+                            denom = math.sqrt(x_ss) * np.sqrt(y_ss)
+                            zero_var = (y_ss == 0.0) | (denom == 0.0)
+                            safe_denom = np.where(zero_var, 1.0, denom)
+                            corrs_arr = np.where(zero_var, 0.0, np.clip(cov / safe_denom, -1.0, 1.0))
+                    else:
+                        n_e = counts[eligible].astype(np.float64)
+                        x_row = x[None, :]
+                        x_mean = ((x_row * valid_e).sum(axis=1) / n_e)[:, None]
+                        y_mean = (np.where(valid_e, Y_e, 0.0).sum(axis=1) / n_e)[:, None]
+                        dx = np.where(valid_e, x_row - x_mean, 0.0)
+                        dy = np.where(valid_e, Y_e - y_mean, 0.0)
+                        x_ss = np.einsum("ij,ij->i", dx, dx)
+                        y_ss = np.einsum("ij,ij->i", dy, dy)
+                        cov = np.einsum("ij,ij->i", dx, dy)
+                        denom = np.sqrt(x_ss) * np.sqrt(y_ss)
+                        zero_var = (x_ss == 0.0) | (y_ss == 0.0) | (denom == 0.0)
+                        safe_denom = np.where(zero_var, 1.0, denom)
+                        corrs_arr = np.where(zero_var, 0.0, np.clip(cov / safe_denom, -1.0, 1.0))
+                    elig_idx = range(len(self._indexed_ids)) if all_elig else np.flatnonzero(eligible)
+                    for idx_pos, c_val in zip(elig_idx, corrs_arr.tolist()):
+                        out[self._indexed_ids[idx_pos]] = c_val
+
+        if self._fallback:
+            new_df = (
+                new_pnl.select("date", pl.col("pnl").cast(pl.Float64).alias("new"))
+                .sort("date")
+                .filter(pl.col("date") >= start_date)
+            )
+            for oid, o_pnl in self._fallback:
+                c = _exact_pair_corr(new_df, o_pnl)
+                if c is not None:
+                    out[oid] = c
+        return out
+
+    def summarize(
+        self, corrs: Mapping[str, float], new_sharpe: float, *,
+        ids: Iterable[str] | None = None, threshold: float = 0.7, improvement: float = 0.10,
+    ) -> CorrResult:
+        """Build a ``CorrResult`` from precomputed ``corrs`` over ``ids`` (default: all indexed members in order)."""
+        best: tuple[float, str] | None = None
+        blocking: list[str] = []
+        for oid in (self._ids if ids is None else ids):
+            if oid not in corrs:
+                continue
+            c = corrs[oid]
+            if best is None or c > best[0]:
+                best = (c, oid)
+            if c >= threshold and not _beats(new_sharpe, self._sharpes[oid], improvement):
+                blocking.append(oid)
+        blocking.sort()
+        return CorrResult(passed=not blocking, max_corr=best[0] if best else None,
+                          max_corr_id=best[1] if best else None, blocking=blocking)
+
+    def check(
+        self, new_pnl: pl.DataFrame, new_sharpe: float,
+        window_years: int = 4, threshold: float = 0.7, improvement: float = 0.10,
+        *, ids: Iterable[str] | None = None,
+    ) -> CorrResult:
+        corrs = self.corrs(new_pnl, window_years=window_years)
+        return self.summarize(corrs, new_sharpe, ids=ids, threshold=threshold, improvement=improvement)
+
+
 def correlation_check(
-    new_pnl: pl.DataFrame, new_sharpe: float, others: dict[str, tuple[pl.DataFrame, float]],
+    new_pnl: pl.DataFrame, new_sharpe: float,
+    others: Mapping[str, tuple[pl.DataFrame, float]] | PoolCorrIndex,
     window_years: int = 4, threshold: float = 0.7, improvement: float = 0.10,
 ) -> CorrResult:
-    new = new_pnl.select("date", pl.col("pnl").cast(pl.Float64).alias("new")).sort("date")
-    if new.height:
-        new = new.filter(pl.col("date") >= _window_start(new["date"].max(), window_years))
-    best: tuple[float, str] | None = None
-    blocking: list[str] = []
-    for oid, (o_pnl, o_sharpe) in others.items():
-        j = new.join(o_pnl.select("date", pl.col("pnl").cast(pl.Float64).alias("other")), on="date", how="inner")
-        j = j.drop_nulls().filter(pl.col("new").is_finite() & pl.col("other").is_finite())
-        if j.height < MIN_OVERLAP:
-            continue
-        x, y = j["new"].to_numpy(), j["other"].to_numpy()
-        c = 0.0 if x.std() == 0 or y.std() == 0 else float(np.corrcoef(x, y)[0, 1])
-        if best is None or c > best[0]:
-            best = (c, oid)
-        if c >= threshold and not _beats(new_sharpe, o_sharpe, improvement):
-            blocking.append(oid)
-    blocking.sort()
-    return CorrResult(passed=not blocking, max_corr=best[0] if best else None,
-                      max_corr_id=best[1] if best else None, blocking=blocking)
+    index = others if isinstance(others, PoolCorrIndex) else PoolCorrIndex(others)
+    return index.check(new_pnl, new_sharpe, window_years=window_years, threshold=threshold, improvement=improvement)
 
 
 def pool_pnls(pool: Pool, statuses: Iterable[str],

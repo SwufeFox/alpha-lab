@@ -936,3 +936,138 @@ class TestMissingValues:
         assert alpha_eval("(x > 0) | (n > 0)", xy).data["A"].to_list() == [None, None, None, 1.0]
         assert alpha_eval("(x > 0) or (n < 0)", xy).data["A"].to_list() == [None, None, None, 1.0]
         assert alpha_eval("~n", xy).data["A"].to_list() == [None, None, 0.0, 0.0]
+
+
+class TestOperatorAllowlist:
+    """Tests that SafeEvaluator and _member_ops only expose allowlisted public operators."""
+
+    @pytest.fixture
+    def member_df(self, wide_df: pl.DataFrame) -> pl.DataFrame:
+        return pl.DataFrame({
+            "Date": wide_df["Date"],
+            "AAPL": [True] * wide_df.height,
+            "MSFT": [True] * wide_df.height,
+        })
+
+    @pytest.mark.parametrize("use_member_ops", [False, True])
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            "x = ops.__builtins__; close",
+            "x = ops.__dict__; close",
+            "x = __dir__(); close",
+            "f = _rank; close",
+            "f = ops._rank; close",
+            "x = ops.arithmetic; close",
+            "x = ops.time_series; close",
+            "x = profiled; close",
+            "x = ops.profiled; close",
+        ],
+    )
+    def test_disallowed_attributes_raise_in_evaluate(
+        self, wide_df: pl.DataFrame, member_df: pl.DataFrame, use_member_ops: bool, expr: str
+    ) -> None:
+        from alphalab.dsl.parser import _evaluate
+        from alphalab.sim.engine import _member_ops
+
+        op_ns = _member_ops(member_df) if use_member_ops else ops
+        with pytest.raises(AlphaParseError):
+            _evaluate(expr, {"close": wide_df}, ops=op_ns)
+
+    @pytest.mark.parametrize("use_member_ops", [False, True])
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            "profiled(abs)(close)",
+            "ops.profiled(abs)(close)",
+            "_rank(close)",
+            "ops._rank(close)",
+            "__dir__()",
+            "ops.__dir__()",
+        ],
+    )
+    def test_disallowed_calls_raise_in_alpha_eval(
+        self, wide_df: pl.DataFrame, member_df: pl.DataFrame, use_member_ops: bool, expr: str
+    ) -> None:
+        from alphalab.sim.engine import _member_ops
+
+        op_ns = _member_ops(member_df) if use_member_ops else ops
+        with pytest.raises(AlphaParseError):
+            alpha_eval(expr, {"close": wide_df}, ops=op_ns)
+
+    @pytest.mark.parametrize("use_member_ops", [False, True])
+    def test_public_operators_still_resolve(
+        self, wide_df: pl.DataFrame, member_df: pl.DataFrame, use_member_ops: bool
+    ) -> None:
+        from alphalab.sim.engine import _member_ops
+
+        op_ns = _member_ops(member_df) if use_member_ops else ops
+        for expr in ("rank(close)", "ops.rank(close)", "ts_delta(close, 1)", "ops.ts_delta(close, 1)"):
+            result = alpha_eval(expr, {"close": wide_df}, ops=op_ns)
+            assert result.data.columns == wide_df.columns
+
+    def test_member_ops_matches_operators_all(self, member_df: pl.DataFrame) -> None:
+        from alphalab.sim.engine import _member_ops
+
+        mops = _member_ops(member_df)
+        assert set(vars(mops)) == set(ops.__all__)
+        assert not hasattr(mops, "profiled")
+        assert not hasattr(mops, "arithmetic")
+
+    def test_custom_simple_namespace_without_all(self, wide_df: pl.DataFrame) -> None:
+        from types import SimpleNamespace
+
+        from alphalab.dsl.parser import _evaluate
+
+        custom_ops = SimpleNamespace(
+            double=lambda df: df.with_columns(pl.exclude("Date") * 2),
+            _hidden=lambda df: df,
+            constant=42,
+        )
+        res_bare = alpha_eval("double(close)", {"close": wide_df}, ops=custom_ops)
+        res_prefixed = alpha_eval("ops.double(close)", {"close": wide_df}, ops=custom_ops)
+        assert res_bare.data["AAPL"][0] == 200.0
+        assert res_prefixed.data["AAPL"][0] == 200.0
+
+        for blocked in (
+            "x = _hidden; close",
+            "x = ops._hidden; close",
+            "x = ops.constant; close",
+            "x = __dir__(); close",
+            "x = ops.__class__; close",
+        ):
+            with pytest.raises(AlphaParseError):
+                _evaluate(blocked, {"close": wide_df}, ops=custom_ops)
+
+    def test_property_non_allowlisted_attrs_rejected(
+        self, wide_df: pl.DataFrame, member_df: pl.DataFrame
+    ) -> None:
+        """Any attribute on operators or _member_ops outside operators.__all__ must raise AlphaParseError."""
+        from hypothesis import given, settings as hyp_settings, strategies as st
+
+        from alphalab.dsl.parser import _BUILTINS, _evaluate
+        from alphalab.sim.engine import _member_ops
+
+        mops = _member_ops(member_df)
+        allowed = set(ops.__all__)
+        disallowed_mod = sorted(n for n in dir(ops) if n not in allowed and n not in _BUILTINS)
+        disallowed_mops = sorted(n for n in dir(mops) if n not in allowed and n not in _BUILTINS)
+        assert disallowed_mod  # sanity: module has dunders, private helpers, profiled, submodules
+        assert disallowed_mops  # sanity: SimpleNamespace has inherited dunders
+
+        @hyp_settings(max_examples=100, deadline=None)
+        @given(
+            use_member_ops=st.booleans(),
+            prefixed=st.booleans(),
+            data=st.data(),
+        )
+        def check(use_member_ops: bool, prefixed: bool, data: st.DataObject) -> None:
+            pool = disallowed_mops if use_member_ops else disallowed_mod
+            name = data.draw(st.sampled_from(pool))
+            op_ns = mops if use_member_ops else ops
+            expr = f"x = ops.{name}; close" if prefixed else f"x = {name}; close"
+            with pytest.raises(AlphaParseError):
+                _evaluate(expr, {"close": wide_df}, ops=op_ns)
+
+        check()
+

@@ -116,6 +116,7 @@ def build_features_pv13(client: LakeClient, years: range = DEFAULT_YEARS, fields
               .group_by("date", "sec_id").agg(pl.col("naics6").drop_nulls().first()))
         codes = long.join(nx, on=["date", "sec_id"], how="left")
         universes: dict[str, pl.DataFrame | None] = {"ALL": None}
+        uploads: list[tuple[Path, str]] = []
         for f in want:
             r = recipe(f)
             u = r["universe"]
@@ -132,8 +133,9 @@ def build_features_pv13(client: LakeClient, years: range = DEFAULT_YEARS, fields
                                                               "inputs": [sub_key, COMPANY_PREFIX, ID_MAP_KEY]}})
             for suffix in ("parquet", "meta.json"):
                 path = out_root / f / f"year={year}.{suffix}"
-                client.put_file(path, f"{UPLOAD_PREFIX}{f}/{path.name}")
+                uploads.append((path, f"{UPLOAD_PREFIX}{f}/{path.name}"))
             if f not in written:
                 written.append(f)
+        client.put_files(uploads)
         log.info("%d: %d pv13 fields", year, len(want))
     return written

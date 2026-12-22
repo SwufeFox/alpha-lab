@@ -543,6 +543,27 @@ def test_group_ops_simple(op_name, op_func, benchmark_df, benchmark_group_mask):
     print(f"{op_name}: {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
 
 
+def test_group_rank_coarse_market():
+    """Benchmark group_rank_rows with 1 market group on a 2500x3000 panel."""
+    import numpy as np
+
+    from alphalab.dsl.operators._numba_kernels import group_rank_rows
+
+    rng = np.random.default_rng(42)
+    n_rows, n_cols = 2500, 3000
+    values = rng.standard_normal((n_rows, n_cols))
+    values[rng.random((n_rows, n_cols)) < 0.05] = np.nan
+    groups = np.zeros((n_rows, n_cols), dtype=np.int32)
+
+    threshold_ms = PERFORMANCE_THRESHOLDS_MS["group_rank"]
+    elapsed_ms = benchmark_operator(group_rank_rows, values, groups)
+
+    assert elapsed_ms < threshold_ms, (
+        f"group_rank_rows (1 market group, 2500x3000): {elapsed_ms:.1f}ms > {threshold_ms}ms threshold"
+    )
+    print(f"group_rank_rows (1 market group, 2500x3000): {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
+
+
 def test_group_mean(benchmark_df, benchmark_group_mask):
     """Benchmark group_mean operator (df, weights, group)."""
     threshold_ms = PERFORMANCE_THRESHOLDS_MS["group_mean"]
@@ -568,6 +589,38 @@ def test_group_backfill(benchmark_df, benchmark_group_mask, window):
         f"group_backfill: {elapsed_ms:.1f}ms > {threshold_ms}ms threshold"
     )
     print(f"group_backfill: {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
+
+
+def test_dense_codes_float_linear_time(benchmark_group_mask):
+    """Regression test: _dense_codes stays linear-time on 1000x1000 float panels."""
+    from alphalab.dsl.operators.group import _dense_codes
+
+    float_group = benchmark_group_mask.drop(benchmark_group_mask.columns[0]).select(
+        pl.all().cast(pl.Float64)
+    )
+    threshold_ms = 60.0
+    elapsed_ms = benchmark_operator(_dense_codes, float_group)
+
+    assert elapsed_ms < threshold_ms, (
+        f"_dense_codes (float 1000x1000): {elapsed_ms:.1f}ms > {threshold_ms}ms threshold"
+    )
+    print(f"_dense_codes (float 1000x1000): {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
+
+
+def test_dense_codes_utf8_linear_time(benchmark_group_mask):
+    """Regression test: _dense_codes avoids object arrays on 1000x1000 UTF-8 panels."""
+    from alphalab.dsl.operators.group import _dense_codes
+
+    utf8_group = benchmark_group_mask.drop(benchmark_group_mask.columns[0]).select(
+        pl.all().cast(pl.Utf8)
+    )
+    threshold_ms = 150.0
+    elapsed_ms = benchmark_operator(_dense_codes, utf8_group)
+
+    assert elapsed_ms < threshold_ms, (
+        f"_dense_codes (utf8 1000x1000): {elapsed_ms:.1f}ms > {threshold_ms}ms threshold"
+    )
+    print(f"_dense_codes (utf8 1000x1000): {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
 
 
 # =============================================================================

@@ -53,24 +53,35 @@ CREATE INDEX IF NOT EXISTS idx_versions_alpha ON versions(alpha_id);
 """
 
 
-def init_db(db_path: Path | str) -> sqlite3.Connection:
+def connect_db(db_path: Path | str) -> sqlite3.Connection:
+    """Open a SQLite connection to an initialized database with foreign keys enabled."""
+    # SQLite treats an empty name as an anonymous database whose storage it chooses.
+    name = os.fspath(db_path) or ":memory:"
+    conn = sqlite3.connect(name)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db(db_path: Path | str, *, initialize: bool = True) -> sqlite3.Connection:
     """
     Initialize database with schema.
 
     Args:
         db_path: Path to SQLite database file
+        initialize: When False, skip git-path check, DDL script, and schema inspection
 
     Returns:
         Open connection to database
     """
+    if not initialize:
+        return connect_db(db_path)
     # SQLite treats an empty name as an anonymous database whose storage it chooses.
     name = os.fspath(db_path) or ":memory:"
     if name != ":memory:":
         path = Path(name)
         refuse_inside_git(sqlite_write_paths(path), "the alpha journal")
         path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(name)
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn = connect_db(name)
     conn.executescript(SCHEMA)
     extensions = {
         "alphas": ("submitted_version_id",),

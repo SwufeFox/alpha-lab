@@ -17,7 +17,7 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
 
 _COMPARE = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "==": operator.eq,
             "!=": operator.ne}
-_FRAME_ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul}
+_FRAME_ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
 
 
 def _num(e: pl.Expr) -> pl.Expr:
@@ -238,9 +238,8 @@ class Alpha:
     def __invert__(self) -> Alpha:
         """Logical NOT: ~alpha returns 1.0 where value is 0, else 0.0; null where it is null or NaN."""
         date_col = self._data.columns[0]
-        value_cols = _get_value_cols(self._data)
         result = self._data.select(
-            pl.col(date_col),
-            *[(_num(pl.col(c)) == 0).cast(pl.Float64) for c in value_cols],
+            pl.first(),
+            (_num(pl.exclude(date_col)) == 0).cast(pl.Float64),
         )
         return Alpha(result)

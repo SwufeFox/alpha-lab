@@ -203,3 +203,87 @@ def test_check_multiple_alphas_one_blocks():
 
     assert result.passed is False
     assert len(result.blocking) == 1
+
+
+def test_check_dates_alignment_missing_and_unsorted():
+    """Date alignment compares only shared dates regardless of order or missing days."""
+    from datetime import date
+
+    from alphalab.brain.journal.correlation import check_correlation
+    from alphalab.brain.journal.models import Version
+
+    dates = [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)]
+    new_pnl = pl.Series([0.01, -0.02, 0.03, -0.01, 0.04])
+    existing = [
+        Version(
+            id="aligned-v1",
+            alpha_id="aligned",
+            version_num=1,
+            expression="x",
+            sharpe=1.0,
+            pnl_data=[
+                {"date": "2024-01-05", "ret": 0.04},
+                {"date": "2024-01-02", "ret": -0.02},
+                {"date": "2024-01-04", "ret": -0.01},
+                {"date": "2024-01-09", "ret": 99.0},  # unshared date ignored
+            ],
+        )
+    ]
+    result = check_correlation(new_pnl, 1.0, existing, dates=dates)
+    assert not result.passed
+    assert len(result.details) == 1
+    assert result.details[0].corr == pytest.approx(1.0, abs=1e-12)
+
+
+def test_check_skips_zero_variance_nonfinite_and_fewer_than_two_finite_pairs():
+    """Zero-variance series and <2 finite overlapping pairs are skipped (matching pl.corr NaN)."""
+    from datetime import date
+
+    from alphalab.brain.journal.correlation import check_correlation
+    from alphalab.brain.journal.models import Version
+
+    dates = [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+    new_pnl = pl.Series([0.01, float("nan"), 0.03, float("inf")])
+
+    existing = [
+        # Constant (zero variance) -> skipped
+        Version(
+            "const-v1", "const", 1, "x", sharpe=1.0,
+            pnl_data=[
+                {"date": "2024-01-01", "ret": 0.05},
+                {"date": "2024-01-03", "ret": 0.05},
+            ],
+        ),
+        # Only 1 finite pair after dropping NaN/inf/None -> skipped
+        Version(
+            "one-finite-v1", "one", 1, "x", sharpe=1.0,
+            pnl_data=[
+                {"date": "2024-01-01", "ret": 0.01},
+                {"date": "2024-01-02", "ret": 0.02},
+                {"date": "2024-01-03", "ret": None},
+                {"date": "2024-01-04", "ret": 0.04},
+            ],
+        ),
+        # Valid 2 finite overlapping pairs (01-01 and 01-03) -> included
+        Version(
+            "valid-v1", "valid", 1, "x", sharpe=1.0,
+            pnl_data=[
+                {"date": "2024-01-01", "ret": 0.01},
+                {"date": "2024-01-02", "ret": 0.02},
+                {"date": "2024-01-03", "ret": 0.03},
+            ],
+        ),
+    ]
+    result = check_correlation(new_pnl, 1.0, existing, dates=dates)
+    assert [d.exist_alpha_id for d in result.details] == ["valid-v1"]
+    assert result.details[0].corr == pytest.approx(1.0, abs=1e-12)
+
+
+def test_check_mismatched_dates_length_raises():
+    """Supplying dates with a different length than new_pnl raises ValueError."""
+    from datetime import date
+
+    from alphalab.brain.journal.correlation import check_correlation
+
+    with pytest.raises(ValueError):
+        check_correlation(pl.Series([0.01, 0.02, 0.03]), 1.0, [], dates=[date(2024, 1, 1)])

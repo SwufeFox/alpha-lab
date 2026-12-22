@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import replace
+from datetime import date
 from importlib.resources import files
+from math import isfinite
 from pathlib import Path
 from uuid import uuid4
 
@@ -35,11 +37,11 @@ from alphalab.sim.metrics import Metrics, metrics
 from alphalab.sim.settings import Conventions
 
 
-def _correlations(
-    repo: AlphaRepository, result: SimResult, overall: Metrics, *, alpha_id: str | None = None,
+def _correlations_for_series(
+    repo: AlphaRepository, pnl: pl.Series, sharpe: float, dates: list[date], *, alpha_id: str | None = None,
 ) -> tuple[list[Correlation], list[CorrelationResponse]]:
     submitted = [version for version in repo.get_submitted() if version.alpha_id != alpha_id]
-    check = check_correlation(result.pnl["pnl"], overall.sharpe, submitted, dates=result.dates)
+    check = check_correlation(pnl, sharpe, submitted, dates=dates)
     by_version = {version.id: version.alpha_id for version in submitted}
     names = {alpha.id: alpha.name for alpha in repo.list_alphas()} if check.details else {}
     response = [
@@ -50,6 +52,44 @@ def _correlations(
         for c in sorted(check.details, key=lambda item: item.corr, reverse=True)
     ]
     return check.details, response
+
+
+def _correlations(
+    repo: AlphaRepository, result: SimResult, overall: Metrics, *, alpha_id: str | None = None,
+) -> tuple[list[Correlation], list[CorrelationResponse]]:
+    return _correlations_for_series(repo, result.pnl["pnl"], overall.sharpe, result.dates, alpha_id=alpha_id)
+
+
+def _stored_pnl(version: Version) -> tuple[pl.Series, list[date], float] | None:
+    if (
+        not version.pnl_data
+        or version.sharpe is None
+        or isinstance(version.sharpe, bool)
+        or not isinstance(version.sharpe, (int, float))
+        or not isfinite(version.sharpe)
+    ):
+        return None
+    dates: list[date] = []
+    returns: list[float] = []
+    for point in version.pnl_data:
+        if not isinstance(point, dict):
+            return None
+        raw_date = point.get("date")
+        raw_ret = point.get("ret")
+        if (
+            not isinstance(raw_date, str)
+            or isinstance(raw_ret, bool)
+            or not isinstance(raw_ret, (int, float))
+            or not isfinite(raw_ret)
+        ):
+            return None
+        try:
+            parsed = date.fromisoformat(raw_date)
+        except ValueError:
+            return None
+        dates.append(parsed)
+        returns.append(float(raw_ret))
+    return pl.Series("pnl", returns, dtype=pl.Float64), dates, float(version.sharpe)
 
 
 def _saved_query(version: Version) -> EvaluationRequest:
@@ -113,7 +153,7 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
             return result, metrics(result), samples
         except (OSError, pl.exceptions.PolarsError) as exc:
             raise HTTPException(503, f"Could not read or process the local market data: {exc}") from exc
-        except (AlphaError, AlphaParseError, DashboardDataError, ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        except (AlphaError, AlphaParseError, DashboardDataError, ArithmeticError, KeyError, TypeError, ValueError, RecursionError) as exc:
             raise HTTPException(422, str(exc)) from exc
 
     def serve_asset(request: Request) -> Response:
@@ -126,6 +166,9 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
     for route in asset_routes:
         app.add_api_route(route, serve_asset, methods=["GET"], include_in_schema=False)
 
+    def open_repo() -> AlphaRepository:
+        return AlphaRepository(db_path, initialize=False)
+
     @app.get("/api/config")
     def config() -> DashboardConfig:
         return simulation.config
@@ -133,25 +176,25 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
     @app.post("/api/evaluate", response_model=EvaluationResponse)
     def evaluate(query: EvaluationRequest) -> dict:
         result, overall, preview = run(query, preview=True)
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             _, correlations = _correlations(repo, result, overall)
         return {**api_metrics(overall, result), "preview": preview, "correlations": correlations}
 
     @app.get("/api/alphas", response_model=list[AlphaResponse])
     def list_alphas() -> list[Alpha]:
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             return repo.list_alphas()
 
     @app.post("/api/alphas", status_code=201, response_model=AlphaResponse)
     def create_alpha(body: AlphaCreate) -> Alpha:
         alpha = Alpha(id=uuid4().hex, **body.model_dump())
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             repo.create_alpha(alpha)
         return alpha
 
     @app.patch("/api/alphas/{alpha_id}", response_model=AlphaResponse)
     def edit_alpha(alpha_id: str, body: AlphaPatch) -> Alpha:
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             alpha = repo.update_metadata(alpha_id, body.model_dump(exclude_unset=True))
         if alpha is None:
             raise HTTPException(404, "Alpha not found.")
@@ -159,22 +202,22 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
 
     @app.delete("/api/alphas/{alpha_id}", status_code=204)
     def delete_alpha(alpha_id: str) -> Response:
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             if not repo.delete_alpha(alpha_id):
                 raise HTTPException(404, "Alpha not found.")
         return Response(status_code=204)
 
     @app.get("/api/alphas/{alpha_id}/versions", response_model=list[VersionResponse])
     def list_versions(alpha_id: str) -> list[Version]:
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             if repo.get_alpha(alpha_id) is None:
                 raise HTTPException(404, "Alpha not found.")
-            return repo.list_versions(alpha_id)
+            return repo.list_versions(alpha_id, include_pnl=False)
 
     @app.post("/api/alphas/{alpha_id}/versions", status_code=201, response_model=VersionResponse)
     def create_version(alpha_id: str, query: EvaluationRequest) -> Version:
         validate_window(query)
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             version = repo.append_version(
                 alpha_id, query.expression, query.universe, query.startDate.isoformat(), query.endDate.isoformat(),
             )
@@ -184,18 +227,22 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
 
     @app.get("/api/alphas/{alpha_id}/correlations")
     def correlations(alpha_id: str) -> list[CorrelationResponse]:
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             if repo.get_alpha(alpha_id) is None:
                 raise HTTPException(404, "Alpha not found.")
             version = repo.latest_version(alpha_id)
             if version is None:
                 return []
+            stored = _stored_pnl(version)
+            if stored is not None:
+                pnl, dates, sharpe = stored
+                return _correlations_for_series(repo, pnl, sharpe, dates, alpha_id=alpha_id)[1]
             result, overall, _ = run(_saved_query(version))
             return _correlations(repo, result, overall, alpha_id=alpha_id)[1]
 
     @app.post("/api/alphas/{alpha_id}/submit")
     def submit(alpha_id: str) -> SubmissionResponse:
-        with closing(AlphaRepository(db_path)) as repo:
+        with closing(open_repo()) as repo:
             if repo.get_alpha(alpha_id) is None:
                 raise HTTPException(404, "Alpha not found.")
             version = repo.latest_version(alpha_id)

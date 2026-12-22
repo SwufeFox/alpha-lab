@@ -19,7 +19,7 @@ from hypothesis import strategies as st
 from alphalab.sim import engine as E
 from alphalab.sim.engine import simulate
 from alphalab.sim.settings import Conventions, SimSettings
-from alphalab.sim.store import FeatureStore
+from alphalab.sim.store import FeatureStore, _FrameCache
 from tests.unit.sim.conftest import put_matrix, put_universe, write_calendar
 
 SLOW = dict(deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
@@ -268,16 +268,21 @@ def _cached_bytes(store: FeatureStore) -> dict[str, int]:
         return sum(getattr(x, "nbytes", 0) or (x.estimated_size() if isinstance(x, pl.DataFrame) else 0)
                    for x in parts)
 
-    return {"_years": sum(size(v) for v in store._sources.years.values()), "_inputs": store._inputs.bytes,
-            **{name: sum(size(v) for v in getattr(store, name).values())
-               for name in ("_uyears", "_arrays", "_frames", "_derived")}}
+    return {
+        "_years": sum(size(v) for v in store._sources.years.values()),
+        "_frames": store._frames.bytes,
+        "_masks": store._masks.bytes,
+        "_inputs": store._inputs.bytes,
+        **{name: sum(size(v) for v in getattr(store, name).values())
+           for name in ("_uyears", "_arrays", "_derived")},
+    }
 
 
 @hyp_settings(max_examples=6, **SLOW)
 @given(n_secs=st.sampled_from((4, 16, 64)), seed=st.integers(0, 2**31 - 1))
 def test_a_lean_screen_keeps_one_windows_data_whatever_the_universe_size(tmp_path_factory, n_secs, seed):
-    """After a screen on a lean store, the store holds no year files, member lists or frame arrays, and what it keeps
-    is a fixed number of window matrices: the PnL returns, the fill ratios, the input frames and the masks."""
+    """After a screen on a lean store, the store holds no year files, member lists or frame arrays, and its
+    byte-budgeted frame, mask, and prepared-input caches stay within their explicit caps."""
     store, days = _build(tmp_path_factory.mktemp("b"), 45, n_secs, seed, fields=("returns", "close", "vwap"))
     store.lean = True
     s = SimSettings(startDate="2020-12-15", endDate="2021-01-20", delay=1, neutralization="MARKET")
@@ -288,9 +293,14 @@ def test_a_lean_screen_keeps_one_windows_data_whatever_the_universe_size(tmp_pat
     held = _cached_bytes(store)
     rows, cols = len(store.sessions(days[0], date(2021, 1, 20))), len(store.columns(days[0], date(2021, 1, 20)))
     one = (rows + 1) * cols * 8  # a window matrix, with the session after endDate the PnL returns hold
-    assert held["_years"] == held["_uyears"] == held["_arrays"] == held["_inputs"] == 0
+    assert held["_years"] == held["_uyears"] == held["_arrays"] == 0
     assert held["_derived"] <= 2 * one  # the PnL returns and the fill ratios
-    assert held["_frames"] <= 3 * one  # the returns input frame (values and validity) and three Boolean masks
+    assert 0 < held["_frames"] <= store._frames.max_bytes
+    assert held["_frames"] <= 2 * one  # the returns input frame (values and validity)
+    assert 0 < held["_masks"] <= store._masks.max_bytes
+    assert held["_masks"] <= one  # three Boolean universe masks
+    assert 0 < held["_inputs"] <= store._inputs.max_bytes
+    assert held["_inputs"] <= 4 * one  # prepared (shifted/masked) returns inputs for the three universes
     assert len(store._derived) == 2
 
 
@@ -379,3 +389,156 @@ def test_no_cached_value_outlives_the_feature_data_it_was_computed_from(tmp_path
     assert _same(got.pnl_extended["pnl"].to_numpy(), want.pnl_extended["pnl"].to_numpy())
     assert _same(got.traded.to_numpy(), want.traded.to_numpy())
     assert _same(got.weights.drop("date").to_numpy(), want.weights.drop("date").to_numpy())
+
+
+def _build_four_field_store(root, n_days=45, n_secs=12, seed=123) -> FeatureStore:
+    store, days = _build(root, n_days, n_secs, seed, fields=("returns", "close", "volume", "vwap"))
+    secs = tuple(range(1, n_secs + 1))
+    put_matrix(root, "industry", days, [[int(s % 4) for s in secs]] * n_days, secs, pl.Int64)
+    return store
+
+
+def test_lean_multi_universe_four_field_screen_has_zero_evictions_and_repeat_reads(tmp_path, monkeypatch):
+    """Screening a 4-field expression with INDUSTRY neutralization across TOP3000, TOP1000, and TOP500
+    under lean=True must produce zero _frames evictions and zero repeat Parquet reads after the initial load."""
+    store = _build_four_field_store(tmp_path)
+    store.lean = True
+
+    parquet_reads = 0
+    orig_read_parquet = store._read_parquet
+
+    def counting_read_parquet(*args, **kwargs):
+        nonlocal parquet_reads
+        parquet_reads += 1
+        return orig_read_parquet(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_read_parquet", counting_read_parquet)
+
+    mask_calls = 0
+    orig_mask = E._mask
+
+    def counting_mask(*args, **kwargs):
+        nonlocal mask_calls
+        mask_calls += 1
+        return orig_mask(*args, **kwargs)
+
+    monkeypatch.setattr(E, "_mask", counting_mask)
+
+    s = SimSettings(startDate="2020-12-15", endDate="2021-01-20", delay=1, neutralization="INDUSTRY",
+                    pasteurization="ON")
+    conv = Conventions(booksize=1000.0, excluded_windows=(), execution="close", pnl_lag=1,
+                       price_adjustment="raw", pasteurize_inputs=True, pasteurize_scope="inputs")
+    expr1 = "rank(-ts_sum(returns, 5)) + rank(close / vwap) + rank(ts_delta(volume, 3))"
+    expr2 = "rank(-returns) + rank(vwap / close) - rank(volume)"
+
+    # Cold pass: first candidate across all three universes
+    for u in (None, "TOP1000", "TOP500"):
+        simulate(expr1, s, store, conv, u, keep_weights=u is None)
+    cold_reads = parquet_reads
+    cold_masks = mask_calls
+    assert cold_reads > 0
+    assert cold_masks == 12  # 4 fields x 3 universes
+    assert store._frames.evictions == 0
+    assert len(store._masks) == 3
+    assert len(store._frames) == 4  # returns, close, volume, vwap (industry cached as group_codes in _derived)
+    assert any(k[0] == "group_codes" and k[1] == "industry" for k in store._derived)
+    assert len(store._inputs) == 12
+
+    # Warm pass: second candidate reusing the same 4 fields and 3 universes
+    for u in (None, "TOP1000", "TOP500"):
+        simulate(expr2, s, store, conv, u, keep_weights=u is None)
+    assert store._frames.evictions == 0
+    assert parquet_reads == cold_reads  # zero repeat Parquet reads
+    assert mask_calls == cold_masks  # zero repeat _mask() calls
+    held = _cached_bytes(store)
+    assert held["_years"] == held["_uyears"] == held["_arrays"] == 0
+
+
+@pytest.mark.parametrize("pasteurize_scope", ("inputs", "operators"))
+@pytest.mark.parametrize("delay", (0, 1))
+def test_lean_true_and_false_produce_identical_sim_results_across_universes(tmp_path_factory, pasteurize_scope, delay):
+    """Differential test: lean=True and lean=False produce bit-for-bit identical SimResult across
+    multi-field expressions, pasteurize_scope modes, delays, and all three universes."""
+    lean_store = _build_four_field_store(tmp_path_factory.mktemp("lean"), seed=99)
+    full_store = _build_four_field_store(tmp_path_factory.mktemp("full"), seed=99)
+    lean_store.lean = True
+    full_store.lean = False
+
+    s = SimSettings(startDate="2020-12-15", endDate="2021-01-20", delay=delay, decay=2,
+                    neutralization="INDUSTRY", pasteurization="ON")
+    conv = Conventions(booksize=1000.0, excluded_windows=(), execution="close", pnl_lag=1,
+                       price_adjustment="raw", pasteurize_inputs=True, pasteurize_scope=pasteurize_scope)
+    expressions = (
+        "rank(-ts_sum(returns, 5)) + rank(close / vwap) + rank(volume)",
+        "zscore(ts_delta(close, 2)) - rank(vwap) + rank(returns)",
+    )
+    for expr in expressions:
+        for u in (None, "TOP1000", "TOP500"):
+            got = simulate(expr, s, lean_store, conv, u)
+            want = simulate(expr, s, full_store, conv, u)
+            assert got.dates == want.dates
+            assert _same(got.pnl["pnl"].to_numpy(), want.pnl["pnl"].to_numpy())
+            assert np.array_equal(got.pnl_extended["date"].to_numpy(), want.pnl_extended["date"].to_numpy())
+            assert _same(got.pnl_extended["pnl"].to_numpy(), want.pnl_extended["pnl"].to_numpy())
+            assert got.weights.columns == want.weights.columns
+            assert _same(got.weights.drop("date").to_numpy(), want.weights.drop("date").to_numpy())
+            assert _same(got.traded.to_numpy(), want.traded.to_numpy())
+            assert np.array_equal(got.long_count.to_numpy(), want.long_count.to_numpy())
+            assert np.array_equal(got.short_count.to_numpy(), want.short_count.to_numpy())
+
+
+def test_forget_clears_masks_frames_and_inputs_on_all_views(tmp_path):
+    """_forget() clears _masks alongside _frames and _inputs on the store and every attached view."""
+    store = _build_four_field_store(tmp_path)
+    store.lean = True
+    view = store.with_universes({})
+    s = SimSettings(startDate="2020-12-15", endDate="2021-01-20", delay=1, neutralization="INDUSTRY")
+    conv = Conventions(booksize=1000.0, excluded_windows=(), execution="close", pnl_lag=1, price_adjustment="raw")
+    for target in (store, view):
+        simulate("rank(close / vwap)", s, target, conv)
+        assert len(target._frames) > 0 and target._frames.bytes > 0
+        assert len(target._masks) > 0 and target._masks.bytes > 0
+        assert len(target._inputs) > 0 and target._inputs.bytes > 0
+
+    store._forget()
+    for target in (store, view):
+        assert len(target._frames) == 0 and target._frames.bytes == 0
+        assert len(target._masks) == 0 and target._masks.bytes == 0
+        assert len(target._inputs) == 0 and target._inputs.bytes == 0
+
+
+def test_configurable_cache_budgets_propagate_to_views(tmp_path):
+    """FeatureStore cache budgets are configurable, enforced, and propagated to views."""
+    store = FeatureStore(tmp_path, frame_cache_bytes=1024, mask_cache_bytes=512, input_cache_bytes=256)
+    for view in (store.snapshot_view(), store.with_universes({})):
+        assert view._frames.max_bytes == 1024
+        assert view._masks.max_bytes == 512
+        assert view._inputs.max_bytes == 256
+    store.set_cache_budgets(frame_bytes=2048, mask_bytes=1024, input_bytes=512)
+    assert (store._frames.max_bytes, store._masks.max_bytes, store._inputs.max_bytes) == (2048, 1024, 512)
+
+
+@hyp_settings(max_examples=50, deadline=None)
+@given(
+    max_bytes=st.integers(0, 4096),
+    ops=st.lists(st.tuples(st.integers(0, 5), st.integers(1, 80)), min_size=1, max_size=25),
+    tighter=st.integers(0, 2048),
+)
+def test_frame_cache_enforces_byte_budget_and_lru_order(max_bytes, ops, tighter):
+    """Property test: _FrameCache never exceeds max_bytes, tracks exact bytes, and evicts nothing
+    when the unique working set fits within max_bytes."""
+    cache = _FrameCache(max_bytes)
+    frames_by_key: dict[int, pl.DataFrame] = {}
+    for key, n_rows in ops:
+        df = frames_by_key.setdefault(key, pl.DataFrame({"x": list(range(n_rows))}))
+        got = cache.lookup((key,), lambda df=df: df)
+        assert got.equals(df)
+        assert cache.bytes <= cache.max_bytes
+        assert cache.bytes == sum(f.estimated_size() for f in cache.values())
+    total_unique = sum(df.estimated_size() for df in frames_by_key.values())
+    if max_bytes > 0 and total_unique <= max_bytes:
+        assert cache.evictions == 0
+        assert len(cache) == len(frames_by_key)
+    cache.set_max_bytes(tighter)
+    assert cache.bytes <= tighter
+    assert cache.bytes == sum(f.estimated_size() for f in cache.values())

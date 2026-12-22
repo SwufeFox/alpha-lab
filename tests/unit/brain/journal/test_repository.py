@@ -103,3 +103,45 @@ def test_delete_alpha_cascades(repo):
     assert repo.get_version("a-v1") is None
     # Correlation referencing a should be deleted
     assert len(repo.get_correlations("b-v1")) == 0
+
+
+def test_list_versions_without_pnl_skips_json_loads(repo, monkeypatch):
+    """list_versions(include_pnl=False) omits pnl_data and skips JSON parsing."""
+    import alphalab.brain.journal.repository as repo_module
+    from alphalab.brain.journal.models import Alpha, Version
+
+    repo.create_alpha(Alpha(id="a", name="A"))
+    repo.create_version(Version(
+        id="a-v1", alpha_id="a", version_num=1, expression="close",
+        sharpe=1.2, pnl_data=[{"date": "2024-01-02", "ret": 0.01}],
+        universe="TOP3000", start_date="2024-01-02", end_date="2024-01-05",
+    ))
+    repo.create_version(Version(
+        id="a-v2", alpha_id="a", version_num=2, expression="-close",
+        sharpe=1.5, pnl_data=[{"date": "2024-01-02", "ret": -0.01}],
+        universe="TOP3000", start_date="2024-01-02", end_date="2024-01-05",
+    ))
+
+    loads_calls = 0
+    orig_loads = repo_module.json.loads
+
+    def tracking_loads(raw, *args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return orig_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(repo_module.json, "loads", tracking_loads)
+
+    versions = repo.list_versions("a", include_pnl=False)
+    assert loads_calls == 0
+    assert [v.version_num for v in versions] == [2, 1]
+    assert all(v.pnl_data is None for v in versions)
+    assert versions[0].expression == "-close"
+    assert versions[1].expression == "close"
+    assert versions[0].universe == "TOP3000"
+
+    full_versions = repo.list_versions("a")
+    assert loads_calls == 2
+    assert full_versions[0].pnl_data == [{"date": "2024-01-02", "ret": -0.01}]
+    assert full_versions[1].pnl_data == [{"date": "2024-01-02", "ret": 0.01}]
+

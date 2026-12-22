@@ -728,7 +728,7 @@ def regression_columns(y, x, d, lag, rettype):
     return _rolling_pairs(y, x, rolling_regression_online_with_lag, (d, lag, rettype))
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def hump_column(col_data: np.ndarray, row_limits: np.ndarray) -> np.ndarray:
     """Apply hump limiting to a single column.
 
@@ -768,7 +768,39 @@ def hump_column(col_data: np.ndarray, row_limits: np.ndarray) -> np.ndarray:
     return result
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True, nogil=True)
+def hump_columns(values: np.ndarray, row_limits: np.ndarray) -> np.ndarray:
+    """Apply hump limiting across contiguous (n_cols, n_rows) security histories."""
+    n_cols, n_rows = values.shape
+    result = np.empty((n_cols, n_rows), dtype=np.float64)
+
+    for c in prange(n_cols):
+        col_data = values[c]
+        out = result[c]
+        if n_rows == 0:
+            continue
+        out[0] = col_data[0]
+        for i in range(1, n_rows):
+            prev = out[i - 1]
+            curr = col_data[i]
+            limit = row_limits[i]
+
+            if np.isnan(prev) or np.isnan(curr):
+                out[i] = curr
+            else:
+                change = curr - prev
+                if abs(change) > limit:
+                    if change > 0.0:
+                        out[i] = prev + limit
+                    else:
+                        out[i] = prev - limit
+                else:
+                    out[i] = curr
+
+    return result
+
+
+@njit(cache=True, nogil=True)
 def _values_are_same(
     curr_val: float, prev_val: float, curr_is_null: bool, prev_is_null: bool
 ) -> bool:
@@ -794,7 +826,7 @@ def _values_are_same(
     return curr_val == prev_val
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def days_since_change_with_null(x: np.ndarray, is_null: np.ndarray) -> np.ndarray:
     """Compute days since value last changed.
 
@@ -823,7 +855,27 @@ def days_since_change_with_null(x: np.ndarray, is_null: np.ndarray) -> np.ndarra
     return result
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True, nogil=True)
+def days_since_change_columns(values: np.ndarray, is_null: np.ndarray) -> np.ndarray:
+    """Compute days since value last changed across contiguous (n_cols, n_rows) histories."""
+    n_cols, n_rows = values.shape
+    result = np.zeros((n_cols, n_rows), dtype=np.int64)
+
+    for c in prange(n_cols):
+        col_vals = values[c]
+        col_null = is_null[c]
+        out = result[c]
+        last_change_idx = 0
+        for i in range(1, n_rows):
+            if _values_are_same(col_vals[i], col_vals[i - 1], col_null[i], col_null[i - 1]):
+                out[i] = i - last_change_idx
+            else:
+                last_change_idx = i
+
+    return result
+
+
+@njit(cache=True, nogil=True)
 def trade_when_column(
     trade_arr: np.ndarray,
     alpha_arr: np.ndarray,
@@ -856,9 +908,170 @@ def trade_when_column(
     return result
 
 
+@njit(cache=True, parallel=True, nogil=True)
+def trade_when_columns(
+    trade: np.ndarray,
+    alpha: np.ndarray,
+    exit_arr: np.ndarray,
+) -> np.ndarray:
+    """Apply trade_when logic across contiguous (n_cols, n_rows) arrays."""
+    n_cols, n_rows = trade.shape
+    result = np.empty((n_cols, n_rows), dtype=np.float64)
+
+    for c in prange(n_cols):
+        t_col = trade[c]
+        a_col = alpha[c]
+        e_col = exit_arr[c]
+        out = result[c]
+        prev = np.nan
+        for i in range(n_rows):
+            if e_col[i] > 0.0:
+                prev = np.nan
+                out[i] = np.nan
+            elif t_col[i] > 0.0:
+                prev = a_col[i]
+                out[i] = prev
+            else:
+                out[i] = prev
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def trade_when_scalar_exit_columns(
+    trade: np.ndarray,
+    alpha: np.ndarray,
+    exit_val: float,
+) -> np.ndarray:
+    """Apply trade_when logic with a scalar exit across contiguous (n_cols, n_rows) arrays."""
+    n_cols, n_rows = trade.shape
+    result = np.empty((n_cols, n_rows), dtype=np.float64)
+    always_exit = exit_val > 0.0
+
+    for c in prange(n_cols):
+        out = result[c]
+        if always_exit:
+            for i in range(n_rows):
+                out[i] = np.nan
+        else:
+            t_col = trade[c]
+            a_col = alpha[c]
+            prev = np.nan
+            for i in range(n_rows):
+                if t_col[i] > 0.0:
+                    prev = a_col[i]
+                out[i] = prev
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def densify_rows(values: np.ndarray) -> np.ndarray:
+    """Remap unique non-NaN values in each row to consecutive 0..k-1 float64 codes."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for r in prange(n_rows):
+        row = values[r]
+        out = result[r]
+        order = np.argsort(row)
+        code = -1.0
+        has_prev = False
+        prev = 0.0
+        for k in range(n_cols):
+            idx = order[k]
+            val = row[idx]
+            if np.isnan(val):
+                out[idx] = np.nan
+            else:
+                if not has_prev or val != prev:
+                    code += 1.0
+                    prev = val
+                    has_prev = True
+                out[idx] = code
+
+    return result
+
+
 # =============================================================================
 # Group operator kernels (row-wise across symbols)
 # =============================================================================
+
+
+@njit(cache=True)
+def factorize_float64_bits(bits: np.ndarray) -> np.ndarray:
+    """Map IEEE-754 float64 bit patterns (viewed as 1D uint64) to dense int32 codes 0..K-1.
+
+    Non-finite values (NaN, +inf, -inf) map to -1, and -0.0 is normalized to +0.0.
+    Uses an open-addressing hash table that doubles capacity whenever load factor exceeds 0.5.
+    """
+    n = bits.shape[0]
+    out = np.empty(n, dtype=np.int32)
+
+    cap = 64
+    mask = np.uint64(cap - 1)
+    threshold = cap >> 1
+    empty = np.uint64(0x7FF8000000000000)  # Canonical quiet NaN: never a finite float
+    exp_mask = np.uint64(0x7FF0000000000000)
+    neg_zero = np.uint64(0x8000000000000000)
+    zero = np.uint64(0)
+    mix = np.uint64(0xFF51AFD7ED558CCD)
+    shift33 = np.uint64(33)
+    one = np.uint64(1)
+
+    keys = np.full(cap, empty, dtype=np.uint64)
+    vals = np.empty(cap, dtype=np.int32)
+    next_code = np.int32(0)
+
+    for i in range(n):
+        b = bits[i]
+        if (b & exp_mask) == exp_mask:
+            out[i] = -1
+            continue
+        if b == neg_zero:
+            b = zero
+
+        h = b ^ (b >> shift33)
+        h = h * mix
+        h = h ^ (h >> shift33)
+        slot = h & mask
+
+        while True:
+            k = keys[slot]
+            if k == b:
+                out[i] = vals[slot]
+                break
+            if k == empty:
+                code = next_code
+                keys[slot] = b
+                vals[slot] = code
+                out[i] = code
+                next_code = np.int32(code + 1)
+                if next_code >= threshold:
+                    new_cap = cap << 1
+                    new_mask = np.uint64(new_cap - 1)
+                    new_keys = np.full(new_cap, empty, dtype=np.uint64)
+                    new_vals = np.empty(new_cap, dtype=np.int32)
+                    for j in range(cap):
+                        old_k = keys[j]
+                        if old_k != empty:
+                            nh = old_k ^ (old_k >> shift33)
+                            nh = nh * mix
+                            nh = nh ^ (nh >> shift33)
+                            nslot = nh & new_mask
+                            while new_keys[nslot] != empty:
+                                nslot = (nslot + one) & new_mask
+                            new_keys[nslot] = old_k
+                            new_vals[nslot] = vals[j]
+                    keys = new_keys
+                    vals = new_vals
+                    cap = new_cap
+                    mask = new_mask
+                    threshold = cap >> 1
+                break
+            slot = (slot + one) & mask
+
+    return out
 
 
 @njit(cache=True)
@@ -1108,22 +1321,29 @@ def group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
             group_slice_vals = group_vals[start:end]
             group_slice_cols = group_cols[start:end]
 
-            # Simple insertion sort (fast for small groups, numba-friendly)
-            for k in range(1, count):
-                key_val = group_slice_vals[k]
-                key_col = group_slice_cols[k]
-                m = k - 1
-                while m >= 0 and group_slice_vals[m] > key_val:
-                    group_slice_vals[m + 1] = group_slice_vals[m]
-                    group_slice_cols[m + 1] = group_slice_cols[m]
-                    m -= 1
-                group_slice_vals[m + 1] = key_val
-                group_slice_cols[m + 1] = key_col
+            if count <= 32:
+                # In-place insertion sort avoids heap allocation for small groups
+                for k in range(1, count):
+                    key_val = group_slice_vals[k]
+                    key_col = group_slice_cols[k]
+                    m = k - 1
+                    while m >= 0 and group_slice_vals[m] > key_val:
+                        group_slice_vals[m + 1] = group_slice_vals[m]
+                        group_slice_cols[m + 1] = group_slice_cols[m]
+                        m -= 1
+                    group_slice_vals[m + 1] = key_val
+                    group_slice_cols[m + 1] = key_col
 
-            # Assign ranks based on sorted order
-            for k in range(count):
-                col = group_slice_cols[k]
-                result[i, col] = k / (count - 1)
+                # Assign ranks based on sorted order
+                for k in range(count):
+                    col = group_slice_cols[k]
+                    result[i, col] = k / (count - 1)
+            else:
+                # Stable mergesort preserves left-to-right column order on ties
+                order = np.argsort(group_slice_vals, kind="mergesort")
+                for k in range(count):
+                    col = group_slice_cols[order[k]]
+                    result[i, col] = k / (count - 1)
 
         # Handle NaN/invalid
         for j in range(n_cols):
