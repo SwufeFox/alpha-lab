@@ -5,7 +5,8 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "build": "node build.mjs",
-    "preview": "sirv dist --host 127.0.0.1 --port 4173 --dev"
+    "preview": "sirv dist --host 127.0.0.1 --port 4173 --dev",
+    "test": "node --test"
   },
   "devDependencies": {
     "@fontsource-variable/manrope": "5.3.2",
