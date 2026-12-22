@@ -135,7 +135,7 @@ def build_features_option9(client: LakeClient, years: range = DEFAULT_YEARS, fie
     client.mirror(CALENDAR_KEY)
     calendar = pl.read_parquet(client.local_path(CALENDAR_KEY))["date"].sort().to_list()
 
-    def emit(long: pl.DataFrame, f: str, year: int, source: str) -> None:
+    def emit(long: pl.DataFrame, f: str, year: int, source: str, uploads: list[tuple[Path, str]]) -> None:
         long = long.select("date", "sec_id", f).filter(pl.col(f).is_not_null() & pl.col(f).is_finite())
         sessions = [d for d in calendar if d.year == year]
         if not sessions:
@@ -151,10 +151,11 @@ def build_features_option9(client: LakeClient, years: range = DEFAULT_YEARS, fie
                                                            "carry_sessions": CARRY_SESSIONS}})
         for suffix in ("parquet", "meta.json"):
             path = out_root / f / f"year={year}.{suffix}"
-            client.put_file(path, f"{UPLOAD_PREFIX}{f}/{path.name}")
+            uploads.append((path, f"{UPLOAD_PREFIX}{f}/{path.name}"))
         written[f] = None
 
     for year in years:
+        year_uploads: list[tuple[Path, str]] = []
         tenor_want = [f for f in want if not f.startswith("forward_price_")]
         src = f"{OM_PREFIX}opprcd_agg{year}/"
         if tenor_want and client.list_keys(src):
@@ -169,7 +170,7 @@ def build_features_option9(client: LakeClient, years: range = DEFAULT_YEARS, fie
                 if fs:
                     t = at_tenor(e, n)
                     for f in fs:
-                        emit(t, f, year, src)
+                        emit(t, f, year, src, year_uploads)
             del e
         fwd_want = [f for f in want if f.startswith("forward_price_")]
         std_src = f"{OM_PREFIX}stdopd{year}/"
@@ -180,6 +181,7 @@ def build_features_option9(client: LakeClient, years: range = DEFAULT_YEARS, fie
             fwd = forward_fields(std)
             del std
             for f in fwd_want:
-                emit(fwd, f, year, std_src)
+                emit(fwd, f, year, std_src, year_uploads)
+        client.put_files(year_uploads)
         log.info("%d: %d fields written so far", year, len(written))
     return [f for f in want if f in written]

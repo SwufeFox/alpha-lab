@@ -267,8 +267,7 @@ def build_benchmark_model51(
                 written.add(field)
         log.info("%d: model51 fields for %d securities and %d sessions", year, len(securities), current.height)
 
-    for path, key in uploads:
-        client.put_file(path, key)
+    client.put_files(uploads)
     return [field for field in FIELDS if field in written]
 
 
@@ -403,9 +402,11 @@ def build_features_model51(
         if year not in ys:
             continue
         returns = pl.concat([pl.read_parquet(files[y]) for y in ys], how="diagonal").sort("date")
+        uploads = []
         for field in build_model51(returns, spy, specs, out_root, range(year, year + 1)):
             names[field] = None
             for suffix in ("parquet", "meta.json"):
                 path = out_root / field / f"year={year}.{suffix}"
-                client.put_file(path, f"{UPLOAD_PREFIX}{field}/{path.name}")
+                uploads.append((path, f"{UPLOAD_PREFIX}{field}/{path.name}"))
+        client.put_files(uploads)
     return list(names)

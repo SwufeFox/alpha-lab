@@ -160,6 +160,10 @@ class FakeClient:
         assert key.startswith("alphalab/features/") and Path(local).exists()
         self.uploaded.append(key)
 
+    def put_files(self, items, max_workers=None) -> None:
+        for local, key in items:
+            self.put_file(local, key)
+
 
 def _lake(root: Path) -> FakeClient:
     def put(key: str, df: pl.DataFrame) -> None:

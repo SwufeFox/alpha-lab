@@ -369,3 +369,69 @@ def test_cli_sets_the_allocator_option_before_polars_loads(tmp_path, shell, dote
         assert {"dirty_decay_ms:1000", "muzzy_decay_ms:0"} <= set(out[1].split(","))
     else:
         assert out[1] == want
+
+
+def test_build_features_option8_uploads_via_put_files_with_valid_etags(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from unittest.mock import MagicMock
+
+    from alphalab.build import features_option8 as o8
+    from alphalab.lake.client import KeyInfo, LakeClient, mirror_etag
+
+    s3 = MagicMock()
+    uploaded: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        data = Body.read() if hasattr(Body, "read") else Body
+        etag = hashlib.md5(data).hexdigest()
+        with lock:
+            uploaded[Key] = data
+        return {"ETag": f'"{etag}"'}
+
+    s3.put_object.side_effect = put_object
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    id_map_path = client.local_path(o8.ID_MAP_KEY)
+    id_map_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "sec_id": [1],
+        "id_type": ["om_secid"],
+        "id_value": ["100"],
+        "valid_from": [dt.date(2000, 1, 1)],
+        "valid_to": [None],
+    }, schema={"sec_id": pl.Int64, "id_type": pl.String, "id_value": pl.String,
+               "valid_from": pl.Date, "valid_to": pl.Date}).write_parquet(id_map_path)
+
+    std_key = f"{o8.OM_PREFIX}stdopd2021/part-0.parquet"
+    std_path = client.local_path(std_key)
+    std_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "secid": [100, 100],
+        "date": [dt.date(2021, 1, 4), dt.date(2021, 1, 4)],
+        "days": [30, 30],
+        "cp_flag": ["C", "P"],
+        "impl_volatility": [0.25, 0.27],
+    }).write_parquet(std_path)
+
+    monkeypatch.setattr(client, "list_keys", lambda prefix: [KeyInfo(std_key, std_path.stat().st_size, "e1")] if prefix == f"{o8.OM_PREFIX}stdopd2021/" else [])
+    monkeypatch.setattr(client, "mirror", lambda prefix, **kw: client.local_path(prefix))
+
+    want_fields = {"implied_volatility_call_30", "implied_volatility_put_30"}
+    names = build_features_option8(client, range(2021, 2022), want_fields)
+    assert set(names) == want_fields
+    expected_keys = {
+        f"{o8.UPLOAD_PREFIX}{fld}/year=2021.{suf}"
+        for fld in want_fields
+        for suf in ("parquet", "meta.json")
+    }
+    assert set(uploaded) == expected_keys
+    s3.head_object.assert_not_called()
+    for key, payload in uploaded.items():
+        local = client.local_path(key)
+        assert local.read_bytes() == payload
+        assert mirror_etag(local) == hashlib.md5(payload).hexdigest()
+
