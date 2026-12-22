@@ -347,7 +347,7 @@ def _signal(
                    else store.load(src, lo, hi, adjust=conv.price_adjustment))
             return _mask(raw, member, delay) if masked else _shift(raw, delay)
 
-        if store.lean or inspect_output is not None or (not delay and not masked):
+        if inspect_output is not None or (not delay and not masked):
             return load()
         key = (src, lo, hi, conv.price_adjustment, delay, universe if masked else None)
         return store._inputs.lookup(key, load)

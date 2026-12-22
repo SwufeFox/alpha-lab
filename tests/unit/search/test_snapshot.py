@@ -1384,3 +1384,15 @@ def test_a_year_without_sessions_and_its_top3000_file_is_not_refused(root, snap)
         p.unlink()
     got = load(root)
     assert got.inputs == want.inputs and got.fields == want.fields == snap.fields
+
+
+def test_load_snapshot_configures_lean_cache_budgets_within_server_limit(root):
+    """load_snapshot enables lean mode and bounds frame, mask, and prepared-input caches well inside 3 GiB."""
+    base = FeatureStore(root, frame_cache_bytes=10 * 2**30, mask_cache_bytes=2 * 2**30, input_cache_bytes=4 * 2**30)
+    snap = load_snapshot("budget-check", store=base, conventions=CONV, field_map=FIELD_MAP, exclude=EXCLUDE)
+    assert snap.store.lean is True
+    assert snap.store._frames.max_bytes == 512 * 2**20
+    assert snap.store._masks.max_bytes == 64 * 2**20
+    assert snap.store._inputs.max_bytes == 256 * 2**20
+    combined = snap.store._frames.max_bytes + snap.store._masks.max_bytes + snap.store._inputs.max_bytes
+    assert combined <= 1024 * 2**20  # <= 1 GiB combined cache ceiling, leaving > 2 GiB headroom in MemoryMax=3G
