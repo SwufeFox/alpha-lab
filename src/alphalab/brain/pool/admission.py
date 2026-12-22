@@ -269,12 +269,21 @@ def pool_pnls(pool: Pool, statuses: Iterable[str],
             for m in pool.members(set(statuses)) if m.pool_id != exclude}
 
 
-def admit(pool: Pool, pool_id: str, against: set[str] = DEFAULT_AGAINST) -> CorrResult:
+def admit(
+    pool: Pool, pool_id: str, against: set[str] = DEFAULT_AGAINST,
+    others: Mapping[str, tuple[pl.DataFrame, float]] | None = None,
+) -> CorrResult:
     """Admit (status ``pooled``) or reject a candidate; stores ``max_corr`` / ``max_corr_id`` either way."""
     entry = pool.get(pool_id)
     if entry.status != "candidate":
         raise PoolStateError(f"{pool_id}: admit requires status candidate, got {entry.status}")
-    res = correlation_check(pool.pnl(pool_id, "IS"), entry.is_metrics.sharpe, pool_pnls(pool, against, pool_id))
+    if others is None:
+        compare = pool_pnls(pool, against, pool_id)
+    elif pool_id in others:
+        compare = {pid: val for pid, val in others.items() if pid != pool_id}
+    else:
+        compare = others
+    res = correlation_check(pool.pnl(pool_id, "IS"), entry.is_metrics.sharpe, compare)
     pool.set_correlation(pool_id, res.max_corr, res.max_corr_id)
     checks_ok = all(ln.passed for ln in entry.checks.lines if ln.name != CORR_LINE)
     pool.set_status(pool_id, "pooled" if checks_ok and res.passed else "rejected")

@@ -10,8 +10,11 @@ at the end of 2023. ``format_entry`` displays non-finite numbers as ``n/a`` and 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date
+
+import polars as pl
 
 from alphalab.brain.checks import CheckReport, CorrResult, load_config, run_checks
 from alphalab.brain.pool.admission import DEFAULT_AGAINST, admit, correlation_check, pool_pnls
@@ -37,26 +40,49 @@ def score(e: PoolEntry, max_corr_submitted: float | None) -> float:
     return score_of(e.is_metrics.sharpe, e.is_metrics.fitness, e.trial_count, max_corr_submitted)
 
 
-def max_corr_to_submitted(pool: Pool, e: PoolEntry) -> float | None:
+def max_corr_to_submitted(
+    pool: Pool, e: PoolEntry,
+    submitted: Mapping[str, tuple[pl.DataFrame, float]] | None = None,
+) -> float | None:
     """Max IS-PnL correlation of ``e`` with the submitted alphas (None when there are none to compare with)."""
-    return correlation_check(pool.pnl(e.pool_id, "IS"), e.is_metrics.sharpe,
-                             pool_pnls(pool, {"submitted"}, e.pool_id)).max_corr
+    if submitted is None:
+        others = pool_pnls(pool, {"submitted"}, e.pool_id)
+    elif e.pool_id in submitted:
+        others = {pid: val for pid, val in submitted.items() if pid != e.pool_id}
+    else:
+        others = submitted
+    if not others:
+        return None
+    e_pnl = submitted[e.pool_id][0] if submitted is not None and e.pool_id in submitted else pool.pnl(e.pool_id, "IS")
+    return correlation_check(e_pnl, e.is_metrics.sharpe, others).max_corr
 
 
-def today(pool: Pool, n: int = 5) -> list[PoolEntry]:
-    """Top ``n`` pooled entries, using live trial counts for cards with a repair journal."""
+def today_scored(pool: Pool, n: int = 5) -> list[tuple[PoolEntry, float | None]]:
+    """Top ``n`` pooled entries with their max IS-PnL correlation to submitted alphas, using live trial counts for
+    cards with a repair journal."""
     from alphalab.brain.repair.journal import RepairJournal
 
     entries = pool.members({"pooled"})
+    if not entries:
+        return []
     cards = {e.card_id for e in entries if e.card_id is not None}
     lake_root = pool.root.parent
     if cards and (lake_root / RepairJournal.RELATIVE_PATH).is_file():
         journal = RepairJournal(lake_root)
         totals = {card_id: journal.usage(card_id)[0] for card_id in cards}
         entries = [replace(e, trial_count=max(e.trial_count, totals.get(e.card_id, 0))) for e in entries]
-    ranked = [(score(e, max_corr_to_submitted(pool, e)), e) for e in entries]
+    submitted = pool_pnls(pool, {"submitted"})
+    ranked = []
+    for e in entries:
+        corr = max_corr_to_submitted(pool, e, submitted=submitted)
+        ranked.append((score(e, corr), e, corr))
     ranked.sort(key=lambda t: (-t[0], t[1].pool_id))
-    return [e for _, e in ranked[:n]]
+    return [(e, corr) for _, e, corr in ranked[:n]]
+
+
+def today(pool: Pool, n: int = 5) -> list[PoolEntry]:
+    """Top ``n`` pooled entries, using live trial counts for cards with a repair journal."""
+    return [e for e, _ in today_scored(pool, n)]
 
 
 def fmt(x: float | None, spec: str = ".2f") -> str:
@@ -108,12 +134,13 @@ def evaluate_and_add(
     os_res = simulate(expr, os_s, store, conv, include_next_session=False, keep_weights=False)
     os_m = metrics(os_res, extended=False)
 
-    corr = correlation_check(is_res.pnl, is_m.sharpe, pool_pnls(pool, against))
+    others = pool_pnls(pool, against)
+    corr = correlation_check(is_res.pnl, is_m.sharpe, others)
     report = run_checks(is_res, is_m, sub, corr, load_config())
 
     fields = sorted(referenced_fields(expr, store.fields()))
     pid = pool.add_candidate(expr, is_s, rationale, fields, card_id, is_res.pnl, os_res.pnl, is_m, os_m,
                              report, trial_count)  # stored settings = the IS settings simulated
     if pool.get(pid).status == "candidate":  # an existing duplicate keeps its earlier outcome
-        corr = admit(pool, pid, against=set(against))
+        corr = admit(pool, pid, against=set(against), others=others)
     return pid, report, corr

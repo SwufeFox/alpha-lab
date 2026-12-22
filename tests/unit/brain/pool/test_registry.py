@@ -348,3 +348,66 @@ def test_a_read_only_copy_never_goes_into_a_git_checkout_or_the_pool(tmp_path, m
     with pytest.raises(ValueError, match="is private|would go inside the pool"):
         Pool(root, readonly=True)
     assert (_listing(repo), _listing(root)) == seen
+
+
+def test_status_index_created_and_used(tmp_path):
+    pool = Pool(tmp_path)
+    _add(pool, "rank(close)")
+    with closing(sqlite3.connect(pool.db_path)) as c:
+        idx = c.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_alphas_status'").fetchone()
+        assert idx == ("idx_alphas_status",)
+        plan = " ".join(str(r) for r in c.execute("EXPLAIN QUERY PLAN SELECT * FROM alphas WHERE status IN ('pooled')"))
+        assert "idx_alphas_status" in plan
+
+
+def test_get_many_batch_lookup_and_errors(tmp_path, monkeypatch):
+    pool = Pool(tmp_path)
+    a, b, c = _add(pool, "a"), _add(pool, "b"), _add(pool, "c")
+    conn_calls = [0]
+    orig_conn = Pool._conn
+
+    def count_conn(self, *args, **kwargs):
+        conn_calls[0] += 1
+        return orig_conn(self, *args, **kwargs)
+
+    monkeypatch.setattr(Pool, "_conn", count_conn)
+    assert pool.get_many([]) == {}
+    assert conn_calls[0] == 0
+
+    got = pool.get_many([c, a, c])
+    assert conn_calls[0] == 1
+    assert list(got) == [c, a]
+    assert got[a] == pool.get(a) and got[c] == pool.get(c)
+    assert b not in got
+
+    with pytest.raises(KeyError):
+        pool.get_many([a, "P999999"])
+    with pytest.raises(KeyError):
+        pool.get_many(["not-a-pool-id"])
+
+
+def test_refuse_inside_git_runs_on_writes_not_reads(tmp_path, monkeypatch):
+    pool = Pool(tmp_path)
+    pid = _add(pool, "rank(close)")
+    checks = [0]
+    orig_refuse = registry.refuse_inside_git
+
+    def count_refuse(*args, **kwargs):
+        checks[0] += 1
+        return orig_refuse(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "refuse_inside_git", count_refuse)
+    _ = pool.uid
+    _ = pool.get(pid)
+    _ = pool.get_many([pid])
+    _ = pool.members({"candidate"})
+    assert checks[0] == 0
+
+    pool.set_correlation(pid, 0.2, None)
+    assert checks[0] == 1
+    pool.set_status(pid, "pooled")
+    assert checks[0] == 2
+    pool.record_feedback(pid, "b1", 2.0, 1.5, 0.3, None, True, "manual")
+    assert checks[0] == 3
+    _add(pool, "rank(open)")
+    assert checks[0] >= 4
