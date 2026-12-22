@@ -59,7 +59,7 @@ export function layout(site, { title, href, main }) {
       ${brand}
       <nav aria-label="Main" class="main-links">${nav}</nav>
       <div class="tools">
-        <button type="button" class="open-search" aria-label="Search documentation" aria-keyshortcuts="/ Control+k Meta+k" aria-haspopup="dialog">${icon('search', 17)}<span>Search docs…</span><kbd>/</kbd></button>
+        <button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="/ Control+k Meta+k" aria-haspopup="dialog">${icon('search', 17)}<span>Search docs…</span><kbd>/</kbd></button>
         <button type="button" class="round theme" aria-label="Toggle light theme">${icon('sun')}${icon('moon')}</button>
         <a class="round repo" href="${site.repo}/" aria-label="AlphaLab on GitHub">${icon('github', 21)}</a>
         <button class="round menu" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Navigation menu">${icon('menu', 23)}${icon('close', 23)}</button>
