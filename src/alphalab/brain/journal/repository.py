@@ -7,21 +7,22 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from alphalab.brain.journal.db import init_db
+from alphalab.brain.journal.db import connect_db, init_db
 from alphalab.brain.journal.models import Alpha, Correlation, Version
 
 
 class AlphaRepository:
     """Repository for alpha CRUD operations."""
 
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, initialize: bool = True):
         """
         Initialize repository.
 
         Args:
             db_path: Path to SQLite database file
+            initialize: Run schema DDL and migration checks when True
         """
-        self._conn = init_db(db_path)
+        self._conn = init_db(db_path) if initialize else connect_db(db_path)
         self._conn.row_factory = sqlite3.Row
 
     def close(self):
@@ -134,9 +135,25 @@ class AlphaRepository:
             ).fetchone()
             return self._version_from_row(row)
 
-    def list_versions(self, alpha_id: str) -> list[Version]:
-        rows = self._conn.execute("SELECT * FROM versions WHERE alpha_id = ? ORDER BY version_num DESC", (alpha_id,))
-        return [self._version_from_row(row) for row in rows]
+    def list_versions(self, alpha_id: str, include_pnl: bool = True) -> list[Version]:
+        if include_pnl:
+            rows = self._conn.execute(
+                "SELECT * FROM versions WHERE alpha_id = ? ORDER BY version_num DESC",
+                (alpha_id,),
+            )
+            return [self._version_from_row(row) for row in rows]
+        rows = self._conn.execute(
+            """
+            SELECT id, alpha_id, version_num, expression,
+                   sharpe, turnover, fitness, returns, drawdown,
+                   created_at, universe, start_date, end_date
+            FROM versions
+            WHERE alpha_id = ?
+            ORDER BY version_num DESC
+            """,
+            (alpha_id,),
+        )
+        return [self._version_from_row(row, include_pnl=False) for row in rows]
 
     def latest_version(self, alpha_id: str) -> Version | None:
         row = self._conn.execute(
@@ -156,7 +173,7 @@ class AlphaRepository:
         return self._version_from_row(row)
 
     @staticmethod
-    def _version_from_row(row: sqlite3.Row) -> Version:
+    def _version_from_row(row: sqlite3.Row, *, include_pnl: bool = True) -> Version:
         return Version(
             id=row["id"],
             alpha_id=row["alpha_id"],
@@ -167,7 +184,7 @@ class AlphaRepository:
             fitness=row["fitness"],
             returns=row["returns"],
             drawdown=row["drawdown"],
-            pnl_data=json.loads(row["pnl_data"]) if row["pnl_data"] else None,
+            pnl_data=json.loads(row["pnl_data"]) if include_pnl and row["pnl_data"] else None,
             created_at=datetime.fromisoformat(row["created_at"]) if row["created_at"] else None,
             universe=row["universe"],
             start_date=row["start_date"],
