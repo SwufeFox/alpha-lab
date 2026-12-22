@@ -6,6 +6,7 @@ All operators preserve the wide table structure:
 - Comparison operators return Boolean dtype; a null or NaN operand gives null (missing stays missing)
 """
 
+import math
 import operator
 from collections.abc import Callable
 
@@ -135,11 +136,8 @@ def is_nan(x: pl.DataFrame) -> pl.DataFrame:
         Wide DataFrame with boolean values (True where NaN/null)
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[(pl.col(c).is_null() | pl.col(c).is_nan()).alias(c) for c in value_cols],
-    )
+    vals = pl.exclude(date_col)
+    return x.select(pl.first(), vals.is_null() | vals.is_nan())
 
 
 def _compare(
@@ -148,13 +146,19 @@ def _compare(
     op: Callable[[pl.Expr, pl.Expr], pl.Expr],
 ) -> pl.DataFrame:
     """Boolean ``op(x, y)`` per column; null where either operand is null or NaN (not polars' NaN-is-largest order)."""
-    y_df = _ensure_df(y, x)
-
     def num(e: pl.Expr) -> pl.Expr:
         return e.cast(pl.Float64).fill_nan(None)
 
+    date_col = x.columns[0]
+    if not isinstance(y, pl.DataFrame):
+        rhs: pl.Expr | float = pl.lit(None, dtype=pl.Float64) if math.isnan(y) else float(y)
+        return x.select(
+            pl.first(),
+            op(num(pl.exclude(date_col)), rhs),
+        )
+
     cols = _get_value_cols(x)
-    return x.select(pl.col(x.columns[0]), *[op(num(pl.col(c)), num(pl.lit(y_df[c]))).alias(c) for c in cols])
+    return x.select(pl.col(date_col), *[op(num(pl.col(c)), num(pl.lit(y[c]))).alias(c) for c in cols])
 
 
 def lt(

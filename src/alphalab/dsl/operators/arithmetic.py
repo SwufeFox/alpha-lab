@@ -55,24 +55,21 @@ def add(*args: pl.DataFrame, filter: bool = False) -> pl.DataFrame:
         raise ValueError("add requires at least 2 inputs")
 
     date_col = args[0].columns[0]
-    value_cols = _get_value_cols(args[0])
+    if len(args[0].columns) == 1:
+        return args[0].select(pl.first())
 
-    result = args[0]
-    for df in args[1:]:
-        if filter:
-            result = result.select(
-                pl.col(date_col),
-                *[
-                    (pl.col(c).fill_null(0) + df[c].fill_null(0)).alias(c)
-                    for c in value_cols
-                ],
-            )
-        else:
-            result = result.select(
-                pl.col(date_col),
-                *[(pl.col(c) + df[c]).alias(c) for c in value_cols],
-            )
-    return result
+    value_cols = _get_value_cols(args[0])
+    result = args[0].drop(date_col)
+    if filter:
+        result = result.select(pl.all().fill_null(0))
+        for df in args[1:]:
+            other = df.drop(date_col) if df.columns == args[0].columns else df.select(value_cols)
+            result = result + other.select(pl.all().fill_null(0))
+    else:
+        for df in args[1:]:
+            other = df.drop(date_col) if df.columns == args[0].columns else df.select(value_cols)
+            result = result + other
+    return result.insert_column(0, args[0][date_col])
 
 
 def subtract(x: pl.DataFrame, y: pl.DataFrame, filter: bool = False) -> pl.DataFrame:
@@ -87,20 +84,16 @@ def subtract(x: pl.DataFrame, y: pl.DataFrame, filter: bool = False) -> pl.DataF
         Wide DataFrame with x - y values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
+    if len(x.columns) == 1:
+        return x.select(pl.first())
 
+    left = x.drop(date_col)
+    right = y.drop(date_col) if y.columns == x.columns else y.select(_get_value_cols(x))
     if filter:
-        return x.select(
-            pl.col(date_col),
-            *[
-                (pl.col(c).fill_null(0) - y[c].fill_null(0)).alias(c)
-                for c in value_cols
-            ],
-        )
-    return x.select(
-        pl.col(date_col),
-        *[(pl.col(c) - y[c]).alias(c) for c in value_cols],
-    )
+        result = left.select(pl.all().fill_null(0)) - right.select(pl.all().fill_null(0))
+    else:
+        result = left - right
+    return result.insert_column(0, x[date_col])
 
 
 def multiply(*args: pl.DataFrame | float | int, filter: bool = False) -> pl.DataFrame | float | int:
@@ -127,38 +120,35 @@ def multiply(*args: pl.DataFrame | float | int, filter: bool = False) -> pl.Data
     # Find first DataFrame to get structure
     first_df = next(a for a in args if isinstance(a, pl.DataFrame))
     date_col = first_df.columns[0]
+    if len(first_df.columns) == 1:
+        return first_df.select(pl.first())
     value_cols = _get_value_cols(first_df)
 
-    # Start with first arg
-    if isinstance(args[0], (int, float)):
-        df_result: pl.DataFrame = first_df.select(
-            pl.col(date_col),
-            *[pl.lit(args[0]).alias(c) for c in value_cols],
-        )
-    else:
-        df_result = args[0]
+    df_result: pl.DataFrame | None = None
+    pending_scalar: float | int | None = None
 
-    for arg in args[1:]:
+    for arg in args:
         if isinstance(arg, (int, float)):
-            # Scalar multiplication
-            df_result = df_result.select(
-                pl.col(date_col),
-                *[(pl.col(c) * arg).alias(c) for c in value_cols],
-            )
-        elif filter:
-            df_result = df_result.select(
-                pl.col(date_col),
-                *[
-                    (pl.col(c).fill_null(1) * arg[c].fill_null(1)).alias(c)
-                    for c in value_cols
-                ],
-            )
+            if df_result is None:
+                pending_scalar = arg if pending_scalar is None else pending_scalar * arg
+            else:
+                df_result = df_result.select(pl.all() * arg)
         else:
-            df_result = df_result.select(
-                pl.col(date_col),
-                *[(pl.col(c) * arg[c]).alias(c) for c in value_cols],
-            )
-    return df_result
+            other = arg.drop(date_col) if arg.columns == first_df.columns else arg.select(value_cols)
+            if df_result is None:
+                if pending_scalar is not None:
+                    expr = pl.all().fill_null(1) * pending_scalar if filter else pl.all() * pending_scalar
+                    df_result = other.select(expr)
+                    pending_scalar = None
+                else:
+                    df_result = other
+            elif filter:
+                df_result = df_result.select(pl.all().fill_null(1)) * other.select(pl.all().fill_null(1))
+            else:
+                df_result = df_result * other
+
+    assert df_result is not None
+    return df_result.insert_column(0, first_df[date_col])
 
 
 def divide(x: pl.DataFrame, y: pl.DataFrame) -> pl.DataFrame:
@@ -174,18 +164,15 @@ def divide(x: pl.DataFrame, y: pl.DataFrame) -> pl.DataFrame:
         Wide DataFrame with x / y values (null where y=0)
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
+    if len(x.columns) == 1:
+        return x.select(pl.first())
 
-    return x.select(
-        pl.col(date_col),
-        *[
-            pl.when(y[c] != 0)
-            .then(pl.col(c) / y[c])
-            .otherwise(None)
-            .alias(c)
-            for c in value_cols
-        ],
+    right = y.drop(date_col) if y.columns == x.columns else y.select(_get_value_cols(x))
+    denom = right.select(
+        pl.when(pl.all() != 0).then(pl.all()).otherwise(None).name.keep()
     )
+    result = x.drop(date_col) / denom
+    return result.insert_column(0, x[date_col])
 
 
 def inverse(x: pl.DataFrame) -> pl.DataFrame:
@@ -200,17 +187,10 @@ def inverse(x: pl.DataFrame) -> pl.DataFrame:
         Wide DataFrame with 1/x values (null where x=0)
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
+    vals = pl.exclude(date_col)
     return x.select(
-        pl.col(date_col),
-        *[
-            pl.when(pl.col(c) != 0)
-            .then(1.0 / pl.col(c))
-            .otherwise(None)
-            .alias(c)
-            for c in value_cols
-        ],
+        pl.first(),
+        pl.when(vals != 0).then(1.0 / vals).otherwise(None).name.keep(),
     )
 
 
@@ -226,17 +206,10 @@ def log(x: pl.DataFrame) -> pl.DataFrame:
         Wide DataFrame with ln(x) values (null where x<=0)
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
+    vals = pl.exclude(date_col)
     return x.select(
-        pl.col(date_col),
-        *[
-            pl.when(pl.col(c) > 0)
-            .then(pl.col(c).log())
-            .otherwise(None)
-            .alias(c)
-            for c in value_cols
-        ],
+        pl.first(),
+        pl.when(vals > 0).then(vals.log()).otherwise(None).name.keep(),
     )
 
 
@@ -341,23 +314,22 @@ def power(x: pl.DataFrame | float | int, y: pl.DataFrame | float | int) -> pl.Da
     if isinstance(x, (int, float)):
         assert isinstance(y, pl.DataFrame)
         date_col = y.columns[0]
-        value_cols = _get_value_cols(y)
         return y.select(
-            pl.col(date_col),
-            *[(pl.lit(x).pow(pl.col(c))).alias(c) for c in value_cols],
+            pl.first(),
+            pl.lit(x).pow(pl.exclude(date_col)).name.keep(),
         )
 
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
 
     # Case 2: x is DataFrame, y is scalar
     if isinstance(y, (int, float)):
         return x.select(
-            pl.col(date_col),
-            *[(pl.col(c).pow(y)).alias(c) for c in value_cols],
+            pl.first(),
+            pl.exclude(date_col).pow(y),
         )
 
     # Case 3: both are DataFrames
+    value_cols = _get_value_cols(x)
     return x.select(
         pl.col(date_col),
         *[(pl.col(c).pow(y[c])).alias(c) for c in value_cols],
@@ -401,17 +373,10 @@ def sqrt(x: pl.DataFrame) -> pl.DataFrame:
         Wide DataFrame with sqrt(x) values (null where x<0)
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
+    vals = pl.exclude(date_col)
     return x.select(
-        pl.col(date_col),
-        *[
-            pl.when(pl.col(c) >= 0)
-            .then(pl.col(c).sqrt())
-            .otherwise(None)
-            .alias(c)
-            for c in value_cols
-        ],
+        pl.first(),
+        pl.when(vals >= 0).then(vals.sqrt()).otherwise(None).name.keep(),
     )
 
 
@@ -429,12 +394,7 @@ def sign(x: pl.DataFrame | float | int) -> pl.DataFrame | int:
     if isinstance(x, (int, float)):
         return 1 if x > 0 else -1 if x < 0 else 0
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).sign().alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), pl.exclude(date_col).sign())
 
 
 def reverse(x: pl.DataFrame) -> pl.DataFrame:
@@ -447,12 +407,7 @@ def reverse(x: pl.DataFrame) -> pl.DataFrame:
         Wide DataFrame with negated values
     """
     date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    return x.select(
-        pl.col(date_col),
-        *[(-pl.col(c)).alias(c) for c in value_cols],
-    )
+    return x.select(pl.first(), -pl.exclude(date_col))
 
 
 def to_nan(x: pl.DataFrame, value: float = 0.0, reverse: bool = False) -> pl.DataFrame:
