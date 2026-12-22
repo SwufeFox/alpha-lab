@@ -40,6 +40,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -80,6 +81,7 @@ CREATE TABLE IF NOT EXISTS alphas (
     feedback TEXT,
     created_at TEXT NOT NULL
 )"""
+_INDEX = "CREATE INDEX IF NOT EXISTS idx_alphas_status ON alphas(status)"
 _META = """
 CREATE TABLE IF NOT EXISTS pool_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -211,6 +213,7 @@ class Pool:
         (self.root / "pnl").mkdir(parents=True, exist_ok=True)
         with closing(self._conn()) as c, c:
             c.execute(_SCHEMA)
+            c.execute(_INDEX)
             c.execute(_META)
             c.execute("INSERT OR IGNORE INTO pool_meta (id, pool_uid, created_at) VALUES (1,?,?)",
                       (uuid.uuid4().hex, datetime.now(timezone.utc).isoformat()))
@@ -241,10 +244,11 @@ class Pool:
                 return None
         return None if row is None else row[0]
 
-    def _conn(self) -> sqlite3.Connection:
+    def _conn(self, *, write: bool = False) -> sqlite3.Connection:
         if self.readonly:  # the copy taken when the pool was opened (``_snapshot``)
             return sqlite3.connect(f"{self._read_path.as_uri()}?mode=ro", uri=True)
-        refuse_inside_git(sqlite_write_paths(self.db_path), "the pool")
+        if write:
+            refuse_inside_git(sqlite_write_paths(self.db_path), "the pool")
         return sqlite3.connect(self.db_path)
 
     def _pnl_path(self, pool_id: str, window: str) -> Path:
@@ -312,16 +316,35 @@ class Pool:
             raise KeyError(pool_id)
         return rows[0]
 
+    def get_many(self, pool_ids: Iterable[str]) -> dict[str, PoolEntry]:
+        ids = list(dict.fromkeys(pool_ids))
+        if not ids:
+            return {}
+        seqs = [_seq(pid) for pid in ids]
+        found: dict[str, PoolEntry] = {}
+        with closing(self._conn()) as c:
+            c.row_factory = sqlite3.Row
+            for start in range(0, len(seqs), 900):
+                chunk = seqs[start:start + 900]
+                ph = ",".join("?" * len(chunk))
+                for r in c.execute(f"SELECT * FROM alphas WHERE pool_seq IN ({ph})", tuple(chunk)):
+                    entry = self._entry(r)
+                    found[entry.pool_id] = entry
+        for pid in ids:
+            if pid not in found:
+                raise KeyError(pid)
+        return {pid: found[pid] for pid in ids}
+
     def set_status(self, pool_id: str, status: str) -> None:
         cur = self.get(pool_id).status
         if status not in _TRANSITIONS[cur]:
             raise PoolStateError(f"{pool_id}: illegal transition {cur} -> {status}")
-        with closing(self._conn()) as c, c:
+        with closing(self._conn(write=True)) as c, c:
             c.execute("UPDATE alphas SET status=? WHERE pool_seq=?", (status, _seq(pool_id)))
 
     def set_correlation(self, pool_id: str, max_corr: float | None, max_corr_id: str | None) -> None:
         self.get(pool_id)
-        with closing(self._conn()) as c, c:
+        with closing(self._conn(write=True)) as c, c:
             c.execute("UPDATE alphas SET max_corr=?, max_corr_id=? WHERE pool_seq=?",
                       (max_corr, max_corr_id, _seq(pool_id)))
 
@@ -343,7 +366,7 @@ class Pool:
         fb = {"brain_alpha_id": brain_alpha_id, "sharpe": sharpe, "fitness": fitness, "turnover": turnover,
               "checks": checks, "prod_corr_passed": prod_corr_passed, "source": source,
               "recorded_at": datetime.now(timezone.utc).isoformat()}
-        with closing(self._conn()) as c, c:
+        with closing(self._conn(write=True)) as c, c:
             c.execute("UPDATE alphas SET feedback=? WHERE pool_seq=?", (json.dumps(fb), _seq(pool_id)))
 
     def backup(self, client: Any) -> None:

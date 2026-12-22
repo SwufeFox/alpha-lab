@@ -233,3 +233,26 @@ def test_pool_pnls_lists_members_by_status_less_the_excluded(tmp_path):
     assert got[pb][1] == 2.5 and got[pb][0].equals(pool.pnl(pb, "IS"))
     assert sorted(pool_pnls(pool, iter(["pooled", "candidate"]), exclude=pc)) == [pa]  # any iterable of statuses
     assert pool_pnls(pool, set()) == {}
+
+
+def test_admit_reuses_preloaded_others_and_excludes_self(tmp_path, monkeypatch):
+    pool = Pool(tmp_path)
+    p1 = _add(pool, "a", _rand(1), sharpe=2.0)
+    p2 = _add(pool, "b", _rand(2), sharpe=2.0)
+    pool.set_status(p1, "pooled")
+    pool.set_status(p2, "pooled")
+    new = _add(pool, "c", _rand(3), sharpe=2.0)
+
+    others = pool_pnls(pool, {"pooled", "candidate"})  # intentionally includes `new` to verify self-exclusion
+    assert new in others
+
+    pnl_calls = []
+    orig_pnl = Pool.pnl
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+    r = admit(pool, new, others=others)
+    assert pnl_calls == [(new, "IS")]
+    assert r.passed and r.max_corr_id in {p1, p2} and r.max_corr_id != new
+    assert pool.get(new).status == "pooled"
+
+    with pytest.raises(PoolStateError, match="requires status candidate, got pooled"):
+        admit(pool, new, others=others)

@@ -991,3 +991,31 @@ def test_the_finish_time_is_the_first_close_whatever_comes_after(base, steps, le
             assert state.finished_at == rep["finished_at"] == first and rep["finished_at_exact"]
             assert f"finished {report._when(first)}, on snapshot" in md
         assert rep["started_at"] == state.created_at
+
+
+def test_report_build_loads_submitted_pnls_once_across_survivors(base, screened, tmp_path, monkeypatch):
+    state = copy_run(base, screened, tmp_path)
+    freeze(state)
+    monkeypatch.setattr(SearchSnapshot, "simulate", fake())
+    pool = Pool(tmp_path / "pool")
+    # Seed 3 submitted alphas in the pool before measuring survivors
+    for i in range(3):
+        alpha = SimpleNamespace(expression=f"rank(ts_delta(close, {i + 2}))", settings=base.settings())
+        pid = _foreign(pool, alpha, "pooled", "same", False)
+        for st in ("handed_off", "brain_checked", "submitted"):
+            pool.set_status(pid, st)
+    submitted_ids = {m.pool_id for m in pool.members({"submitted"})}
+    assert len(submitted_ids) == 3
+
+    measure(state, long_holdout(base), pool)
+    assert len(freeze(state).entries) >= 2
+
+    pnl_calls = []
+    orig_pnl = Pool.pnl
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+
+    rep = report.build(state, pool)
+    assert len(rep["survivors"]) >= 2
+    submitted_reads = [pid for pid, _ in pnl_calls if pid in submitted_ids]
+    assert len(submitted_reads) == len(submitted_ids)
+    assert set(submitted_reads) == submitted_ids

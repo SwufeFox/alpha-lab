@@ -67,7 +67,7 @@ import polars as pl
 from alphalab.brain.checks import CheckLine, CorrResult, is_ladder, load_config, run_checks
 from alphalab.brain.pool.admission import DEFAULT_AGAINST, correlation_check
 from alphalab.brain.pool.export import score_of
-from alphalab.brain.pool.registry import Pool
+from alphalab.brain.pool.registry import Pool, PoolEntry
 from alphalab.search.generation import Candidate, Generation
 from alphalab.search.run_state import BudgetExhausted, IncompatibleCheckpoint, RunClosed, RunState, Trial, trial_key
 from alphalab.search.snapshot import SELECTION_END, SELECTION_START, SearchSnapshot, Window
@@ -139,12 +139,18 @@ class PoolMismatch(ValueError):
     """The pool does not hold the data a pool view was taken on (another pool, or a member gone or changed)."""
 
 
-def _member_inputs(pool: Pool, ids: Iterable[str]) -> Others:
+def _member_inputs(pool: Pool, ids: Iterable[str], *,
+                   entries: Mapping[str, PoolEntry] | None = None) -> Others:
     """id -> (IS daily PnL, IS Sharpe) of pool members. A member whose IS PnL leaves the selection window raises
     ``ValueError``: its stored Sharpe would carry those days into the comparison."""
+    unique_ids = list(dict.fromkeys(ids))
+    if not unique_ids:
+        return {}
+    if entries is None:
+        entries = pool.get_many(unique_ids)
     out = {}
-    for i in ids:
-        sharpe = float(pool.get(i).is_metrics.sharpe)
+    for i in unique_ids:
+        sharpe = float(entries[i].is_metrics.sharpe)
         pnl = pool.pnl(i, "IS").select(pl.col("date").cast(pl.Date), "pnl").sort("date")
         if pnl.height:
             _inside(pnl["date"].min(), pnl["date"].max(), f"pool member {i}'s IS PnL")
@@ -178,18 +184,30 @@ class PoolView:
     digest: str
 
     @classmethod
-    def of(cls, pool: Pool, statuses: Iterable[str] = DEFAULT_AGAINST) -> PoolView:
+    def _load(cls, pool: Pool, statuses: Iterable[str] = DEFAULT_AGAINST) -> tuple[PoolView, tuple[Others, Others]]:
         st = tuple(sorted(set(statuses)))
-        against = tuple(sorted(m.pool_id for m in pool.members(set(st))))
-        submitted = tuple(sorted(m.pool_id for m in pool.members({"submitted"})))
-        return cls(st, against, submitted, _digest(_member_inputs(pool, against), _member_inputs(pool, submitted)))
+        st_set = set(st)
+        all_members = pool.members(st_set | {"submitted"})
+        against = tuple(sorted(m.pool_id for m in all_members if m.status in st_set))
+        submitted = tuple(sorted(m.pool_id for m in all_members if m.status == "submitted"))
+        entries = {m.pool_id: m for m in all_members}
+        loaded = _member_inputs(pool, dict.fromkeys((*against, *submitted)), entries=entries)
+        a = {i: loaded[i] for i in against}
+        s = {i: loaded[i] for i in submitted}
+        return cls(st, against, submitted, _digest(a, s)), (a, s)
+
+    @classmethod
+    def of(cls, pool: Pool, statuses: Iterable[str] = DEFAULT_AGAINST) -> PoolView:
+        return cls._load(pool, statuses)[0]
 
     def inputs(self, pool: Pool) -> tuple[Others, Others]:
         """The ``against`` and ``submitted`` comparison inputs, read from ``pool``."""
         try:
-            a, s = _member_inputs(pool, self.against), _member_inputs(pool, self.submitted)
+            loaded = _member_inputs(pool, dict.fromkeys((*self.against, *self.submitted)))
         except (KeyError, FileNotFoundError) as e:
             raise PoolMismatch(f"the pool has no member {e} of this pool view") from e
+        a = {i: loaded[i] for i in self.against}
+        s = {i: loaded[i] for i in self.submitted}
         if _digest(a, s) != self.digest:
             raise PoolMismatch("the pool's members do not hold the IS PnL and Sharpe this pool view was taken on")
         return a, s
@@ -312,7 +330,8 @@ def _span(result: SimResult) -> tuple[date, date]:
 
 
 def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | None = None,
-             view: PoolView | None = None, cfg: Mapping[str, Any] | None = None) -> ScreenResult:
+             view: PoolView | None = None, cfg: Mapping[str, Any] | None = None,
+             pool_inputs: tuple[Others, Others] | None = None) -> ScreenResult:
     """The screen of a selection-window simulation ``result`` and its sub-universe simulations ``sub`` (same
     settings). Every setting and day of them must lie inside the snapshot's selection window (``SELECTION_START``
     -> ``SELECTION_END``), else ``ValueError``.
@@ -320,9 +339,12 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
     ``pool``: compare with the members of ``view`` (default ``PoolView.of(pool)``: its members now), whose IS PnL must
     lie inside the selection window too (``PoolMismatch`` when the pool does not hold the view's data); None: no
     pool, the correlation line passes unchecked. ``cfg``: the consultant-test config (default ``load_config()``);
-    its correlation cutoff and Sharpe margin decide the correlation line."""
+    its correlation cutoff and Sharpe margin decide the correlation line. ``pool_inputs``: optional pre-validated
+    ``(against, submitted)`` inputs for ``view`` so callers screening multiple candidates skip reloading them."""
     if view is not None and pool is None:
         raise ValueError("a pool view needs its pool")
+    if pool_inputs is not None and (pool is None or view is None):
+        raise ValueError("preloaded pool inputs require both pool and view")
     cfg = load_config() if cfg is None else cfg
     spans = [_span(result)]
     _inside(*spans[0], "the simulation")
@@ -335,8 +357,12 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
     sub_m = {name: metrics(r, extended=False) for name, r in sorted(sub.items())}
     corr = to_submitted = None
     if pool is not None:
-        view = PoolView.of(pool) if view is None else view
-        against, submitted = view.inputs(pool)
+        if pool_inputs is not None:
+            against, submitted = pool_inputs
+        elif view is None:
+            view, (against, submitted) = PoolView._load(pool)
+        else:
+            against, submitted = view.inputs(pool)
         rule = _corr_rule(cfg)
         corr = correlation_check(result.pnl, m.sharpe, against, **rule)
         if submitted:
@@ -352,7 +378,8 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
 
 
 def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = None, *, view: PoolView | None = None,
-           cfg: Mapping[str, Any] | None = None) -> ScreenResult:
+           cfg: Mapping[str, Any] | None = None,
+           pool_inputs: tuple[Others, Others] | None = None) -> ScreenResult:
     """Simulate ``candidate`` on the selection window of ``snapshot`` (search universe and sub-universes) and screen
     it (``evaluate``). Settings outside the selection window, or a snapshot whose selection window is not
     ``SELECTION_START`` -> ``SELECTION_END``, raise ``ValueError`` before anything is read."""
@@ -367,7 +394,7 @@ def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = N
     # the sub-universe runs are read for their PnL, turnover and counts only: no weights frame is built for them
     sub = {u: snapshot.simulate(candidate.expression, s, universe_override=u, keep_weights=False)
            for u in cfg["sub_universes"]}
-    return evaluate(result, sub, pool=pool, view=view, cfg=cfg)
+    return evaluate(result, sub, pool=pool, view=view, cfg=cfg, pool_inputs=pool_inputs)
 
 
 # -- a run -----------------------------------------------------------------------------------------------------------
@@ -414,6 +441,7 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                                      f"not {ref.snapshot_id} ({ref.key()[:12]})")
     cfg = load_config() if cfg is None else cfg
     fixed = run_inputs(state)
+    pool_inputs: tuple[Others, Others] | None = None
     if view is not None:
         if pool is None:
             raise ValueError("a pool view needs its pool")
@@ -424,11 +452,12 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
             raise IncompatibleCheckpoint(f"run {run_id} was screened with another pool view than the one given")
         if fixed is None:
             try:
-                view.inputs(pool)
+                pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was set up against other pool data: {e}") from e
     if fixed is None:
-        view = view if view is not None else None if pool is None else PoolView.of(pool, against)
+        if view is None and pool is not None:
+            view, pool_inputs = PoolView._load(pool, against)
     else:
         view, key = fixed
         if key != config_key(cfg):
@@ -441,7 +470,7 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                                          f"{sorted(set(against))}")
         if view is not None:
             try:
-                view.inputs(pool)
+                pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was screened against other pool data: {e}") from e
     results: dict[str, ScreenResult] = {}
@@ -452,7 +481,8 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                                          f"{c.attempt}) does not match its trial key in run {run_id}")
         try:
             t = state.run_trial(c.hypothesis_id, c.expression, c.settings,
-                                lambda c=c: screen(c, snapshot, pool, view=view, cfg=cfg).to_dict())
+                                lambda c=c: screen(c, snapshot, pool, view=view, cfg=cfg,
+                                                   pool_inputs=pool_inputs).to_dict())
         except (BudgetExhausted, RunClosed) as e:
             return Screening(results, failed, str(e))
         if t.status == "failed":

@@ -262,3 +262,60 @@ def test_pool_is_metrics_are_invariant_to_holdout_pnl_and_split(tmp_path, os_adj
     assert sub_sharpes == pytest.approx({"sub_TOP1000": sharpe, "sub_TOP500": sharpe})
     assert pool.pnl(pid, "OS").rows() == list(zip(days[5:], expected_os_pnl, strict=True))
     assert entry.os_metrics.returns == pytest.approx(sum(expected_os_pnl) / 25)
+
+
+def test_today_preloads_submitted_pnls_once(tmp_path, monkeypatch):
+    pool = Pool(tmp_path)
+    pooled_ids = [_add(pool, f"pooled_{i}", sharpe=1.8 + 0.1 * i, seed=i + 1) for i in range(6)]
+    submitted_ids = [_add(pool, f"sub_{i}", sharpe=2.0 + 0.1 * i, seed=50 + i, status="submitted") for i in range(4)]
+
+    pnl_calls = []
+    conn_calls = [0]
+    orig_pnl, orig_conn = Pool.pnl, Pool._conn
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+    monkeypatch.setattr(Pool, "_conn", lambda self, *a, **kw: conn_calls.__setitem__(0, conn_calls[0] + 1) or orig_conn(self, *a, **kw))
+
+    scored = export.today_scored(pool, n=3)
+    assert len(scored) == 3
+    assert len(pnl_calls) <= len(pooled_ids) + len(submitted_ids)
+    assert len(set(pnl_calls)) == len(pnl_calls)  # each member read at most once
+    assert conn_calls[0] <= 2  # pooled members + submitted members
+
+    # Verify equivalence with uncached max_corr_to_submitted
+    for entry, corr in scored:
+        assert corr == pytest.approx(export.max_corr_to_submitted(pool, entry))
+
+    # Verify preloaded submitted mapping excludes self and does not re-read self PnL
+    pnl_calls.clear()
+    preloaded = export.pool_pnls(pool, {"submitted"})
+    pnl_calls.clear()
+    sub_entry = pool.get(submitted_ids[0])
+    corr_preloaded = export.max_corr_to_submitted(pool, sub_entry, submitted=preloaded)
+    assert pnl_calls == []
+    assert corr_preloaded == pytest.approx(export.max_corr_to_submitted(pool, sub_entry))
+
+
+def test_evaluate_and_add_loads_pool_pnls_once(store, tmp_path, monkeypatch):
+    pool = Pool(tmp_path / "pool")
+    existing = [_add(pool, f"existing_{i}", sharpe=2.0, seed=i + 1) for i in range(3)]
+    conv = Conventions(booksize=1e6, excluded_windows=())
+
+    pool_pnls_calls = [0]
+    pnl_calls = []
+    orig_pool_pnls = export.pool_pnls
+    orig_pnl = Pool.pnl
+
+    def count_pool_pnls(*args, **kwargs):
+        pool_pnls_calls[0] += 1
+        return orig_pool_pnls(*args, **kwargs)
+
+    monkeypatch.setattr(export, "pool_pnls", count_pool_pnls)
+    monkeypatch.setattr("alphalab.brain.pool.admission.pool_pnls", count_pool_pnls)
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+
+    pid, _, _ = export.evaluate_and_add("rank(close - open)", SimSettings(), "smoke", store, conv, pool)
+    assert pool_pnls_calls[0] == 1
+    existing_reads = [p for p, w in pnl_calls if p in existing]
+    assert len(existing_reads) == len(existing)
+    assert set(existing_reads) == set(existing)
+    assert pool.get(pid).status in ("pooled", "rejected")

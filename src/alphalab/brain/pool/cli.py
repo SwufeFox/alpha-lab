@@ -82,15 +82,15 @@ def cmd_add(args) -> int:
 
 
 def cmd_today(args) -> int:
-    from alphalab.brain.pool.export import SEPARATOR, format_entry, max_corr_to_submitted, today
+    from alphalab.brain.pool.export import SEPARATOR, format_entry, today_scored
 
     pool = _pool(args)
-    entries = today(pool, args.n)
+    entries = today_scored(pool, args.n)
     if not entries:
         _out("No pooled alphas.")
         return 0
-    _out(f"\n{SEPARATOR}\n".join(format_entry(e, max_corr_to_submitted(pool, e)) for e in entries))
-    for e in entries:
+    _out(f"\n{SEPARATOR}\n".join(format_entry(e, corr) for e, corr in entries))
+    for e, _ in entries:
         pool.set_status(e.pool_id, "handed_off")
     return 0
 

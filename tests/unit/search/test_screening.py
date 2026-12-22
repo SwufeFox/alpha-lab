@@ -873,3 +873,55 @@ def test_a_resumed_run_refuses_another_config_or_pool_setup(snap, tmp_path, monk
     with pytest.raises(IncompatibleCheckpoint, match="pool statuses"):
         screen_generation(_run(snap, tmp_path), g2, snap, pool, against={"pooled"})
     assert _run(snap, tmp_path).spent == 1  # nothing more was charged
+
+
+def test_screen_generation_preloads_pool_view_once_across_candidates(snap, tmp_path, monkeypatch):
+    pool = Pool(tmp_path / "pool")
+    pooled_ids = [add_member(pool, _series(_pnl(2.0 + 0.1 * i, 10 + i)), sharpe=2.0 + 0.1 * i, status="pooled")
+                  for i in range(4)]
+    sub_ids = [add_member(pool, _series(_pnl(2.5 + 0.1 * i, 50 + i)), sharpe=2.5 + 0.1 * i, status="submitted")
+               for i in range(3)]
+    unique_members = set(pooled_ids) | set(sub_ids)
+
+    pnl_calls = []
+    conn_calls = [0]
+    orig_pnl, orig_conn = Pool.pnl, Pool._conn
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+    monkeypatch.setattr(Pool, "_conn", lambda self, *a, **kw: conn_calls.__setitem__(0, conn_calls[0] + 1) or orig_conn(self, *a, **kw))
+
+    # PoolView.of reads each unique member once in 1 SQLite connection
+    view = PoolView.of(pool)
+    assert len(pnl_calls) == len(unique_members)
+    assert {pid for pid, _ in pnl_calls} == unique_members
+    assert conn_calls[0] == 1
+
+    # PoolView.inputs reads each unique member once in 1 SQLite connection
+    pnl_calls.clear()
+    conn_calls[0] = 0
+    a, s = view.inputs(pool)
+    assert set(a) == unique_members and set(s) == set(sub_ids)
+    assert len(pnl_calls) == len(unique_members)
+    assert conn_calls[0] == 1
+
+    # screen_generation (fresh run) reads each unique member once across all candidates
+    monkeypatch.setattr(SearchSnapshot, "simulate", _fake_simulate())
+    pnl_calls.clear()
+    conn_calls[0] = 0
+    g1 = _snap_gen(snap, limit=4)
+    out1 = screen_generation(_run(snap, tmp_path), g1, snap, pool)
+    assert len(out1.results) == 4
+    assert len(pnl_calls) == len(unique_members)
+    assert conn_calls[0] == 1
+
+    # screen_generation (resumed run) reads each unique member once across additional candidates
+    pnl_calls.clear()
+    conn_calls[0] = 0
+    g2 = _snap_gen(snap, limit=6)
+    out2 = screen_generation(_run(snap, tmp_path), g2, snap, pool)
+    assert len(out2.results) == 6
+    assert len(pnl_calls) == len(unique_members)
+    assert conn_calls[0] == 1
+
+    # evaluate rejects pool_inputs without pool/view
+    with pytest.raises(ValueError, match="preloaded pool inputs require both pool and view"):
+        evaluate(sim(pnl=P), subs(3.0), pool=pool, pool_inputs=(a, s), cfg=CFG)

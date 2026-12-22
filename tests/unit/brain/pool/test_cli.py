@@ -215,3 +215,26 @@ def test_calibration_alpha_pool_lifecycle_without_s3(tmp_path, monkeypatch, caps
     assert run(monkeypatch, "record", pid, "--status", "brain_checked", "--sharpe", "2") == 0
     entry = Pool(root / "pool").get(pid)
     assert entry.status == "brain_checked" and entry.feedback["sharpe"] == 2.0
+
+
+def test_cmd_today_preloads_submitted_pnls_once(tmp_path, monkeypatch, capsys):
+    pool = Pool(tmp_path)
+    pooled_ids = [_pooled(pool, f"p_{i}", 1.8 + 0.1 * i, i + 1) for i in range(5)]
+    sub_ids = [_pooled(pool, f"s_{i}", 2.0 + 0.1 * i, 50 + i) for i in range(3)]
+    for sid in sub_ids:
+        for st in ("handed_off", "brain_checked", "submitted"):
+            pool.set_status(sid, st)
+
+    pnl_calls = []
+    conn_calls = [0]
+    orig_pnl, orig_conn = Pool.pnl, Pool._conn
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+    monkeypatch.setattr(Pool, "_conn", lambda self, *a, **kw: conn_calls.__setitem__(0, conn_calls[0] + 1) or orig_conn(self, *a, **kw))
+
+    assert run(monkeypatch, "today", "--pool-root", str(tmp_path), "--n", "3") == 0
+    out = capsys.readouterr().out
+    assert len(out.strip().split("\n" + "-" * 60 + "\n")) == 3
+    assert len(pnl_calls) <= len(pooled_ids) + len(sub_ids)
+    assert len(set(pnl_calls)) == len(pnl_calls)
+    # 1 init + 2 members + 3 * (get + update) for handed_off
+    assert conn_calls[0] <= 10
