@@ -591,6 +591,38 @@ def test_group_backfill(benchmark_df, benchmark_group_mask, window):
     print(f"group_backfill: {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
 
 
+def test_dense_codes_float_linear_time(benchmark_group_mask):
+    """Regression test: _dense_codes stays linear-time on 1000x1000 float panels."""
+    from alphalab.dsl.operators.group import _dense_codes
+
+    float_group = benchmark_group_mask.drop(benchmark_group_mask.columns[0]).select(
+        pl.all().cast(pl.Float64)
+    )
+    threshold_ms = 60.0
+    elapsed_ms = benchmark_operator(_dense_codes, float_group)
+
+    assert elapsed_ms < threshold_ms, (
+        f"_dense_codes (float 1000x1000): {elapsed_ms:.1f}ms > {threshold_ms}ms threshold"
+    )
+    print(f"_dense_codes (float 1000x1000): {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
+
+
+def test_dense_codes_utf8_linear_time(benchmark_group_mask):
+    """Regression test: _dense_codes avoids object arrays on 1000x1000 UTF-8 panels."""
+    from alphalab.dsl.operators.group import _dense_codes
+
+    utf8_group = benchmark_group_mask.drop(benchmark_group_mask.columns[0]).select(
+        pl.all().cast(pl.Utf8)
+    )
+    threshold_ms = 150.0
+    elapsed_ms = benchmark_operator(_dense_codes, utf8_group)
+
+    assert elapsed_ms < threshold_ms, (
+        f"_dense_codes (utf8 1000x1000): {elapsed_ms:.1f}ms > {threshold_ms}ms threshold"
+    )
+    print(f"_dense_codes (utf8 1000x1000): {elapsed_ms:.1f}ms (threshold: {threshold_ms}ms)")
+
+
 # =============================================================================
 # TRANSFORMATIONAL OPERATORS (complex conditional logic)
 # =============================================================================
