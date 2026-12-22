@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 600">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 600" role="img" aria-labelledby="dsl-architecture-title dsl-architecture-desc">
+  <title id="dsl-architecture-title">AlphaLab API Architecture</title>
+  <desc id="dsl-architecture-desc">Layered architecture diagram showing how User Code calls AlphaLabClient (lookup, get, query, universe) or dsl.compute() in the Public API (alphalab.api) with 68 operators, flowing through Internal Modules (SecurityMaster, CalendarMaster, StorageBackend, parser._evaluate, SafeEvaluator), Core Classes (Alpha DataFrame wrapper), and the Data Layer ($LOCAL_STORAGE_PATH: meta/master/, meta/universe/, features/, raw/ticks/, raw/fundamental/) to produce a wide-format pl.DataFrame output.</desc>
   <defs>
     <marker id="arrow" markerWidth="6" markerHeight="5" refX="5" refY="2.5" orient="auto">
       <polygon points="0 0, 6 2.5, 0 5" fill="#666"/>

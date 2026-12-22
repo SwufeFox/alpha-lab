@@ -5,6 +5,9 @@
   --ink: #15283b;
   --muted: #4e6276;
   --rule: #d5dfe8;
+  --control-border: #6c7f93;
+  --control-border-hover: #52687e;
+  --chart-zero-line: #6c7f93;
   --editor: #203149;
   --editor-ink: #e6eef7;
   --editor-muted: #bdcddd;
@@ -95,7 +98,7 @@ button, select, input { font: inherit; }
 button, select, input:not([type="range"]) {
   min-height: 38px;
   color: var(--ink);
-  border: 1px solid #b8c8d7;
+  border: 1px solid var(--control-border);
   border-radius: 5px;
   background: var(--surface);
 }
@@ -108,7 +111,7 @@ button {
   cursor: pointer;
 }
 
-button:enabled:hover { border-color: #829bb3; background: #edf3f8; }
+button:enabled:hover { border-color: var(--control-border-hover); background: #edf3f8; }
 button.primary { border-color: var(--primary); color: #fff; background: var(--primary); }
 button.primary:enabled:hover { border-color: #064b83; background: #064b83; }
 button.danger { color: var(--danger); }
