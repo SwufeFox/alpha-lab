@@ -625,7 +625,13 @@ def parse_instance_tags_xml(instance_path: Path) -> Tuple[Set[str], Dict[str, Ta
     For traditional XBRL (.xml):
       Facts are element tags: <us-gaap:Assets ...>
     """
-    tree = etree.parse(str(instance_path))
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        load_dtd=False,
+        no_network=True,
+        huge_tree=False,
+    )
+    tree = etree.parse(str(instance_path), parser=parser)
     root = tree.getroot()
 
     tags_in_filing: Set[str] = set()
@@ -696,6 +702,8 @@ def parse_instance_tags_xml(instance_path: Path) -> Tuple[Set[str], Dict[str, Ta
     # ========================================================================
     # This handles .xml files where facts are actual element tags
     for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
         qn = etree.QName(el.tag)
         local = qn.localname
         uri = qn.namespace
