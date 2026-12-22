@@ -217,18 +217,41 @@ def _decay(a: np.ndarray, n: int) -> np.ndarray:
     return np.divide(num, den, out=np.full_like(a, np.nan), where=ok)
 
 
-def _neutralize(a: np.ndarray, groups: np.ndarray | None) -> np.ndarray:
+def _group_codes(
+    store: FeatureStore, group: str, delay: int, lo: date, hi: date, cols: list[str],
+) -> tuple[np.ndarray, int]:
+    """Encode the shifted neutralization group frame once into dense int32 codes (-1 for null) and group count."""
+
+    def encode() -> tuple[np.ndarray, int]:
+        raw = store.matrix(group, lo, hi, cols)
+        codes = np.full(raw.shape, -1, dtype=np.int32)
+        n_groups = 0
+        if delay < raw.shape[0]:
+            src = raw if delay == 0 else raw[:-delay]
+            valid = ~np.isnan(src)
+            if valid.any():
+                uniq, inv = np.unique(src[valid], return_inverse=True)
+                target = codes if delay == 0 else codes[delay:]
+                target[valid] = inv.astype(np.int32, copy=False)
+                n_groups = len(uniq)
+        codes.setflags(write=False)
+        return codes, n_groups
+
+    return store.derived(("group_codes", group, delay, lo, hi), encode)
+
+
+def _neutralize(a: np.ndarray, groups: tuple[np.ndarray, int] | None) -> np.ndarray:
     """Subtract the mean of the non-null values of each row, or of each (row, group) when ``groups`` is given."""
     ok = ~np.isnan(a)
     if groups is None:
         cnt = ok.sum(axis=1)
         mean = np.divide(np.where(ok, a, 0.0).sum(axis=1), cnt, out=np.full(len(a), np.nan), where=cnt > 0)
         return a - mean[:, None]
-    ok &= ~np.isnan(groups)
-    vals, codes = a[ok], groups[ok]
-    uniq = np.unique(codes)
-    key = np.nonzero(ok)[0] * len(uniq) + np.searchsorted(uniq, codes)  # (row, group) cell id
-    size = len(a) * len(uniq)
+    codes, n_groups = groups
+    ok &= codes >= 0
+    vals = a[ok]
+    key = np.repeat(np.arange(len(a), dtype=np.intp) * n_groups, ok.sum(axis=1)) + codes[ok]  # (row, group) cell id
+    size = len(a) * n_groups
     mean = np.bincount(key, weights=vals, minlength=size) / np.maximum(np.bincount(key, minlength=size), 1)
     out = np.full_like(a, np.nan)
     out[ok] = vals - mean[key]
@@ -395,7 +418,7 @@ def _position_targets(
             np.clip(a, -cap, cap, out=a)
     if neut != "NONE":
         group = GROUP_FIELDS.get(neut)
-        a = _neutralize(a, _matrix(_shift(store.load(group, lo, hi), delay), cols) if group else None)
+        a = _neutralize(a, _group_codes(store, group, delay, lo, hi, cols) if group else None)
     if stage == "after_neutralize":
         a = _decay(a, n)
     w = _scale(a, book)
@@ -416,6 +439,7 @@ def simulate(
     inspect_output: Callable[[str, pl.DataFrame, pl.DataFrame], None] | None = None,
     include_next_session: bool = True,
     keep_weights: bool = True,
+    signal_cache: dict[tuple, tuple[list[str], np.ndarray]] | None = None,
 ) -> SimResult:
     """Simulate ``expr`` (BRAIN FASTEXPR) under ``settings``; the steps are in the module docstring.
 
@@ -426,6 +450,8 @@ def simulate(
     Set ``read_until`` to cap preview and back-adjustment reads at that date. EndDate must be on or before it.
     With ``keep_weights=False`` the result keeps just dates in ``weights``. PnL, turnover and position
     counts remain available for sub-universe checks.
+    When ``signal_cache`` is supplied (and ``inspect_output`` is ``None``), evaluated signals are cached
+    read-only and reused across variants that share expression, universe, window, and signal-affecting settings.
     """
     conv = Conventions.load() if conv is None else conv
     if read_until is not None:
@@ -437,7 +463,20 @@ def simulate(
     universe = universe_override or settings.universe
 
     def weights(c: Conventions, lo: date, hi: date) -> tuple[list[str], np.ndarray]:
-        cols, signal = _signal(expr, settings, store, c, universe, lo, hi, inspect_output)
+        if signal_cache is not None and inspect_output is None:
+            key = (
+                expr, settings.delay, settings.pasteurization, universe, lo, hi,
+                c.price_adjustment, c.vwap_source, c.pasteurize_inputs, c.pasteurize_scope, c.universe_rule,
+            )
+            cached = signal_cache.get(key)
+            if cached is None:
+                cols, signal = _signal(expr, settings, store, c, universe, lo, hi, inspect_output)
+                signal.setflags(write=False)
+                signal_cache[key] = (cols, signal)
+            else:
+                cols, signal = cached
+        else:
+            cols, signal = _signal(expr, settings, store, c, universe, lo, hi, inspect_output)
         return cols, _position_targets(signal, settings, store, c, lo, hi, cols)
 
     sim = _simulate(settings, store, conv, include_next_session, weights, read_until=read_until)
