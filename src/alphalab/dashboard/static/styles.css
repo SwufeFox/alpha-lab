@@ -340,3 +340,23 @@ tbody tr:last-child > * { border-bottom: 0; }
 }
 .submission-status, .correlation-context { color: var(--muted); font-size: .86rem; }
 .correlation-context { margin-block-end: 6px; }
+
+[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+textarea.code[aria-invalid="true"] {
+  box-shadow: inset 0 0 0 2px #f28b96;
+}
+
+.live-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

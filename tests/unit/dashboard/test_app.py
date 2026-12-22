@@ -175,6 +175,15 @@ def test_static_and_origin_access(client):
     assert client.get("/api/alphas").headers["Cache-Control"] == "no-store"
 
 
+def test_dashboard_html_accessibility_semantics(client):
+    html = client.get("/").text
+    assert 'id="alpha-name" type="text" autocomplete="off" aria-required="true"' in html
+    assert 'id="error" class="notice live-hidden" role="alert"></p>' in html
+    assert 'id="submit-alpha" type="button" aria-describedby="submission-status" disabled' in html
+    assert 'id="submission-status" class="submission-status live-hidden" role="status" aria-live="polite"></span>' in html
+    assert 'id="stale-results" class="stale-results live-hidden" role="status" aria-live="polite"></p>' in html
+
+
 def test_validation_and_missing_data(client, tmp_path):
     response = client.post("/api/evaluate", json={**QUERY, "endDate": "2020-01-01"})
     assert response.status_code == 422

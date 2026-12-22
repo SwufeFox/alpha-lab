@@ -76,9 +76,59 @@ const alphaURL = alpha => `/api/alphas/${encodeURIComponent(alpha.id)}`;
 const versionName = version => `Version ${version.version}`;
 const allowDiscard = dirty => !dirty || window.confirm("Discard unsaved changes?");
 
-function showError(message = "") {
+const STALE_RESULTS_MESSAGE = "These results are from the previous run. Run again to apply your edits.";
+const invalidFields = new Set();
+const liveMessages = new WeakMap();
+
+function setErrorBanner(message = "") {
+  ui.error.classList.toggle("live-hidden", !message);
   ui.error.textContent = message;
-  ui.error.hidden = !message;
+}
+
+function setFieldError(field, message) {
+  clearAllFieldErrors();
+  if (field) {
+    field.setAttribute("aria-invalid", "true");
+    const ids = (field.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+    if (!ids.includes("error")) ids.push("error");
+    field.setAttribute("aria-describedby", ids.join(" "));
+    invalidFields.add(field);
+  }
+  setErrorBanner(message);
+  field?.focus();
+}
+
+function clearFieldError(field) {
+  if (!field) return;
+  if (field.hasAttribute("aria-invalid")) field.removeAttribute("aria-invalid");
+  const describedBy = field.getAttribute("aria-describedby");
+  if (describedBy) {
+    const ids = describedBy.split(/\s+/).filter(id => id && id !== "error");
+    if (ids.length) field.setAttribute("aria-describedby", ids.join(" "));
+    else field.removeAttribute("aria-describedby");
+  }
+  invalidFields.delete(field);
+}
+
+function clearAllFieldErrors() {
+  for (const field of [...invalidFields]) clearFieldError(field);
+}
+
+function setLiveStatus(element, text, visible = Boolean(text)) {
+  const nextText = visible ? text : "";
+  const previous = liveMessages.get(element) ?? element.textContent;
+  element.classList.toggle("live-hidden", !visible);
+  if (previous !== nextText) {
+    element.textContent = nextText;
+    liveMessages.set(element, nextText);
+  } else if (!liveMessages.has(element)) {
+    liveMessages.set(element, nextText);
+  }
+}
+
+function showError(message = "") {
+  clearAllFieldErrors();
+  setErrorBanner(message);
 }
 
 class RequestError extends Error {
@@ -113,6 +163,7 @@ async function perform(progress, operation) {
   const focused = document.activeElement;
   busy = true;
   ui.status.textContent = progress;
+  clearAllFieldErrors();
   showError();
   syncControls();
   try {
@@ -150,12 +201,16 @@ function syncControls() {
   ui["active-alpha"].textContent = ui["alpha-name"].value.trim() || "Untitled draft";
   ui["editor-state"].textContent = unsavedRun || unsavedDetails ? "Unsaved changes" :
     activeVersion ? versionName(activeVersion) : "Draft";
-  ui["stale-results"].hidden = !evaluatedRun || sameRun(evaluatedRun, readRun());
-  const submissionStatus = ui["submission-status"];
-  submissionStatus.hidden = !activeAlpha?.status;
-  if (activeVersion && !latestVersion) submissionStatus.textContent = "Select the latest version to submit.";
-  else if (unsavedRun) submissionStatus.textContent = "Save a version to submit your edits.";
-  else submissionStatus.textContent = activeAlpha?.status === "submitted" ? "Submitted locally" : "Draft";
+  const stale = Boolean(evaluatedRun && !sameRun(evaluatedRun, readRun()));
+  setLiveStatus(ui["stale-results"], STALE_RESULTS_MESSAGE, stale);
+  const submissionVisible = Boolean(activeAlpha?.status);
+  let submissionMessage = "";
+  if (submissionVisible) {
+    if (activeVersion && !latestVersion) submissionMessage = "Select the latest version to submit.";
+    else if (unsavedRun) submissionMessage = "Save a version to submit your edits.";
+    else submissionMessage = activeAlpha.status === "submitted" ? "Submitted locally" : "Draft";
+  }
+  setLiveStatus(ui["submission-status"], submissionMessage, submissionVisible);
 }
 
 function renderAlphaOptions() {
@@ -276,6 +331,7 @@ function selectVersion() {
     ui["version-select"].value = activeVersion?.id ?? "";
     return;
   }
+  clearAllFieldErrors();
   showError();
   useVersion(next);
   renderEvaluation(null);
@@ -293,25 +349,45 @@ function updateAlpha(saved) {
 
 function validateDetails() {
   if (readDetails().name) return true;
-  showError("Enter a name for this alpha.");
-  ui["alpha-name"].focus();
+  setFieldError(ui["alpha-name"], "Enter a name for this alpha.");
   return false;
 }
 
 function validateRun() {
   if (!ui.expression.value.trim()) {
-    showError("Enter an alpha expression.");
-    ui.expression.focus();
+    setFieldError(ui.expression, "Enter an alpha expression.");
+    return false;
+  }
+  if (!ui.universe.value) {
+    setFieldError(ui.universe, "Select a universe.");
     return false;
   }
   const start = ui["start-date"];
   const end = ui["end-date"];
-  for (const field of [ui.universe, start, end]) {
-    if (!field.reportValidity()) return false;
+  if (!start.value) {
+    setFieldError(start, "Enter a start date.");
+    return false;
+  }
+  if (!start.checkValidity()) {
+    const message = start.min && start.max ?
+      `Choose a start date between ${start.min} and ${start.max}.` :
+      start.validationMessage || "Enter a valid start date.";
+    setFieldError(start, message);
+    return false;
+  }
+  if (!end.value) {
+    setFieldError(end, "Enter an end date.");
+    return false;
+  }
+  if (!end.checkValidity()) {
+    const message = end.min && end.max ?
+      `Choose an end date between ${end.min} and ${end.max}.` :
+      end.validationMessage || "Enter a valid end date.";
+    setFieldError(end, message);
+    return false;
   }
   if (start.value > end.value) {
-    showError("The end date must be on or after the start date.");
-    end.focus();
+    setFieldError(end, "The end date must be on or after the start date.");
     return false;
   }
   return true;
@@ -625,16 +701,29 @@ function drawChart() {
 }
 
 ui.expression.addEventListener("input", () => {
+  clearFieldError(ui.expression);
   highlightExpression();
   syncControls();
 });
 ui.expression.addEventListener("scroll", scrollHighlight);
-ui["run-settings"].addEventListener("input", syncControls);
-ui.metadata.addEventListener("input", syncControls);
+ui["run-settings"].addEventListener("input", event => {
+  if (event.target instanceof HTMLElement) {
+    clearFieldError(event.target);
+    if (event.target === ui["start-date"] && ui["start-date"].value <= ui["end-date"].value) {
+      clearFieldError(ui["end-date"]);
+    }
+  }
+  syncControls();
+});
+ui.metadata.addEventListener("input", event => {
+  if (event.target instanceof HTMLElement) clearFieldError(event.target);
+  syncControls();
+});
 ui["alpha-select"].addEventListener("change", selectAlpha);
 ui["version-select"].addEventListener("change", selectVersion);
 ui["new-alpha"].addEventListener("click", () => {
   if (!allowDiscard(runDirty() || detailsDirty())) return;
+  clearAllFieldErrors();
   showError();
   resetDraft();
   ui.status.textContent = "Draft ready";
