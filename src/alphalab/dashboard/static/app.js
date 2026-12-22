@@ -478,6 +478,14 @@ function highlightExpression() {
   fragment.append(`${source.slice(offset)}\n`);
   ui.highlight.replaceChildren(fragment);
   scrollHighlight();
+  syncEditorOverlay();
+}
+
+function syncEditorOverlay() {
+  const wrap = ui.expression.parentElement;
+  if (!wrap) return;
+  const drifted = Boolean(ui.expression.value) && Math.abs(ui.highlight.scrollWidth - ui.expression.scrollWidth) > 2;
+  wrap.classList.toggle("plain-editor", drifted);
 }
 
 function scrollHighlight() {
@@ -752,4 +760,6 @@ document.addEventListener("keydown", event => {
   if (!event.repeat) evaluate();
 });
 new ResizeObserver(drawChart).observe(ui["pnl-chart"]);
+new ResizeObserver(syncEditorOverlay).observe(ui.expression);
+document.fonts?.ready.then(syncEditorOverlay);
 initialize();
