@@ -20,6 +20,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from functools import cached_property
@@ -58,9 +61,12 @@ DEFAULT_ENDPOINT = "https://fsn1.your-objectstorage.com"
 WRITE_PREFIX = "alphalab/"
 PINNED = ("alphalab/master/", "alphalab/universe/")
 DEFAULT_CACHE_GB = 20.0
+DEFAULT_MAX_WORKERS = 8
+MULTIPART_THRESHOLD = 8 * 1024 * 1024  # match boto3 TransferConfig default (8 MiB)
 _PENDING_ETAG = b"mirror publication in progress"
 _PENDING_COPY = _PENDING_ETAG + b"\nS3-backed"
 _LOCK_NAME = ".mirror.lock"
+_PUBLISH_LOCK_INIT = threading.Lock()
 MAX_LINK_SECONDS = 7 * 24 * 3600  # the longest a Signature Version 4 link may last
 
 
@@ -135,10 +141,11 @@ def _check_directory(path: Path, directory: int | None) -> None:
         raise OSError(f"mirror directory changed during publication: {path}")
 
 
-def _write_etag(path: Path, etag: bytes, *, directory: int | None = None) -> None:
+def _write_etag(path: Path, etag: bytes, *, directory: int | None = None, checked: bool = False) -> None:
     """Atomically replace the sidecar so readers see one complete tag or the pending marker."""
     _check_directory(path.parent, directory)
-    check_mirror_destinations(path)
+    if not checked:
+        check_mirror_destinations(path)
     if directory is not None:
         part = path.with_name(f"{uuid4().hex}.part")
         fd = os.open(part.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
@@ -236,6 +243,7 @@ class LakeClient:
         profile: str | None = None,
         endpoint: str | None = None,
         mirror_root: Path | None = None,
+        max_workers: int | None = None,
     ) -> None:
         self.bucket = bucket or os.getenv("ALPHALAB_S3_BUCKET") or DEFAULT_BUCKET
         self.profile = profile or os.getenv("ALPHALAB_S3_PROFILE") or DEFAULT_PROFILE
@@ -246,12 +254,48 @@ class LakeClient:
                 raise LakeNotConfigured("LOCAL_STORAGE_PATH environment variable required")
             mirror_root = Path(os.path.expanduser(base)) / "lake"
         self.mirror_root = Path(mirror_root)
+        if max_workers is None:
+            raw_workers = os.getenv("ALPHALAB_S3_MAX_WORKERS")
+            max_workers = int(raw_workers) if raw_workers else DEFAULT_MAX_WORKERS
+        self.max_workers = self._validate_max_workers(max_workers)
         self.mirrored: set[str] = set()  # prefixes mirrored by this process (``evict_mirrored``)
         self._signer: Any = None  # the client ``presign`` signs links with, made on first use
+        self._publish_lock = threading.Lock()
+
+    @staticmethod
+    def _validate_max_workers(value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"max_workers must be >= 1, got {value!r}")
+        return value
+
+    def _resolve_max_workers(self, max_workers: int | None = None) -> int:
+        if max_workers is not None:
+            return self._validate_max_workers(max_workers)
+        return self._validate_max_workers(getattr(self, "max_workers", DEFAULT_MAX_WORKERS))
+
+    def _get_publish_lock(self) -> threading.Lock:
+        lock = getattr(self, "_publish_lock", None)
+        if lock is None:
+            with _PUBLISH_LOCK_INIT:
+                lock = getattr(self, "_publish_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._publish_lock = lock
+        return lock
+
+    @contextmanager
+    def _publication_lock(self, *, checked: bool = False):
+        with self._get_publish_lock(), self._mirror_lock(checked=checked):
+            yield
 
     @cached_property
     def _s3(self):
-        return boto3.Session(profile_name=self.profile).client("s3", endpoint_url=self.endpoint)
+        pool_size = max(10, self._resolve_max_workers())
+        return boto3.Session(profile_name=self.profile).client(
+            "s3",
+            endpoint_url=self.endpoint,
+            config=Config(max_pool_connections=pool_size),
+        )
 
     @classmethod
     def from_env(cls) -> LakeClient:
@@ -276,9 +320,10 @@ class LakeClient:
             out += [c["Prefix"][len(prefix):].rstrip("/") for c in page.get("CommonPrefixes", [])]
         return out
 
-    def _mirror_lock(self) -> FileLock:
+    def _mirror_lock(self, *, checked: bool = False) -> FileLock:
         path = self.mirror_root / _LOCK_NAME
-        refuse_inside_git([self.mirror_root, path], "the lake mirror")
+        if not checked:
+            refuse_inside_git([self.mirror_root, path], "the lake mirror")
         return FileLock(path)
 
     def _entries(self, directory: Path, failed: dict[str, OSError]) -> list[os.DirEntry]:
@@ -543,7 +588,12 @@ class LakeClient:
                         raise LakeKeyCollision(f"S3 keys under {sub} and {twin} would share one mirror path: this "
                                                f"file system ignores letter case")
 
-    def mirror(self, prefix: str, suffixes: tuple[str, ...] = (".parquet", ".json")) -> Path:
+    def mirror(
+        self,
+        prefix: str,
+        suffixes: tuple[str, ...] = (".parquet", ".json"),
+        max_workers: int | None = None,
+    ) -> Path:
         """Bring the mirror of the ``suffixes`` objects under ``prefix`` (a folder, an object key or a partial key)
         up to date with S3: download what is missing or whose ETag or size differs, and drop the copies (ETag
         recorded) of objects S3 no longer holds. Local-only files (no ETag recorded) are kept. ``LakeKeyCollision``
@@ -552,6 +602,7 @@ class LakeClient:
         recorded in ``mirrored``, so ``evict_mirrored`` never deletes what it would have reached (another prefix's
         copies). A copy whose ETag sidecar is not text is downloaded again. Local I/O errors are reported by key in
         ``LakeMirrorIncomplete`` after the remaining keys have been handled."""
+        workers = self._resolve_max_workers(max_workers)
         location = self.mirror_root / self._relative_key_path(prefix)
         refuse_inside_git([self.mirror_root, location, self.mirror_root / _LOCK_NAME], "the lake mirror")
         listed = self.list_keys(prefix)
@@ -596,11 +647,39 @@ class LakeClient:
                     failed[info.key] = e
                     continue
                 downloads.append((info, dest))
-        for info, dest in downloads:
-            try:
-                self._download_listed(info, dest)
-            except OSError as e:
-                failed[info.key] = e
+        staging_root = self.mirror_root.resolve()
+        refuse_inside_git([staging_root], "the lake mirror")
+        prev_checked = getattr(self, "_checked_root", None)
+        self._checked_root = staging_root
+        try:
+            if len(downloads) <= 1 or workers == 1:
+                for info, dest in downloads:
+                    try:
+                        self._download_listed(info, dest)
+                    except OSError as e:
+                        failed[info.key] = e
+            else:
+                with ThreadPoolExecutor(max_workers=min(workers, len(downloads))) as pool:
+                    futures = {
+                        pool.submit(self._download_listed, info, dest): info.key
+                        for info, dest in downloads
+                    }
+                    first_fatal: BaseException | None = None
+                    for future in as_completed(futures):
+                        key = futures[future]
+                        try:
+                            future.result()
+                        except OSError as e:
+                            failed[key] = e
+                        except BaseException as e:
+                            if first_fatal is None:
+                                first_fatal = e
+                                for pending in futures:
+                                    pending.cancel()
+                    if first_fatal is not None:
+                        raise first_fatal
+        finally:
+            self._checked_root = prev_checked
         try:
             result = self.local_path(prefix)
         except ValueError as e:
@@ -624,7 +703,8 @@ class LakeClient:
             with closing(obj["Body"]) as body:
                 self._download_path(info.key)
                 staging = self.mirror_root.resolve()
-                refuse_inside_git([staging], "the lake mirror")
+                if staging != getattr(self, "_checked_root", None):
+                    refuse_inside_git([staging], "the lake mirror")
                 # Keep the temporary file independent of any rename of the destination directory.
                 with NamedTemporaryFile(dir=staging, suffix=".part", delete=False) as out:
                     part = Path(out.name)
@@ -635,17 +715,24 @@ class LakeClient:
                 part.unlink(missing_ok=True)
 
     def _publish_download(self, part: Path, dest: Path, etag: str) -> None:
-        # Downloads can run in parallel. Serialize publication across clients sharing this mirror.
-        with self._mirror_lock():
+        # Downloads can run in parallel. Serialize publication across threads and processes sharing this mirror.
+        root_checked = part.parent == getattr(self, "_checked_root", None)
+        with self._publication_lock(checked=root_checked):
             if part.parent != self.mirror_root.resolve():
                 raise OSError("mirror root changed before publication")
             key = dest.relative_to(self.mirror_root).as_posix()
             self._download_path(key)
             self._check_case([key])
             dest = part.parent / self._relative_key_path(key)
-            check_mirror_destinations(dest)
+            if not root_checked or _sidecar(dest).is_symlink():
+                check_mirror_destinations(dest)
             with _publication_directories(part.parent, dest.parent) as (source_dir, target_dir):
-                self._download_path(key)
+                if target_dir is None:
+                    self._download_path(key)
+                else:
+                    with suppress(FileNotFoundError):
+                        if S_ISLNK(os.lstat(dest.name, dir_fd=target_dir).st_mode):
+                            raise OSError(f"mirror destination uses a symlink or junction: {dest}")
                 previous = _read_etag(dest, directory=target_dir)
                 name = dest if target_dir is None else dest.name
                 had_local_data = previous == _PENDING_ETAG
@@ -654,21 +741,21 @@ class LakeClient:
                         held = os.stat(name, dir_fd=target_dir, follow_symlinks=False)
                         had_local_data = S_ISREG(held.st_mode)
                 pending = _PENDING_ETAG if had_local_data else _PENDING_COPY
-                _write_etag(dest, pending, directory=target_dir)
+                _write_etag(dest, pending, directory=target_dir, checked=True)
                 try:
                     _check_directory(dest.parent, target_dir)
                     _replace_file(part, dest, source_dir=source_dir, target_dir=target_dir)
                 except OSError:
                     _check_directory(dest.parent, target_dir)
                     if previous is not None:
-                        _write_etag(dest, previous, directory=target_dir)
+                        _write_etag(dest, previous, directory=target_dir, checked=True)
                     elif target_dir is None:
                         clear_etag(dest)
                     else:
                         with suppress(FileNotFoundError):
                             os.unlink(_sidecar(dest).name, dir_fd=target_dir)
                     raise
-                _write_etag(dest, f"{etag}\n{uuid4().hex}".encode(), directory=target_dir)
+                _write_etag(dest, f"{etag}\n{uuid4().hex}".encode(), directory=target_dir, checked=True)
                 _check_directory(dest.parent, target_dir)
 
     @staticmethod
@@ -680,23 +767,92 @@ class LakeClient:
         ):
             raise LakeWriteError(f"writes allowed only under {WRITE_PREFIX!r}, got {key!r}")
 
-    def _record_etag(self, key: str) -> None:
-        """Write the uploaded object's ETag (head_object) to the mirror file's sidecar."""
+    @staticmethod
+    def _response_etag(response: Any) -> str | None:
+        if isinstance(response, dict):
+            raw = response.get("ETag")
+            if isinstance(raw, str):
+                etag = raw.strip('"').strip()
+                if etag:
+                    return etag
+        return None
+
+    def _record_etag(self, key: str, etag: str | None = None, *, checked: bool = False) -> None:
+        """Atomically write the uploaded object's ETag to the mirror file's sidecar."""
         path = self.local_path(key)
-        check_mirror_destinations(path)
-        etag = self._s3.head_object(Bucket=self.bucket, Key=key)["ETag"].strip('"')
-        _sidecar(path).write_text(etag)
+        if not checked:
+            check_mirror_destinations(path)
+        if etag is None:
+            etag = self._s3.head_object(Bucket=self.bucket, Key=key)["ETag"].strip('"')
+        with self._publication_lock(checked=checked):
+            _write_etag(path, etag.encode(), checked=True)
+
+    def _put_file_validated(self, local_path: Path, key: str, *, mirror: bool, checked: bool = False) -> None:
+        size = local_path.stat().st_size
+        etag: str | None = None
+        if size < MULTIPART_THRESHOLD:
+            with local_path.open("rb") as body:
+                response = self._s3.put_object(Bucket=self.bucket, Key=key, Body=body)
+            etag = self._response_etag(response)
+        else:
+            self._s3.upload_file(str(local_path), self.bucket, key)
+        if mirror:
+            self._record_etag(key, etag=etag, checked=checked)
 
     def put_file(self, local: Path, key: str) -> None:
         """Upload ``local`` to ``key``. When ``local`` is the mirror path of ``key``, record the new ETag in its
         sidecar, so the next ``mirror`` does not download the file back."""
         self._check_writable(key)
-        mirror = Path(local).resolve() == self.local_path(key).resolve()
+        local_path = Path(local)
+        mirror = local_path.resolve() == self.local_path(key).resolve()
         if mirror:
             check_mirror_destinations(self.mirror_root / key)
-        self._s3.upload_file(str(local), self.bucket, key)
-        if mirror:
-            self._record_etag(key)
+            refuse_inside_git([self.mirror_root, self.mirror_root / _LOCK_NAME], "the lake mirror")
+        self._put_file_validated(local_path, key, mirror=mirror, checked=mirror)
+
+    def put_files(
+        self,
+        items: Iterable[tuple[Path | str, str]],
+        max_workers: int | None = None,
+    ) -> None:
+        """Upload ``(local_path, key)`` pairs concurrently, validating every key before transferring."""
+        workers = self._resolve_max_workers(max_workers)
+        pairs = [(Path(local), key) for local, key in items]
+        if not pairs:
+            return
+        validated: list[tuple[Path, str, bool]] = []
+        any_mirror = False
+        for local_path, key in pairs:
+            self._check_writable(key)
+            mirror_path = self.local_path(key)
+            mirror = local_path.resolve() == mirror_path.resolve()
+            if mirror:
+                check_mirror_destinations(self.mirror_root / key)
+                any_mirror = True
+            validated.append((local_path, key, mirror))
+        if any_mirror:
+            refuse_inside_git([self.mirror_root, self.mirror_root / _LOCK_NAME], "the lake mirror")
+        _ = self._s3
+        if len(validated) == 1 or workers == 1:
+            for local_path, key, mirror in validated:
+                self._put_file_validated(local_path, key, mirror=mirror, checked=mirror)
+            return
+        with ThreadPoolExecutor(max_workers=min(workers, len(validated))) as pool:
+            futures = {
+                pool.submit(self._put_file_validated, local_path, key, mirror=mirror, checked=mirror): key
+                for local_path, key, mirror in validated
+            }
+            first_error: BaseException | None = None
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+                        for pending in futures:
+                            pending.cancel()
+            if first_error is not None:
+                raise first_error
 
     def presign(self, key: str, seconds: int, content_type: str | None = None) -> str:
         """A signed link (S3 Signature Version 4) that opens the object ``key`` under ``alphalab/`` with a plain GET
@@ -724,10 +880,12 @@ class LakeClient:
         mirror = self.local_path(key)
         if mirror.is_file():
             check_mirror_destinations(mirror)
-        self._s3.put_object(Bucket=self.bucket, Key=key, Body=data)
+        response = self._s3.put_object(Bucket=self.bucket, Key=key, Body=data)
+        etag = self._response_etag(response)
         if not mirror.is_file():
             return
         if mirror.read_bytes() == data:
-            self._record_etag(key)
+            self._record_etag(key, etag=etag)
         else:
-            clear_etag(mirror)
+            with self._publication_lock():
+                clear_etag(mirror)

@@ -280,6 +280,7 @@ def build_features_fnd2(client: LakeClient, years: range = DEFAULT_YEARS, fields
             del facts
             meta = {**meta0, "rule": {"family": "xbrl_companyfacts", "freq": recipe.freq, "tags": list(recipe.tags),
                                       "recipe": "see alphalab.build.features_fnd2"}}
+            uploads: list[tuple[Path, str]] = []
             for year in years:
                 days = [d for d in sessions if d.year == year]
                 if not days:
@@ -295,7 +296,8 @@ def build_features_fnd2(client: LakeClient, years: range = DEFAULT_YEARS, fields
                 write_wide(long, field, out_root, meta=meta)
                 for suffix in ("parquet", "meta.json"):
                     path = out_root / field / f"year={year}.{suffix}"
-                    client.put_file(path, f"{UPLOAD_PREFIX}{field}/{path.name}")
+                    uploads.append((path, f"{UPLOAD_PREFIX}{field}/{path.name}"))
                 written[field] = None
+            client.put_files(uploads)
             log.info("%s: built (%d so far)", field, len(written))
     return [f for f in want if f in written]

@@ -33,6 +33,10 @@ class LocalLake:
         assert path.is_file()
         self.uploaded.append(key)
 
+    def put_files(self, items, max_workers=None):
+        for path, key in items:
+            self.put_file(path, key)
+
 
 def sessions(start: dt.date, count: int) -> list[dt.date]:
     dates = []

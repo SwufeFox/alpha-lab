@@ -338,3 +338,49 @@ def test_wide_rewrite_invalidates_both_etags_before_parquet_write(tmp_path, monk
     data = pl.DataFrame({"date": [D(2020, 1, 2)], "sec_id": [1], "close": [10.0]})
     with pytest.raises(OSError, match="interrupted parquet write"):
         f.write_wide(data, "close", tmp_path)
+
+
+def test_build_features_pv1_uploads_via_put_files_with_valid_etags(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from unittest.mock import MagicMock
+
+    from alphalab.lake.client import LakeClient, mirror_etag
+
+    s3 = MagicMock()
+    uploaded: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        data = Body.read() if hasattr(Body, "read") else Body
+        etag = hashlib.md5(data).hexdigest()
+        with lock:
+            uploaded[Key] = data
+        return {"ETag": f'"{etag}"'}
+
+    s3.put_object.side_effect = put_object
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    panel_path = client.local_path(f"{f.PANEL_PREFIX}year=2020.parquet")
+    panel_path.parent.mkdir(parents=True, exist_ok=True)
+    make_panel({1: {}, 2: {}}).collect().write_parquet(panel_path)
+    cls_path = client.local_path(f.CLASSIFICATION_KEY)
+    cls_path.parent.mkdir(parents=True, exist_ok=True)
+    CLS.write_parquet(cls_path)
+
+    names = f.build_features_pv1(client, years=range(2020, 2021), fields={"close", "volume"})
+    assert set(names) == {"close", "volume"}
+    expected_keys = {
+        f"{f.UPLOAD_PREFIX}{fld}/year=2020.{suf}"
+        for fld in ("close", "volume")
+        for suf in ("parquet", "meta.json")
+    }
+    assert set(uploaded) == expected_keys
+    s3.head_object.assert_not_called()
+    for key, payload in uploaded.items():
+        local = client.local_path(key)
+        assert local.read_bytes() == payload
+        assert mirror_etag(local) == hashlib.md5(payload).hexdigest()
+

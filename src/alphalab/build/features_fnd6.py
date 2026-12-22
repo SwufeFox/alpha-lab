@@ -362,11 +362,13 @@ def build_features_fnd6(client: LakeClient, years: range = DEFAULT_YEARS, fields
         cap_path = client.local_path(f"{CAP_PREFIX}year={year}.parquet")
         cap = pl.read_parquet(cap_path) if cap_path.exists() else None
         built = build_fnd6(pit, specs, calendar, cap, out_root, range(year, year + 1))
+        uploads = []
         for field in built:
             names[field] = None
             for suffix in ("parquet", "meta.json"):
                 path = out_root / field / f"year={year}.{suffix}"
                 if path.exists():
-                    client.put_file(path, f"{UPLOAD_PREFIX}{field}/{path.name}")
+                    uploads.append((path, f"{UPLOAD_PREFIX}{field}/{path.name}"))
+        client.put_files(uploads)
         del cap
     return list(names)
