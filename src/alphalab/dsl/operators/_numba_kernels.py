@@ -1108,22 +1108,29 @@ def group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
             group_slice_vals = group_vals[start:end]
             group_slice_cols = group_cols[start:end]
 
-            # Simple insertion sort (fast for small groups, numba-friendly)
-            for k in range(1, count):
-                key_val = group_slice_vals[k]
-                key_col = group_slice_cols[k]
-                m = k - 1
-                while m >= 0 and group_slice_vals[m] > key_val:
-                    group_slice_vals[m + 1] = group_slice_vals[m]
-                    group_slice_cols[m + 1] = group_slice_cols[m]
-                    m -= 1
-                group_slice_vals[m + 1] = key_val
-                group_slice_cols[m + 1] = key_col
+            if count <= 32:
+                # In-place insertion sort avoids heap allocation for small groups
+                for k in range(1, count):
+                    key_val = group_slice_vals[k]
+                    key_col = group_slice_cols[k]
+                    m = k - 1
+                    while m >= 0 and group_slice_vals[m] > key_val:
+                        group_slice_vals[m + 1] = group_slice_vals[m]
+                        group_slice_cols[m + 1] = group_slice_cols[m]
+                        m -= 1
+                    group_slice_vals[m + 1] = key_val
+                    group_slice_cols[m + 1] = key_col
 
-            # Assign ranks based on sorted order
-            for k in range(count):
-                col = group_slice_cols[k]
-                result[i, col] = k / (count - 1)
+                # Assign ranks based on sorted order
+                for k in range(count):
+                    col = group_slice_cols[k]
+                    result[i, col] = k / (count - 1)
+            else:
+                # Stable mergesort preserves left-to-right column order on ties
+                order = np.argsort(group_slice_vals, kind="mergesort")
+                for k in range(count):
+                    col = group_slice_cols[order[k]]
+                    result[i, col] = k / (count - 1)
 
         # Handle NaN/invalid
         for j in range(n_cols):
