@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -28,7 +29,7 @@ from alphalab.sim.calibration_evidence import CalibrationEvidenceError, require_
 from alphalab.sim.engine import simulate
 from alphalab.sim.metrics import metrics, yearly
 from alphalab.sim.settings import Conventions, SimSettings
-from alphalab.sim.store import FeatureStore
+from alphalab.sim.store import FeatureStore, UnreadableInput
 from tests.unit.sim.calib_expressions import CALIB_EXPRESSIONS
 from tests.unit.sim.conftest import put_field, put_matrix, put_universe, write_calendar
 
@@ -371,10 +372,14 @@ def test_missing_fields_do_not_hide_invalid_settings_or_feature_errors(synth):
     with pytest.raises(NotImplementedError, match="nanHandling"):
         calibrate._fit(replace(alpha, settings=replace(alpha.settings, nanHandling="ON")), CONV, FeatureStore(root))
 
-    sig = next((root / "features" / "sig").glob("*.parquet"))
-    sig.write_bytes(b"corrupt")
-    with pytest.raises(pl.exceptions.ComputeError):
-        calibrate._fit(alpha, CONV, FeatureStore(root))
+    sig_files = sorted((root / "features" / "sig").glob("*.parquet"))
+    assert sig_files
+    # Corrupt latest year first (caught by store.load), then earliest year (caught by store.kind).
+    for sig in reversed(sig_files):
+        sig.write_bytes(b"corrupt")
+        with pytest.raises(UnreadableInput, match=re.escape(sig.relative_to(root).as_posix())) as exc_info:
+            calibrate._fit(alpha, CONV, FeatureStore(root))
+        assert isinstance(exc_info.value.__cause__, pl.exceptions.ComputeError)
 
 
 def test_operator_runtime_error_is_not_reported_as_missing_data(synth):
