@@ -14,6 +14,8 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from alphalab.dsl.operators import _numba_kernels as kernels
+
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
@@ -465,20 +467,6 @@ def to_nan(x: pl.DataFrame, value: float = 0.0, reverse: bool = False) -> pl.Dat
     return x.select(x.columns[0], transformed)
 
 
-def _densify_row(row: np.ndarray) -> np.ndarray:
-    """Densify a single row: remap values to consecutive integers 0..n-1."""
-    valid_mask = ~np.isnan(row)
-    result = np.full_like(row, np.nan)
-
-    if not np.any(valid_mask):
-        return result
-
-    # np.unique returns sorted unique values and inverse indices
-    _, inverse = np.unique(row[valid_mask], return_inverse=True)
-    result[valid_mask] = inverse.astype(np.float64)
-    return result
-
-
 def densify(x: pl.DataFrame) -> pl.DataFrame:
     """Remap unique values to consecutive integers 0..n-1 per row.
 
@@ -491,20 +479,16 @@ def densify(x: pl.DataFrame) -> pl.DataFrame:
     Returns:
         Wide DataFrame with values remapped to 0..n-1 per row
     """
-    from concurrent.futures import ThreadPoolExecutor
+    date_col, *columns = x.columns
+    if not columns:
+        return x.select(date_col)
+    if x.height == 0:
+        return pl.DataFrame(
+            {date_col: x[date_col], **{col: pl.Series([], dtype=pl.Float64) for col in columns}}
+        )
 
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    # Extract as numpy for fast row-wise processing
-    values = x.select(value_cols).to_numpy().astype(np.float64)
-
-    # Process rows in parallel
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        results = list(executor.map(_densify_row, values))
-    result = np.array(results)
-
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: result[:, j] for j, col in enumerate(value_cols)}
-    })
+    values = np.ascontiguousarray(
+        x.select(columns).to_numpy(order="c").astype(np.float64, copy=False)
+    )
+    result = kernels.densify_rows(values)
+    return pl.DataFrame(result, schema=columns, orient="row").insert_column(0, x[date_col])

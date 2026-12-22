@@ -315,28 +315,24 @@ def days_from_last_change(x: pl.DataFrame) -> pl.DataFrame:
     Polars null (None) is treated as a distinct value - None == None is "same".
     Polars NaN is treated as always different - NaN != NaN.
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import days_since_change_with_null
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    value_df = x.select(value_cols)
-    values = value_df.to_numpy().astype(np.float64)
-    null_mask = value_df.select(pl.col(c).is_null() for c in value_cols).to_numpy()
-
-    def process_col(idx: int) -> tuple[str, np.ndarray]:
-        return (
-            value_cols[idx],
-            days_since_change_with_null(values[:, idx], null_mask[:, idx]),
+    date_col, *columns = x.columns
+    if not columns:
+        return x.select(date_col)
+    if x.height == 0:
+        return pl.DataFrame(
+            {date_col: x[date_col], **{col: pl.Series([], dtype=pl.Int64) for col in columns}}
         )
 
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, range(len(value_cols))))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    value_df = x.select(columns)
+    values = np.ascontiguousarray(
+        value_df.to_numpy(order="fortran").astype(np.float64, copy=False).T
+    )
+    null_mask = np.ascontiguousarray(
+        value_df.select(pl.all().is_null()).to_numpy(order="fortran").T,
+        dtype=np.bool_,
+    )
+    result = kernels.days_since_change_columns(values, null_mask)
+    return pl.DataFrame(result.T, schema=columns, orient="row").insert_column(0, x[date_col])
 
 
 # Phase 4: Stateful Ops
@@ -348,28 +344,23 @@ def hump(x: pl.DataFrame, hump_factor: float = 0.01) -> pl.DataFrame:
     For each row, limits the change from previous output value to
     hump_factor * sum(abs(row_values)).
     """
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
+    date_col, *columns = x.columns
+    if not columns:
+        return x.select(date_col)
+    if x.height == 0:
+        return pl.DataFrame(
+            {date_col: x[date_col], **{col: pl.Series([], dtype=pl.Float64) for col in columns}}
+        )
 
-    from alphalab.dsl.operators._numba_kernels import hump_column
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    # Extract all values as numpy array (n_rows x n_cols)
-    values = x.select(value_cols).to_numpy().astype(np.float64)
-
-    # Compute row limits: hump_factor * sum(abs(values)) per row
-    row_abs_sum = np.nansum(np.abs(values), axis=1)
-    row_limits = hump_factor * row_abs_sum
-
-    def process_col(idx: int) -> tuple[str, np.ndarray]:
-        return (value_cols[idx], hump_column(values[:, idx], row_limits))
-
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, range(len(value_cols))))
-
-    return pl.DataFrame({date_col: x[date_col], **col_results})
+    values = np.ascontiguousarray(
+        x.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
+    )
+    row_limits = np.ascontiguousarray(
+        hump_factor * np.nansum(np.abs(values), axis=0),
+        dtype=np.float64,
+    )
+    result = kernels.hump_columns(values, row_limits)
+    return pl.DataFrame(result.T, schema=columns, orient="row").insert_column(0, x[date_col])
 
 
 def ts_decay_linear(x: pl.DataFrame, d: int, dense: bool = False) -> pl.DataFrame:
