@@ -54,6 +54,7 @@ key, so the order never depends on the order of the inputs.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 from collections import Counter
@@ -62,6 +63,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date
 from typing import Any
 
+import numpy as np
 import polars as pl
 
 from alphalab.brain.checks import CheckLine, CorrResult, is_ladder, load_config, run_checks
@@ -386,9 +388,24 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
                         config_key(cfg))
 
 
+_REAL_SNAPSHOT_SIMULATE = SearchSnapshot.simulate
+
+
+def _accepts_signal_cache(snapshot: Any) -> bool:
+    """Whether ``snapshot.simulate`` accepts ``signal_cache`` (real ``SearchSnapshot`` or explicit parameter)."""
+    target = getattr(snapshot, "_snapshot", snapshot)
+    if getattr(type(target), "simulate", None) is _REAL_SNAPSHOT_SIMULATE:
+        return True
+    try:
+        return "signal_cache" in inspect.signature(target.simulate).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = None, *, view: PoolView | None = None,
            cfg: Mapping[str, Any] | None = None,
            pool_inputs: tuple[Others, Others] | None = None,
+           signal_cache: dict[tuple, tuple[list[str], np.ndarray]] | None = None,
            _corr_index: PoolCorrIndex | None = None) -> ScreenResult:
     """Simulate ``candidate`` on the selection window of ``snapshot`` (search universe and sub-universes) and screen
     it (``evaluate``). Settings outside the selection window, or a snapshot whose selection window is not
@@ -400,9 +417,10 @@ def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = N
         raise ValueError(f"candidate {candidate.hypothesis_id}/{candidate.attempt}/{candidate.variant} runs {start} -> "
                          f"{end}: screening reads only the selection window ({SELECTION_START} -> {SELECTION_END})")
     cfg = load_config() if cfg is None else cfg
-    result = snapshot.simulate(candidate.expression, s)
+    cache_kw = {"signal_cache": signal_cache} if signal_cache is not None and _accepts_signal_cache(snapshot) else {}
+    result = snapshot.simulate(candidate.expression, s, **cache_kw)
     # the sub-universe runs are read for their PnL, turnover and counts only: no weights frame is built for them
-    sub = {u: snapshot.simulate(candidate.expression, s, universe_override=u, keep_weights=False)
+    sub = {u: snapshot.simulate(candidate.expression, s, universe_override=u, keep_weights=False, **cache_kw)
            for u in cfg["sub_universes"]}
     return evaluate(result, sub, pool=pool, view=view, cfg=cfg, pool_inputs=pool_inputs, _corr_index=_corr_index)
 
@@ -489,21 +507,28 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
         corr_index = PoolCorrIndex({**against_inputs, **submitted_inputs})
     results: dict[str, ScreenResult] = {}
     failed: dict[str, str] = {}
-    for c in generation.candidates:
-        if trial_key(c.expression, c.settings, run_snap) != c.trial_key:  # checked before anything is charged
-            raise IncompatibleCheckpoint(f"candidate {c.variant} of hypothesis {c.hypothesis_id} (attempt "
-                                         f"{c.attempt}) does not match its trial key in run {run_id}")
-        try:
-            t = state.run_trial(c.hypothesis_id, c.expression, c.settings,
-                                lambda c=c: screen(c, snapshot, pool, view=view, cfg=cfg,
-                                                   pool_inputs=pool_inputs, _corr_index=corr_index).to_dict())
-        except (BudgetExhausted, RunClosed) as e:
-            return Screening(results, failed, str(e))
-        if t.status == "failed":
-            failed[t.key] = t.error or ""
-        else:
-            results[t.key] = ScreenResult.from_dict(t.result)
-    return Screening(results, failed, "")
+    signal_cache: dict[tuple, tuple[list[str], np.ndarray]] = {}
+    try:
+        for c in generation.candidates:
+            if trial_key(c.expression, c.settings, run_snap) != c.trial_key:  # checked before anything is charged
+                raise IncompatibleCheckpoint(f"candidate {c.variant} of hypothesis {c.hypothesis_id} (attempt "
+                                             f"{c.attempt}) does not match its trial key in run {run_id}")
+            try:
+                t = state.run_trial(
+                    c.hypothesis_id, c.expression, c.settings,
+                    lambda c=c: screen(c, snapshot, pool, view=view, cfg=cfg,
+                                       pool_inputs=pool_inputs, signal_cache=signal_cache,
+                                       _corr_index=corr_index).to_dict(),
+                )
+            except (BudgetExhausted, RunClosed) as e:
+                return Screening(results, failed, str(e))
+            if t.status == "failed":
+                failed[t.key] = t.error or ""
+            else:
+                results[t.key] = ScreenResult.from_dict(t.result)
+        return Screening(results, failed, "")
+    finally:
+        signal_cache.clear()
 
 
 # -- ranking ---------------------------------------------------------------------------------------------------------
