@@ -53,16 +53,19 @@ class UploadApp:
         # Data fetchers
         self.alpaca_ticks = Ticks()
 
+        self.sec_rate_limiter = RateLimiter(max_rate=9.5)
+
         # SecurityMaster: auto-install from source if not exists
         self._ensure_security_master(local_path)
-        self.security_master = SecurityMaster()
+        self.security_master = SecurityMaster(
+            sec_rate_limiter=self.sec_rate_limiter
+        )
 
         # Universe and CIK resolution
         self.universe_manager = UniverseManager(
             security_master=self.security_master
         )
 
-        self.sec_rate_limiter = RateLimiter(max_rate=9.5)
         self.cik_resolver = CIKResolver(
             security_master=self.security_master,
             logger=self.logger
