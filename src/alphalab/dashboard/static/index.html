@@ -32,7 +32,7 @@
 
   <main class="page-width">
     <noscript><p class="notice">Enable JavaScript to use the AlphaLab dashboard.</p></noscript>
-    <p id="error" class="notice" role="alert" hidden></p>
+    <p id="error" class="notice live-hidden" role="alert"></p>
     <button id="retry" class="retry" type="button" hidden>Retry loading workspace</button>
 
     <div class="workspace">
@@ -70,7 +70,7 @@
           </div>
           <fieldset id="metadata" class="metadata-grid" disabled>
             <legend class="sr-only">Alpha details</legend>
-            <label class="field">Name <input id="alpha-name" type="text" autocomplete="off"></label>
+            <label class="field">Name <input id="alpha-name" type="text" autocomplete="off" aria-required="true"></label>
             <label class="field">Category <input id="category" type="text" autocomplete="off"></label>
             <label class="field full-width">Tags <input id="tags" type="text" autocomplete="off" placeholder="Separate tags with commas"></label>
           </fieldset>
@@ -87,8 +87,8 @@
               <time id="version-date" hidden></time>
             </div>
             <div class="detail-actions">
-              <button id="submit-alpha" type="button" disabled>Submit locally</button>
-              <span id="submission-status" class="submission-status" hidden></span>
+              <button id="submit-alpha" type="button" aria-describedby="submission-status" disabled>Submit locally</button>
+              <span id="submission-status" class="submission-status live-hidden" role="status" aria-live="polite"></span>
             </div>
           </div>
         </section>
@@ -114,7 +114,7 @@
       </div>
 
       <section class="results-column" aria-label="Backtest results">
-        <p id="stale-results" class="stale-results" hidden>These results are from the previous run. Run again to apply your edits.</p>
+        <p id="stale-results" class="stale-results live-hidden" role="status" aria-live="polite"></p>
         <figure class="pnl-panel" aria-labelledby="pnl-title" aria-describedby="pnl-summary pnl-total">
           <figcaption class="pnl-heading">
             <div>

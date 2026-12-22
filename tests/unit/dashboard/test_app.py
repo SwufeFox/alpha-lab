@@ -162,7 +162,8 @@ def test_migrates_legacy_journal_in_place(storage):
 
 
 def test_static_and_origin_access(client):
-    assert client.get("/").status_code == 200
+    html = client.get("/")
+    assert html.status_code == 200
     assert client.get("/app.js").headers["Content-Type"].startswith("text/javascript")
     assert client.get("/styles.css").headers["Content-Type"].startswith("text/css")
     assert client.get("/api/alphas", headers={"Host": "external.example"}).status_code == 400
@@ -170,6 +171,15 @@ def test_static_and_origin_access(client):
     assert client.post("/api/alphas", headers={"Origin": "http://127.0.0.1:9999"}, json={"name": "cross"}).status_code == 403
     assert client.post("/api/alphas", headers={"Origin": ORIGIN}, json={"name": "Local"}).status_code == 201
     assert client.get("/api/alphas").headers["Cache-Control"] == "no-store"
+
+
+def test_dashboard_html_accessibility_semantics(client):
+    html = client.get("/").text
+    assert 'id="alpha-name" type="text" autocomplete="off" aria-required="true"' in html
+    assert 'id="error" class="notice live-hidden" role="alert"></p>' in html
+    assert 'id="submit-alpha" type="button" aria-describedby="submission-status" disabled' in html
+    assert 'id="submission-status" class="submission-status live-hidden" role="status" aria-live="polite"></span>' in html
+    assert 'id="stale-results" class="stale-results live-hidden" role="status" aria-live="polite"></p>' in html
 
 
 def test_validation_and_missing_data(client, tmp_path):
