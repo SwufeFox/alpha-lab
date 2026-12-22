@@ -440,7 +440,8 @@ def test_lean_multi_universe_four_field_screen_has_zero_evictions_and_repeat_rea
     assert cold_masks == 12  # 4 fields x 3 universes
     assert store._frames.evictions == 0
     assert len(store._masks) == 3
-    assert len(store._frames) == 5  # returns, close, volume, vwap, industry
+    assert len(store._frames) == 4  # returns, close, volume, vwap (industry cached as group_codes in _derived)
+    assert any(k[0] == "group_codes" and k[1] == "industry" for k in store._derived)
     assert len(store._inputs) == 12
 
     # Warm pass: second candidate reusing the same 4 fields and 3 universes

@@ -46,6 +46,7 @@ RANKED_UNIVERSES = ("TOP3000", "TOP2000", "TOP1000", "TOP500", "TOP200")  # buil
 UNIVERSES = (*RANKED_UNIVERSES, "TOPSP500")  # TOPSP500: CRSP membership, valid through its meta's coverage_end
 _YEAR_CACHE = 48
 _WINDOW_CACHE = 6
+_DERIVED_CACHE = 12
 _FRAME_CACHE_BYTES = 512 * 2**20
 _MASK_CACHE_BYTES = 64 * 2**20
 _PREPARED_INPUT_BYTES = 256 * 2**20
@@ -268,7 +269,7 @@ class FeatureStore:
         self._masks = _FrameCache(mask_cache_bytes)  # (universe, start, end) -> Boolean DataFrame
         self._inputs = _FrameCache(input_cache_bytes)  # prepared (shifted/masked) input DataFrames
         self._meta = _LRU(32)  # (start, end) -> (sessions, sec_ids)
-        self._derived = _LRU(_WINDOW_CACHE)  # what the simulator computes once per window (``derived``)
+        self._derived = _LRU(_DERIVED_CACHE)  # what the simulator computes once per window (``derived``)
         self._calendar: np.ndarray | None = None
         self._pinned_calendar: np.ndarray | None = None
         self._cutoff: date | None = None
