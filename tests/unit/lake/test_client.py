@@ -42,9 +42,10 @@ def test_put_outside_alphalab_raises(lake, s3, tmp_path):
     s3.upload_file.assert_not_called()
     s3.put_object.assert_not_called()
     lake.put_file(p, "alphalab/x.parquet")
-    s3.upload_file.assert_called_once()
-    lake.put_bytes(b"x", "alphalab/y.json")
     s3.put_object.assert_called_once()
+    s3.upload_file.assert_not_called()
+    lake.put_bytes(b"x", "alphalab/y.json")
+    assert s3.put_object.call_count == 2
 
 
 def test_list_keys_paginates(lake, s3):
@@ -132,9 +133,11 @@ def test_put_file_from_mirror_path_records_etag_so_mirror_skips(lake, s3, tmp_pa
     local = lake.local_path("alphalab/features/close/year=2020.parquet")
     local.parent.mkdir(parents=True)
     local.write_bytes(b"built")
-    s3.head_object.return_value = {"ETag": '"e-built"'}
+    s3.put_object.return_value = {"ETag": '"e-built"'}
     lake.put_file(local, "alphalab/features/close/year=2020.parquet")
-    s3.head_object.assert_called_once_with(Bucket="b", Key="alphalab/features/close/year=2020.parquet")
+    s3.put_object.assert_called_once()
+    s3.upload_file.assert_not_called()
+    s3.head_object.assert_not_called()
     assert local.with_name(local.name + ".etag").read_text() == "e-built"
     _listing(s3, "alphalab/features/close/year=2020.parquet", 5, '"e-built"')
     lake.mirror("alphalab/features/")
@@ -146,6 +149,7 @@ def test_put_file_from_elsewhere_records_nothing(lake, s3, tmp_path):
     other = tmp_path / "scratch" / "pool.db"
     other.parent.mkdir()
     other.write_bytes(b"x")
+    s3.put_object.return_value = {"ETag": '"e-other"'}
     lake.put_file(other, "alphalab/pool/pool.db")
     s3.head_object.assert_not_called()
     assert not list(tmp_path.rglob("*.etag"))
@@ -153,13 +157,14 @@ def test_put_file_from_elsewhere_records_nothing(lake, s3, tmp_path):
 
 def test_put_bytes_records_etag_only_for_identical_mirror_file(lake, s3, tmp_path):
     key = "alphalab/reports/r.json"
-    s3.head_object.return_value = {"ETag": '"e-r"'}
+    s3.put_object.return_value = {"ETag": '"e-r"'}
     lake.put_bytes(b"{}", key)  # no mirror file: nothing to record
     assert not list(tmp_path.rglob("*.etag"))
     mirror = lake.local_path(key)
     mirror.parent.mkdir(parents=True)
     mirror.write_bytes(b"{}")
     lake.put_bytes(b"{}", key)
+    s3.head_object.assert_not_called()
     sidecar = mirror.with_name(mirror.name + ".etag")
     assert sidecar.read_text() == "e-r"
     lake.put_bytes(b"[1]", key)  # the mirror file is not what was uploaded: its sidecar is stale, drop it
@@ -1043,3 +1048,196 @@ def test_a_refused_prefix_does_not_evict_the_copy_another_client_holds(tmp_path)
         me.mirror("alphalab/u/")
     assert list(me.mirrored) == [] and me.evict_mirrored("alphalab/") == (0, 0)
     assert (tmp_path / "alphalab/u/abc/keep.parquet").read_bytes() == b"k"
+
+
+# --- bounded parallel transfers and direct ETag capture ---
+def test_s3_client_configures_connection_pool_for_max_workers(mocker, tmp_path, monkeypatch):
+    session = mocker.patch("alphalab.lake.client.boto3.Session").return_value
+    lake = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path, max_workers=16)
+    _ = lake._s3
+    config = session.client.call_args.kwargs["config"]
+    assert config.max_pool_connections >= 16
+
+    monkeypatch.setenv("ALPHALAB_S3_MAX_WORKERS", "6")
+    lake_env = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    assert lake_env.max_workers == 6
+    with pytest.raises(ValueError, match="max_workers must be >= 1"):
+        LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path, max_workers=0)
+    with pytest.raises(ValueError, match="max_workers must be >= 1"):
+        LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path, max_workers=True)
+
+
+def test_mirror_downloads_in_parallel_and_preserves_error_semantics(tmp_path):
+    import threading
+    import time
+
+    remote = {f"alphalab/f/y{i}.parquet": (f"data-{i}".encode(), f"e{i}") for i in range(12)}
+    lake = FakeLake(tmp_path, remote)
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    real_get = lake._s3.get_object
+
+    def delayed_get(**kwargs):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.02)
+            return real_get(**kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    lake._s3.get_object = delayed_get
+    lake.mirror("alphalab/f/", max_workers=4)
+    assert max_active > 1
+    assert max_active <= 4
+    for key, (data, etag) in remote.items():
+        dest = lake.local_path(key)
+        assert dest.read_bytes() == data
+        assert mirror_etag(dest) == etag
+
+
+def test_mirror_parallel_collects_oserror_and_propagates_input_changed(tmp_path, monkeypatch):
+    remote = {f"alphalab/f/y{i}.parquet": (f"data-{i}".encode(), f"e{i}") for i in range(6)}
+    lake = FakeLake(tmp_path, remote)
+    real_publish = lake._publish_download
+
+    def fail_one(part, dest, etag):
+        if dest.name == "y2.parquet":
+            raise PermissionError("locked file")
+        return real_publish(part, dest, etag)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lake, "_publish_download", fail_one)
+        with pytest.raises(LakeMirrorIncomplete) as err:
+            lake.mirror("alphalab/f/", max_workers=4)
+        assert set(err.value.failed) == {"alphalab/f/y2.parquet"}
+    for i in range(6):
+        dest = lake.local_path(f"alphalab/f/y{i}.parquet")
+        if i == 2:
+            assert not dest.exists()
+        else:
+            assert dest.read_bytes() == f"data-{i}".encode()
+
+    # InputChanged propagates when an object changes mid-sync
+    lake2 = FakeLake(tmp_path / "changed", remote)
+    real_get = lake2._s3.get_object
+
+    def changed_get(**kwargs):
+        if kwargs["Key"] == "alphalab/f/y3.parquet":
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}}, "GetObject")
+        return real_get(**kwargs)
+
+    lake2._s3.get_object = changed_get
+    with pytest.raises(InputChanged, match="y3.parquet"):
+        lake2.mirror("alphalab/f/", max_workers=4)
+
+
+def test_put_file_multipart_fallback_uses_upload_file_and_head_object(lake, s3, tmp_path, monkeypatch):
+    monkeypatch.setattr(lake_client, "MULTIPART_THRESHOLD", 10)
+    local = lake.local_path("alphalab/features/big/year=2020.parquet")
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"0123456789")  # == threshold -> multipart path
+    s3.head_object.return_value = {"ETag": '"e-multi-2"'}
+
+    lake.put_file(local, "alphalab/features/big/year=2020.parquet")
+    s3.put_object.assert_not_called()
+    s3.upload_file.assert_called_once_with(str(local), "b", "alphalab/features/big/year=2020.parquet")
+    s3.head_object.assert_called_once_with(Bucket="b", Key="alphalab/features/big/year=2020.parquet")
+    assert local.with_name(local.name + ".etag").read_text() == "e-multi-2"
+
+
+def test_put_files_uploads_concurrently_validates_upfront_and_records_etags(lake, s3, tmp_path):
+    import threading
+    import time
+
+    items = []
+    for i in range(12):
+        key = f"alphalab/features/f{i}/year=2020.parquet"
+        p = lake.local_path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(f"payload-{i}".encode())
+        items.append((p, key))
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    uploaded: dict[str, bytes] = {}
+
+    def put_object(*, Bucket, Key, Body):
+        nonlocal active, max_active
+        data = Body.read() if hasattr(Body, "read") else Body
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.02)
+            with lock:
+                uploaded[Key] = data
+            return {"ETag": f'"etag-{Key}"'}
+        finally:
+            with lock:
+                active -= 1
+
+    s3.put_object.side_effect = put_object
+    lake.put_files(items, max_workers=4)
+
+    assert max_active > 1
+    assert max_active <= 4
+    s3.head_object.assert_not_called()
+    assert len(uploaded) == 12
+    for p, key in items:
+        assert uploaded[key] == p.read_bytes()
+        assert mirror_etag(p) == f"etag-{key}"
+
+    # Upfront validation: one bad key aborts the entire batch before any S3 call
+    s3.put_object.reset_mock()
+    bad_items = [items[0], (items[1][0], "data/forbidden.parquet")]
+    with pytest.raises(LakeWriteError):
+        lake.put_files(bad_items, max_workers=4)
+    s3.put_object.assert_not_called()
+
+
+def test_concurrent_put_file_sidecar_writes_stay_atomic_and_uncorrupted(lake, s3):
+    import threading
+
+    key = "alphalab/features/race/year=2020.parquet"
+    local = lake.local_path(key)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_bytes(b"same-bytes")
+    valid_etags = {f"etag-{i:04d}-" + ("a" * 32) for i in range(16)}
+    counter = iter(sorted(valid_etags))
+    counter_lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        if hasattr(Body, "read"):
+            Body.read()
+        with counter_lock:
+            tag = next(counter)
+        return {"ETag": f'"{tag}"'}
+
+    s3.put_object.side_effect = put_object
+    stop = threading.Event()
+    observed_bad: list[str] = []
+
+    def reader():
+        while not stop.is_set():
+            tag = mirror_etag(local)
+            if tag is not None and tag not in valid_etags:
+                observed_bad.append(tag)
+
+    t = threading.Thread(target=reader)
+    t.start()
+    try:
+        lake.put_files([(local, key)] * 16, max_workers=4)
+    finally:
+        stop.set()
+        t.join(timeout=5)
+
+    assert observed_bad == []
+    assert mirror_etag(local) in valid_etags
+    s3.head_object.assert_not_called()
+

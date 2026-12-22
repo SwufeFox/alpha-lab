@@ -174,10 +174,12 @@ def build_features_vector(client: LakeClient, years: range = DEFAULT_YEARS, fiel
     out_root = client.local_path(UPLOAD_PREFIX.rstrip("/"))
     names: dict[str, None] = {}
     for year in years:
+        uploads = []
         for field in build_vector(pit, specs, calendar, out_root, range(year, year + 1)):
             names[field] = None
             for suffix in ("parquet", "meta.json"):
                 path = out_root / field / f"year={year}.{suffix}"
                 if path.exists():
-                    client.put_file(path, f"{UPLOAD_PREFIX}{field}/{path.name}")
+                    uploads.append((path, f"{UPLOAD_PREFIX}{field}/{path.name}"))
+        client.put_files(uploads)
     return list(names)

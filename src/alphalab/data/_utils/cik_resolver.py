@@ -180,7 +180,10 @@ class CIKResolver:
 
         # Pre-warm SEC exchange mapping cache before thread pool (avoids thundering herd)
         if year >= 2025:
-            self.security_master._fetch_sec_exchange_mapping()
+            try:
+                self.security_master._fetch_sec_exchange_mapping()
+            except Exception as e:
+                self.logger.debug(f"SEC mapping pre-warm failed: {e}")
 
         # Reference date for CIK lookup (mid-year is most likely to be active)
         reference_date = f"{year}-06-30"

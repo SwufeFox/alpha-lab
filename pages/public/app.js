@@ -73,7 +73,12 @@ async function openSearch() {
   filter();
 }
 
-document.querySelector('.open-search').addEventListener('click', openSearch);
+const openSearchButton = document.querySelector('.open-search');
+const shortcutHint = openSearchButton?.querySelector('kbd');
+if (shortcutHint && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgentData?.platform || navigator.platform || '')) {
+  shortcutHint.textContent = 'Cmd+K';
+}
+openSearchButton.addEventListener('click', openSearch);
 dialog.querySelector('.close-search').addEventListener('click', () => dialog.close());
 results.addEventListener('click', event => {
   if (event.target.closest('a')) dialog.close();
@@ -87,8 +92,7 @@ document.addEventListener('keydown', event => {
     showMenu(false);
     menuButton.focus();
   }
-  const shortcut = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
-  if (shortcut || (event.key === '/' && !dialog.open && !event.target.matches('input, textarea, [contenteditable]'))) {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if (dialog.open) search.focus();
     else openSearch();

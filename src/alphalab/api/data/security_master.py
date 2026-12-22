@@ -14,6 +14,9 @@ def _active_on(as_of: date) -> pl.Expr:
     )
 
 
+_INDEX_COLUMNS = ("symbol", "security_id", "cik")
+
+
 class SecurityMaster:
     """Point-in-time security master lookup.
 
@@ -26,13 +29,94 @@ class SecurityMaster:
     def __init__(self, storage: StorageBackend) -> None:
         self._storage = storage
         self._df: pl.DataFrame | None = None
+        self._indexes: dict[str, dict[str, list[SecurityInfo]]] | None = None
 
     def _load(self) -> pl.DataFrame:
-        """Load security master with in-memory caching."""
-        if self._df is not None:
-            return self._df
-        self._df = self._storage.read_parquet(self.SECURITY_MASTER_PATH)
+        """Load security master with in-memory caching and lazy index build."""
+        if self._df is None:
+            self._df = self._storage.read_parquet(self.SECURITY_MASTER_PATH)
+        if self._indexes is None:
+            self._indexes = self._build_indexes(self._df)
         return self._df
+
+    @staticmethod
+    def _build_indexes(df: pl.DataFrame) -> dict[str, dict[str, list[SecurityInfo]]]:
+        """Build in-memory hash indexes by symbol, security_id, and cik.
+
+        Skips null keys and preserves original DataFrame row order for each key.
+        """
+        cols = set(df.columns)
+        n = len(df)
+
+        def _str_col(name: str) -> list[str | None]:
+            if name not in cols:
+                return [None] * n
+            series = df[name]
+            if series.dtype != pl.Utf8:
+                series = series.cast(pl.Utf8)
+            return series.to_list()
+
+        has_sid = "security_id" in cols
+        has_sym = "symbol" in cols
+        has_company = "company" in cols
+        has_cik = "cik" in cols
+
+        sids = _str_col("security_id")
+        syms = _str_col("symbol")
+        companies = _str_col("company")
+        ciks = _str_col("cik")
+        start_dates = df["start_date"].to_list() if "start_date" in cols else [None] * n
+        end_dates = df["end_date"].to_list() if "end_date" in cols else [None] * n
+        exchanges = _str_col("exchange")
+        sectors = _str_col("sector")
+        industries = _str_col("industry")
+        subindustries = _str_col("subindustry")
+
+        indexes: dict[str, dict[str, list[SecurityInfo]]] = {}
+        sym_idx: dict[str, list[SecurityInfo]] | None = {} if has_sym else None
+        sid_idx: dict[str, list[SecurityInfo]] | None = {} if has_sid else None
+        cik_idx: dict[str, list[SecurityInfo]] | None = {} if has_cik else None
+
+        if sym_idx is not None:
+            indexes["symbol"] = sym_idx
+        if sid_idx is not None:
+            indexes["security_id"] = sid_idx
+        if cik_idx is not None:
+            indexes["cik"] = cik_idx
+
+        for sid, sym, company, cik, sd, ed, exch, sec, ind, sub in zip(
+            sids,
+            syms,
+            companies,
+            ciks,
+            start_dates,
+            end_dates,
+            exchanges,
+            sectors,
+            industries,
+            subindustries,
+        ):
+            info = SecurityInfo(
+                security_id=sid if sid is not None else ("None" if has_sid else ""),
+                symbol=sym if sym is not None else ("None" if has_sym else ""),
+                company=company if company is not None else ("None" if has_company else ""),
+                cik=cik,
+                start_date=sd,  # type: ignore[arg-type]
+                end_date=ed,  # type: ignore[arg-type]
+                exchange=exch,
+                sector=sec,
+                industry=ind,
+                subindustry=sub,
+            )
+
+            if sym_idx is not None and sym is not None:
+                sym_idx.setdefault(sym, []).append(info)
+            if sid_idx is not None and sid is not None:
+                sid_idx.setdefault(sid, []).append(info)
+            if cik_idx is not None and cik is not None:
+                cik_idx.setdefault(cik, []).append(info)
+
+        return indexes
 
     def _to_security_info(self, row: dict[str, object]) -> SecurityInfo:
         """Convert row dict to SecurityInfo."""
@@ -66,25 +150,31 @@ class SecurityMaster:
         Returns:
             SecurityInfo if found, None otherwise
         """
-        df = self._load()
+        self._load()
+        assert self._indexes is not None
 
-        pit_filter = _active_on(as_of) if as_of is not None else None
+        target_date: date | None = as_of
 
-        for col in ["symbol", "security_id", "cik"]:
-            if col not in df.columns:
+        for col in _INDEX_COLUMNS:
+            index = self._indexes.get(col)
+            if index is None:
                 continue
-            matches = df.filter(pl.col(col).cast(pl.Utf8) == identifier)
-            if len(matches) == 0:
+            candidates = index.get(identifier)
+            if not candidates:
                 continue
             # Single row + no explicit as_of → skip PIT
-            if len(matches) == 1 and as_of is None:
-                return self._to_security_info(matches.row(0, named=True))
+            if len(candidates) == 1 and as_of is None:
+                return candidates[0]
             # Apply point-in-time filter
-            if pit_filter is None:
-                pit_filter = _active_on(date.today() - timedelta(days=1))
-            pit = matches.filter(pit_filter)
-            if len(pit) > 0:
-                return self._to_security_info(pit.row(0, named=True))
+            if target_date is None:
+                target_date = date.today() - timedelta(days=1)
+            for info in candidates:
+                if (
+                    info.start_date is not None
+                    and info.start_date <= target_date
+                    and (info.end_date is None or info.end_date >= target_date)
+                ):
+                    return info
 
         return None
 
@@ -106,11 +196,14 @@ class SecurityMaster:
 
     def get_by_security_id(self, security_id: str) -> SecurityInfo | None:
         """Get security by internal ID (no date filtering)."""
-        df = self._load()
-        result = df.filter(pl.col("security_id") == security_id)
-        if len(result) > 0:
-            row = result.row(0, named=True)
-            return self._to_security_info(row)
+        self._load()
+        assert self._indexes is not None
+        index = self._indexes.get("security_id")
+        if index is None:
+            return None
+        candidates = index.get(str(security_id))
+        if candidates:
+            return candidates[0]
         return None
 
     def search(

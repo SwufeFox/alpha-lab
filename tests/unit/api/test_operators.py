@@ -1531,6 +1531,136 @@ class TestGroupOperators:
         assert 0.0 <= result["A"][0] <= 1.0
         assert 0.0 <= result["B"][0] <= 1.0
 
+    @pytest.mark.parametrize("count", [32, 33, 64])
+    def test_group_rank_threshold_and_tie_stability(self, count: int) -> None:
+        """Test groups at and above the 32-element threshold preserve stable ordinal ranks."""
+        import numpy as np
+
+        from alphalab.dsl.operators._numba_kernels import group_rank_rows
+
+        cols = [f"S{j:03d}" for j in range(count)]
+        # Build values with repeated ties in non-sorted order so instability would reorder ties
+        row_vals = np.array([(j * 7) % 5 for j in range(count)], dtype=np.float64)
+        all_tied = np.full(count, 42.0, dtype=np.float64)
+        values = np.vstack([row_vals, all_tied])
+        groups = np.zeros((2, count), dtype=np.int32)
+
+        # Kernel-level verification
+        kernel_out = group_rank_rows(values, groups)
+        for row_idx in range(2):
+            expected_order = sorted(range(count), key=lambda c: (values[row_idx, c], c))
+            expected = np.empty(count, dtype=np.float64)
+            for k, col in enumerate(expected_order):
+                expected[col] = k / (count - 1)
+            np.testing.assert_allclose(kernel_out[row_idx], expected, rtol=0.0, atol=1e-15)
+
+        # Wrapper-level verification
+        dates = [date(2024, 1, 1), date(2024, 1, 2)]
+        x_df = pl.DataFrame({"Date": dates, **{c: values[:, j] for j, c in enumerate(cols)}})
+        g_df = pl.DataFrame({"Date": dates, **{c: ["mkt", "mkt"] for c in cols}})
+        wrapper_out = group_rank(x_df, g_df).drop("Date").to_numpy()
+        np.testing.assert_allclose(wrapper_out, kernel_out, rtol=0.0, atol=1e-15)
+
+    def test_group_rank_edge_cases_large_and_small_groups(self) -> None:
+        """Test single-member, negative group codes, NaN, and +-inf across small and large groups."""
+        import numpy as np
+
+        from alphalab.dsl.operators._numba_kernels import group_rank_rows
+
+        # Mix: 64-member group (gid=0), 32-member group (gid=1), 1-member group (gid=2),
+        # negative group codes (gid=-1), and NaN values.
+        n_large, n_small, n_neg = 64, 32, 4
+        n_cols = n_large + n_small + 1 + n_neg
+        vals = np.arange(n_cols, dtype=np.float64)
+        vals[0] = np.nan
+        vals[10] = vals[5]  # tie inside large group
+        vals[n_large + 1] = np.nan
+        vals[n_large + 4] = vals[n_large + 2]  # tie inside small group
+
+        gids = np.array(
+            [0] * n_large + [1] * n_small + [2] + [-1] * n_neg,
+            dtype=np.int32,
+        )
+        # Row 0: mixed groups; Row 1: all negative gids; Row 2: all NaN values
+        values = np.vstack([vals, np.ones(n_cols), np.full(n_cols, np.nan)])
+        groups = np.vstack([gids, np.full(n_cols, -1, dtype=np.int32), gids])
+
+        out = group_rank_rows(values, groups)
+
+        # Single-member group returns 0.5
+        assert out[0, n_large + n_small] == 0.5
+        # Negative group codes and NaN values return NaN
+        assert np.isnan(out[0, 0])
+        assert np.isnan(out[0, n_large + 1])
+        assert np.isnan(out[0, -n_neg:]).all()
+        assert np.isnan(out[1]).all()
+        assert np.isnan(out[2]).all()
+
+        # Wrapper handles +-inf identically to NaN for large groups (> 32)
+        cols = [f"C{j:03d}" for j in range(n_cols)]
+        vals_inf = vals.copy()
+        vals_inf[0] = np.inf
+        vals_inf[n_large + 1] = -np.inf
+        g_labels = [None if g < 0 else f"g{g}" for g in gids]
+        x_nan = pl.DataFrame({"Date": [date(2024, 1, 1)], **{c: [vals[j]] for j, c in enumerate(cols)}})
+        x_inf = pl.DataFrame({"Date": [date(2024, 1, 1)], **{c: [vals_inf[j]] for j, c in enumerate(cols)}})
+        g_df = pl.DataFrame({"Date": [date(2024, 1, 1)], **{c: [g_labels[j]] for j, c in enumerate(cols)}})
+
+        out_nan = group_rank(x_nan, g_df).drop("Date").to_numpy()
+        out_inf = group_rank(x_inf, g_df).drop("Date").to_numpy()
+        np.testing.assert_allclose(out_inf, out_nan, equal_nan=True, rtol=0.0, atol=1e-15)
+        np.testing.assert_allclose(out_nan[0], out[0], equal_nan=True, rtol=0.0, atol=1e-15)
+
+    def test_group_rank_rows_matches_reference_property(self) -> None:
+        """Property test: group_rank_rows matches stable ordinal ranking across arbitrary group sizes."""
+        import numpy as np
+        from hypothesis import given, settings, strategies as st
+
+        from alphalab.dsl.operators._numba_kernels import group_rank_rows
+
+        def reference_group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
+            n_rows, n_cols = values.shape
+            expected = np.full((n_rows, n_cols), np.nan, dtype=np.float64)
+            for i in range(n_rows):
+                by_group: dict[int, list[tuple[float, int]]] = {}
+                for j in range(n_cols):
+                    gid = int(groups[i, j])
+                    val = float(values[i, j])
+                    if gid >= 0 and not math.isnan(val):
+                        by_group.setdefault(gid, []).append((val, j))
+                for members in by_group.values():
+                    count = len(members)
+                    if count == 1:
+                        expected[i, members[0][1]] = 0.5
+                    else:
+                        members.sort(key=lambda pair: (pair[0], pair[1]))
+                        for k, (_, col) in enumerate(members):
+                            expected[i, col] = k / (count - 1)
+            return expected
+
+        @settings(max_examples=40, deadline=None)
+        @given(
+            n_rows=st.integers(min_value=1, max_value=4),
+            n_cols=st.integers(min_value=1, max_value=80),
+            n_groups=st.integers(min_value=1, max_value=6),
+            seed=st.integers(min_value=0, max_value=10_000),
+            tie_modulus=st.sampled_from([0, 3, 10]),
+        )
+        def check(n_rows: int, n_cols: int, n_groups: int, seed: int, tie_modulus: int) -> None:
+            rng = np.random.default_rng(seed)
+            if tie_modulus > 0:
+                values = rng.integers(-tie_modulus, tie_modulus + 1, size=(n_rows, n_cols)).astype(np.float64)
+            else:
+                values = rng.standard_normal((n_rows, n_cols))
+            values[rng.random((n_rows, n_cols)) < 0.1] = np.nan
+            groups = rng.integers(-1, n_groups, size=(n_rows, n_cols), dtype=np.int32)
+
+            got = group_rank_rows(values, groups)
+            want = reference_group_rank_rows(values, groups)
+            np.testing.assert_allclose(got, want, equal_nan=True, rtol=0.0, atol=1e-15)
+
+        check()
+
 
 # =============================================================================
 # OPERATOR COMPOSITION
