@@ -162,7 +162,8 @@ def spot_prices(secprd: pl.DataFrame) -> pl.DataFrame:
 def _run_starts(sorted_lazy: pl.LazyFrame, keys: list[str]) -> tuple[pl.DataFrame, np.ndarray, np.ndarray]:
     """Collect a frame sorted by ``keys`` (+ more); return it with the first row of each ``keys`` run and the run
     index of every row."""
-    df = sorted_lazy.with_columns(pl.struct(keys).rle_id().alias("_run")).collect()
+    # Polars 2.x default streaming engine reduces group_by float means in non-deterministic worker order
+    df = sorted_lazy.with_columns(pl.struct(keys).rle_id().alias("_run")).collect(engine="in-memory")
     run = df["_run"].to_numpy().astype(np.int64)
     starts = np.flatnonzero(np.diff(run, prepend=-1))
     return df.drop("_run"), starts, run
@@ -264,7 +265,8 @@ def combine_brackets(parts: pl.DataFrame) -> pl.DataFrame:
     if not several.any():
         return one
     rows = parts[np.sort(x["_i"].to_numpy()[several])]  # those keys' rows, in the input order
-    return pl.concat([one, _pick(rows.lazy()).collect()])
+    # Polars 2.x default streaming engine merges parallel group_by float sums in non-deterministic order
+    return pl.concat([one, _pick(rows.lazy()).collect(engine="in-memory")])
 
 
 def skew_fields(brackets: pl.DataFrame, spot: pl.DataFrame, tenors: tuple[int, ...] = IV_TENORS,

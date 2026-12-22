@@ -195,8 +195,9 @@ class TestDenseCodesEquivalence:
         labels = [f"GRP_{k:04d}" for k in range(n_groups)]
         idx = rng.integers(0, n_groups, size=(80, 30))
         idx.ravel()[:n_groups] = np.arange(n_groups)
+        label_series = pl.Series(labels, dtype=pl.Utf8)
         df = pl.DataFrame({
-            f"S{j}": pl.Series(f"S{j}", idx[:, j], dtype=pl.UInt32).cast(pl.Enum(labels)).cast(pl.Utf8)
+            f"S{j}": label_series.gather(idx[:, j]).alias(f"S{j}")
             for j in range(30)
         })
         actual = _dense_codes(df)
