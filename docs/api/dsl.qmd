@@ -34,7 +34,38 @@ rank(momentum / volatility)
 
 ## Architecture
 
-![DSL Architecture](../assets/image/dsl-architecture.svg)
+![AlphaLab API architecture diagram showing four layers from User Code through Public API, Internal Modules, Core Classes, and the Data Layer to a Polars DataFrame output; full layer breakdown follows below](../assets/image/dsl-architecture.svg)
+
+**Diagram breakdown**
+
+- **Entry point:** `User Code` calls either `AlphaLabClient` or `dsl.compute()`.
+- **Public API (`alphalab.api`):**
+  - `AlphaLabClient` — exposes `lookup()`, `get()`, `query()`, and `universe()`.
+  - `dsl` — exposes `compute()`.
+  - `operators` — 68 functions (`rank`, `ts_delta`, and more).
+- **Internal Module (`alphalab.alpha`, `alphalab.api.data`):**
+  - `SecurityMaster` — resolves `symbol → security_id` and ticker changes.
+  - `CalendarMaster` — manages trading days and date alignment.
+  - `StorageBackend` — reads Parquet and Arrow files from the local filesystem.
+  - `parser._evaluate` — handles AST parsing in eval/exec mode.
+  - `SafeEvaluator` — AST visitor for secure execution.
+- **Core Classes:**
+  - `Alpha` — DataFrame wrapper with operator overloading.
+- **Data Layer (`$LOCAL_STORAGE_PATH`):**
+  - `meta/master/` — `security_master.parquet`, `calendar_master.parquet`, `prev_universe.json`.
+  - `meta/universe/` — `{YYYY}/{MM}/top3000.txt`.
+  - `features/` — `close.arrow`, `volume.arrow`, and 68 fields total.
+  - `raw/ticks/` — `{security_id}/ticks.parquet`.
+  - `raw/fundamental/` — `{security_id}/fundamental.parquet`.
+- **Output:** `pl.DataFrame` in wide format (`Date` + symbol columns).
+
+**Directional flows**
+
+1. `User Code` calls `AlphaLabClient` or `dsl.compute()`.
+2. Within the Public API layer, `AlphaLabClient.query()` delegates to `dsl.compute()`, and `dsl` invokes `operators`.
+3. From `AlphaLabClient` to Internal Modules: `lookup()` calls `SecurityMaster`, `get()` calls `StorageBackend`, and `query()` uses `get()` to load data from the internal layer.
+4. Evaluation pipeline: `dsl.compute()` → `parser._evaluate` → `SafeEvaluator` → `Alpha` → `Output` (`pl.DataFrame`).
+5. Internal Modules read from the Data Layer: `SecurityMaster` → `meta/master/`, `CalendarMaster` → `meta/universe/`, and `StorageBackend` → `features/`.
 
 ## When to Use Which
 

@@ -55,10 +55,17 @@ function render(doc) {
       }
       return super.link({ ...token, href });
     }
+    paragraph(token) {
+      if (token.tokens.length === 1 && token.tokens[0].type === 'image') {
+        return `${this.image(token.tokens[0])}\n`;
+      }
+      return super.paragraph(token);
+    }
     image(token) {
       const file = path.join(path.dirname(doc.file), token.href);
       if (file !== 'assets/image/dsl-architecture.svg') throw new Error(`Unexpected image: ${file}`);
-      return `<img src="/dsl-architecture.svg" loading="lazy" alt="${escape(token.text)}" width="900" height="600">`;
+      const captionId = 'dsl-architecture-caption';
+      return `<figure><img src="/dsl-architecture.svg" loading="lazy" alt="${escape(token.text)}" aria-describedby="${captionId}" width="900" height="600"><figcaption id="${captionId}">AlphaLab API architecture connecting User Code through Public API, Internal Modules, Core Classes, and the Data Layer to a wide-format Polars DataFrame output. See the structured breakdown below for all components and flows.</figcaption></figure>`;
     }
     table(token) {
       if (doc.file === 'fields.qmd' || doc.file === 'cli.qmd') {

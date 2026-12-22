@@ -100,7 +100,7 @@ function exampleSection() {
       <div class="plot">
         <div class="plot-head"><span class="series"></span><a href="/prices.csv" download>${icon('download', 16)} Sample CSV</a></div>
         <div class="inspect">
-          <svg id="chart" role="img" viewBox="0 0 440 190" aria-label="Signal computed on synthetic closing prices"></svg>
+          <svg id="chart" role="img" viewBox="0 0 440 190" aria-label="ts_mean(close, 10) chart on synthetic closing prices, loading"></svg>
           <input type="range" name="day" aria-label="Inspect sample day" disabled>
         </div>
         <p class="plot-description" aria-live="polite">Loading synthetic prices…</p>
