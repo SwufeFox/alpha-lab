@@ -195,6 +195,37 @@ def test_validation_and_missing_data(client, tmp_path):
         create_app(tmp_path / "empty", conventions=CONVENTIONS)
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "- " * 1200 + "close",
+        "truncate(" + "- " * 1200 + "close, 0.25)",
+        "x = 2**2**20\nclose",
+        "x = power(2, power(2, 20))\nclose",
+        "x = signed_power(2, signed_power(2, 20))\nclose",
+        "x = (-2.0) ** 0.5\nclose",
+        "x = power(-2, 0.5)\nclose",
+    ],
+)
+def test_deep_expressions_and_unbounded_powers_return_422(client, expression):
+    response = client.post("/api/evaluate", json={**QUERY, "expression": expression})
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "close",
+        "close ** 2",
+        "power(2, 3) + close",
+        "x = power(2, 3)\nclose * x",
+    ],
+)
+def test_normal_power_expressions_succeed(client, expression):
+    response = client.post("/api/evaluate", json={**QUERY, "expression": expression})
+    assert response.status_code == 200, response.text
+
+
 def test_submitted_alpha_correlations_reuses_stored_pnl_without_simulating(client, storage, monkeypatch):
     first = make_alpha(client, "First")
     first_path = f"/api/alphas/{first['id']}"
@@ -350,4 +381,3 @@ def test_dashboard_requests_skip_redundant_init_db_after_startup(storage, monkey
         assert browser.delete(path).status_code == 204
 
     assert init_calls == 1
-
