@@ -197,6 +197,72 @@ class TestQueryAPI:
         )
         assert result["AAPL"][0] == 301.0  # 150*2 + 1
 
+    def test_query_shares_universe_and_symbol_resolution_across_fields(
+        self, query_dir, query_client
+    ):
+        """Multi-field query loads universe once and resolves each symbol once."""
+        dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        open_df = pl.DataFrame({
+            "Date": dates,
+            "100": [149.0, 150.0, 151.0],
+            "200": [299.0, 300.0, 301.0],
+        })
+        open_df.write_ipc(str(query_dir / "data" / "features" / "open.arrow"))
+
+        uni_dir = query_dir / "data" / "meta" / "universe"
+        uni_dir.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"symbol": ["AAPL", "MSFT"]}).write_parquet(
+            uni_dir / "top3000.parquet"
+        )
+
+        orig_resolve = query_client._security_master.resolve
+        resolve_spy = Mock(side_effect=orig_resolve)
+        query_client._security_master.resolve = resolve_spy
+
+        with patch.object(
+            query_client, "universe", wraps=query_client.universe
+        ) as universe_spy:
+            result = query_client.query(
+                "close + volume + open",
+                universe="top3000",
+                start="2024-01-02",
+                end="2024-01-04",
+            )
+
+        assert universe_spy.call_count == 1
+        assert resolve_spy.call_count == 2  # Once per symbol, not 2 * 3 fields
+        assert result.columns == ["Date", "AAPL", "MSFT"]
+        assert result["AAPL"][0] == 150.0 + 1e6 + 149.0
+        assert result["MSFT"][0] == 300.0 + 2e6 + 299.0
+
+    def test_get_and_query_preserve_column_order_and_duplicate_overwrite(
+        self, query_client
+    ):
+        """Duplicate symbols resolving to same security_id overwrite in-place preserving order."""
+        from alphalab.api.types import SecurityInfo
+
+        orig_resolve = query_client._security_master.resolve
+
+        def resolve_with_alias(ident, as_of=None):
+            if ident == "AAPL_OLD":
+                return SecurityInfo(
+                    security_id="100", symbol="AAPL", company="Apple",
+                    cik=None,
+                    start_date=date(2000, 1, 1), end_date=None,
+                )
+            return orig_resolve(ident, as_of=as_of)
+
+        query_client._security_master.resolve = resolve_with_alias
+
+        syms = ["AAPL_OLD", "MSFT", "AAPL"]
+        get_res = query_client.get("close", symbols=syms)
+        assert get_res.columns == ["Date", "AAPL", "MSFT"]
+
+        query_res = query_client.query("close + volume", symbols=syms)
+        assert query_res.columns == ["Date", "AAPL", "MSFT"]
+        assert query_res["AAPL"][0] == 150.0 + 1e6
+        assert query_res["MSFT"][0] == 300.0 + 2e6
+
 
 class TestStorageBackendIPC:
     def test_read_ipc(self, tmp_path):
