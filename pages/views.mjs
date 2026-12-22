@@ -13,29 +13,43 @@ const links = [
   ['Overview', '/'], ['Documentation', install], ['Operators', '/docs/operators/'], ['Data fields', '/docs/fields/'],
 ];
 
-export function codeBlock(text, language, name = '') {
+export function codeBlock(text, language, name = '', context = '') {
   const html = hljs.getLanguage(language) ? hljs.highlight(text, { language }).value : escape(text);
   const label = name || ({ python: 'Python', bash: 'Shell' }[language] ?? 'Text');
+  const regionLabel = context ? `${label} code: ${context}` : `${label} code`;
+  const copyLabel = context ? `Copy ${label} code for ${context}` : `Copy ${label} code`;
   return `<div class="snippet">
     <div class="filebar"><span>${icon(language === 'bash' ? 'terminal' : 'code', 17)} ${escape(label)}</span>
-      <button class="copy" type="button" aria-label="Copy code">${icon('copy', 16)}${icon('check', 16)}<span>Copy</span></button>
+      <button class="copy" type="button" aria-label="${escape(copyLabel)}">${icon('copy', 16)}${icon('check', 16)}<span>Copy</span></button>
     </div>
-    <pre tabindex="0"><code translate="no">${html}</code></pre>
+    <pre tabindex="0" role="region" aria-label="${escape(regionLabel)}"><code translate="no">${html}</code></pre>
   </div>`;
 }
 
-function chapterNav({ docs, sections }, current) {
-  return sections.map(({ title }) => `
-    <section><h2>${escape(title)}</h2>
-      ${docs.filter(doc => doc.section === title).map(doc => `<a href="${doc.href}"${doc.href === current ? ' aria-current="page"' : ''}>${escape(doc.title)}</a>`).join('')}
-    </section>`).join('');
+function chapterNav({ docs, sections }, current, prefix = 'chapters') {
+  return sections.map(({ title }, index) => {
+    const id = `${prefix}-group-${index}`;
+    const items = docs
+      .filter(doc => doc.section === title)
+      .map(doc => `<li><a href="${doc.href}"${doc.href === current ? ' aria-current="page"' : ''}>${escape(doc.title)}</a></li>`)
+      .join('');
+    return `
+    <section aria-labelledby="${id}"><p class="nav-group-title" id="${id}">${escape(title)}</p>
+      <ul>${items}</ul>
+    </section>`;
+  }).join('');
 }
 
-export function layout(site, { title, href, main }) {
+function breadcrumb(current) {
+  const sectionItem = current.section !== current.title ? `<li>${escape(current.section)}</li>` : '';
+  return `<nav class="crumb" aria-label="Breadcrumb"><ol><li><a href="${install}">Docs</a></li>${sectionItem}<li aria-current="page">${escape(current.title)}</li></ol></nav>`;
+}
+
+export function layout(site, { title, href, main, body }) {
   const home = href === '/';
   const nav = links.map(([name, url]) => {
     const active = url === href || (url === install && href.startsWith('/docs/') && !links.some(([, link]) => link === href));
-    return `<a href="${url}"${active ? ` aria-current="${url === href ? 'page' : 'location'}"` : ''}>${name}</a>`;
+    return `<li><a href="${url}"${active ? ` aria-current="${url === href ? 'page' : 'location'}"` : ''}>${name}</a></li>`;
   }).join('');
   return `<!doctype html>
 <html lang="en">
@@ -57,18 +71,18 @@ export function layout(site, { title, href, main }) {
   <header class="masthead">
     <div class="wrap header-content">
       ${brand}
-      <nav aria-label="Main" class="main-links">${nav}</nav>
+      <nav aria-label="Main" class="main-links"><ul>${nav}</ul></nav>
       <div class="tools">
-        <button type="button" class="open-search" aria-label="Search documentation" aria-keyshortcuts="/ Control+k Meta+k" aria-haspopup="dialog">${icon('search', 17)}<span>Search docs…</span><kbd>/</kbd></button>
+        <button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog">${icon('search', 17)}<span>Search docs…</span><kbd>Ctrl+K</kbd></button>
         <button type="button" class="round theme" aria-label="Toggle light theme">${icon('sun')}${icon('moon')}</button>
         <a class="round repo" href="${site.repo}/" aria-label="AlphaLab on GitHub">${icon('github', 21)}</a>
         <button class="round menu" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Navigation menu">${icon('menu', 23)}${icon('close', 23)}</button>
       </div>
     </div>
-    <nav aria-label="Mobile navigation" id="mobile-nav" hidden>${nav}${chapterNav(site, href)}</nav>
+    <nav aria-label="Mobile navigation" id="mobile-nav" hidden><ul>${nav}</ul>${chapterNav(site, href, 'mobile')}</nav>
   </header>
-  <main id="main">${main}</main>
-  <footer class="wrap">${brand}<nav aria-label="Footer"><a href="${install}">Documentation</a><a href="/docs/api/">API reference</a><a href="${site.repo}/">GitHub ${icon('upRight', 15)}</a></nav></footer>
+  ${body ?? `<main id="main" tabindex="-1">${main}</main>`}
+  <footer class="wrap">${brand}<nav aria-label="Footer"><ul><li><a href="${install}">Documentation</a></li><li><a href="/docs/api/">API reference</a></li><li><a href="${site.repo}/">GitHub ${icon('upRight', 15)}</a></li></ul></nav></footer>
   <dialog class="search-dialog" aria-label="Search documentation">
     <div class="search-box">${icon('search', 22)}<input type="search" name="q" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search documentation" placeholder="Search guides, operators and fields…"><button class="round close-search" type="button" aria-label="Close search">${icon('close')}</button></div>
     <p class="search-status" role="status"></p><div class="results"></div>
@@ -91,14 +105,14 @@ function exampleSection() {
     <div class="demo">
       <div class="demo-code">${examples.map(([op, name, description, days], i) => `
         <div data-op="${op}" data-days="${days}"${i ? ' hidden' : ''}>
-          ${codeBlock(`import polars as pl\nfrom alphalab.dsl import compute\n\nprices = pl.read_csv(\n    "prices.csv", try_parse_dates=True\n)\nsignal = compute(\n    "${op}(close, ${days})", close=prices\n)\nprint(signal.tail())`, 'python', 'signal.py')}
+          ${codeBlock(`import polars as pl\nfrom alphalab.dsl import compute\n\nprices = pl.read_csv(\n    "prices.csv", try_parse_dates=True\n)\nsignal = compute(\n    "${op}(close, ${days})", close=prices\n)\nprint(signal.tail())`, 'python', 'signal.py', name)}
           <div class="code-caption">${description}</div>
         </div>`).join('')}
       </div>
       <div class="plot">
         <div class="plot-head"><span class="series"></span><a href="/prices.csv" download>${icon('download', 16)} Sample CSV</a></div>
         <div class="inspect">
-          <svg id="chart" role="img" viewBox="0 0 440 190" aria-label="Signal computed on synthetic closing prices"></svg>
+          <svg id="chart" role="img" viewBox="0 0 440 190" aria-label="ts_mean(close, 10) chart on synthetic closing prices, loading"></svg>
           <input type="range" name="day" aria-label="Inspect sample day" disabled>
         </div>
         <p class="plot-description" aria-live="polite">Loading synthetic prices…</p>
@@ -145,15 +159,17 @@ export function documentPage(site, index, { html, toc }) {
   const neighbour = (doc, label) => doc ? `<a href="${doc.href}"><span>${label}</span>${escape(doc.title)}</a>` : '<span></span>';
   return {
     href: current.href, title: `${current.title} | AlphaLab`,
-    main: `<div class="wrap docs">
-      <nav class="chapters" aria-label="Documentation chapters">${chapterNav(site, current.href)}</nav>
-      <article>
-        <div class="crumb"><a href="${install}">Docs</a> / ${escape(current.section)}</div>
-        <h1>${escape(current.title)}</h1>${html}
-        <a class="source text-link" href="${site.repo}/blob/main/docs/${current.file}">${icon('github', 16)} View source ${icon('upRight', 14)}</a>
-        <nav class="pager" aria-label="Adjacent chapters">${neighbour(site.docs[index - 1], 'Previous')}${neighbour(site.docs[index + 1], 'Next')}</nav>
-      </article>
-      ${toc.length ? `<nav class="toc" aria-label="On this page"><h2>On this page</h2>${toc.map(({ label, id }) => `<a href="#${id}">${escape(label)}</a>`).join('')}</nav>` : ''}
+    body: `<div class="wrap docs">
+      <nav class="chapters" aria-label="Documentation chapters">${chapterNav(site, current.href, 'chapters')}</nav>
+      <main id="main" tabindex="-1">
+        <article>
+          ${breadcrumb(current)}
+          <h1>${escape(current.title)}</h1>${html}
+          <a class="source text-link" href="${site.repo}/blob/main/docs/${current.file}">${icon('github', 16)} View source ${icon('upRight', 14)}</a>
+          <nav class="pager" aria-label="Adjacent chapters">${neighbour(site.docs[index - 1], 'Previous')}${neighbour(site.docs[index + 1], 'Next')}</nav>
+        </article>
+      </main>
+      ${toc.length ? `<nav class="toc" aria-label="On this page"><h2>On this page</h2><ul>${toc.map(({ label, id }) => `<li><a href="#${id}">${escape(label)}</a></li>`).join('')}</ul></nav>` : ''}
     </div>`,
   };
 }

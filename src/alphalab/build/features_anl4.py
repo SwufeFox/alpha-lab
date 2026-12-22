@@ -299,10 +299,12 @@ def build_features_anl4(client: LakeClient, years: range = DEFAULT_YEARS, fields
     names: dict[str, None] = {}
     for year in years:
         built = build_anl4(est, specs, calendar, out_root, range(year, year + 1))
+        uploads = []
         for field in built:
             names[field] = None
             for suffix in ("parquet", "meta.json"):
                 path = out_root / field / f"year={year}.{suffix}"
                 if path.exists():
-                    client.put_file(path, f"{UPLOAD_PREFIX}{field}/{path.name}")
+                    uploads.append((path, f"{UPLOAD_PREFIX}{field}/{path.name}"))
+        client.put_files(uploads)
     return list(names)

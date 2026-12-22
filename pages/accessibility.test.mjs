@@ -1,0 +1,425 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
+import { before, describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+import vm from 'node:vm';
+
+const pagesDir = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.join(pagesDir, 'dist');
+const examplesModuleUrl = pathToFileURL(path.join(pagesDir, 'public', 'examples.js')).href;
+
+function makeElement(attrs = {}, dataset = {}) {
+  const attributes = new Map(Object.entries(attrs));
+  const listeners = new Map();
+  return {
+    dataset,
+    hidden: false,
+    disabled: true,
+    textContent: '',
+    innerHTML: '',
+    min: '',
+    max: '',
+    value: '',
+    get valueAsNumber() {
+      return Number(this.value);
+    },
+    setAttribute(name, value) {
+      attributes.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attributes.get(name) ?? null;
+    },
+    addEventListener(type, handler) {
+      listeners.set(type, handler);
+    },
+    click() {
+      listeners.get('click')?.();
+    },
+    querySelector(selector) {
+      if (selector === '.cursor' || selector === 'circle') {
+        return makeElement();
+      }
+      return null;
+    },
+  };
+}
+
+async function mountExamples({ fetchImpl, caseName, initialUrl = 'http://127.0.0.1:4173/' }) {
+  const choices = [
+    makeElement({ 'aria-pressed': 'true' }, { example: 'ts_mean' }),
+    makeElement({ 'aria-pressed': 'false' }, { example: 'ts_delta' }),
+    makeElement({ 'aria-pressed': 'false' }, { example: 'ts_max' }),
+  ];
+  const panels = [
+    makeElement({}, { op: 'ts_mean', days: '10' }),
+    makeElement({}, { op: 'ts_delta', days: '5' }),
+    makeElement({}, { op: 'ts_max', days: '20' }),
+  ];
+  const title = makeElement();
+  const chart = makeElement({
+    'aria-label': 'ts_mean(close, 10) chart on synthetic closing prices, loading',
+  });
+  const slider = makeElement();
+  const description = makeElement();
+
+  const saved = {
+    document: globalThis.document,
+    location: globalThis.location,
+    history: globalThis.history,
+    fetch: globalThis.fetch,
+  };
+
+  const loc = { href: initialUrl };
+  globalThis.document = {
+    querySelectorAll(selector) {
+      if (selector === '[data-example]') return choices;
+      if (selector === '[data-op]') return panels;
+      return [];
+    },
+    querySelector(selector) {
+      if (selector === '.series') return title;
+      if (selector === '.inspect input') return slider;
+      if (selector === '.plot-description') return description;
+      return null;
+    },
+    getElementById(id) {
+      return id === 'chart' ? chart : null;
+    },
+  };
+  globalThis.location = loc;
+  globalThis.history = {
+    replaceState(_state, _title, url) {
+      loc.href = String(url);
+    },
+  };
+  globalThis.fetch = fetchImpl;
+
+  const cleanup = () => {
+    globalThis.document = saved.document;
+    globalThis.location = saved.location;
+    globalThis.history = saved.history;
+    globalThis.fetch = saved.fetch;
+  };
+
+  try {
+    await import(`${examplesModuleUrl}?case=${encodeURIComponent(caseName)}`);
+    return { choices, panels, title, chart, slider, description, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+describe('pages accessibility build and labels', () => {
+  before(() => {
+    execFileSync(process.execPath, ['build.mjs'], { cwd: pagesDir, stdio: 'pipe' });
+  });
+
+  it('renders DSL architecture diagram with figure, figcaption, aria-describedby, and full breakdown', () => {
+    const html = readFileSync(path.join(distDir, 'docs/api/dsl/index.html'), 'utf8');
+
+    assert.doesNotMatch(html, /<p>\s*<figure>/);
+    const figureMatch = html.match(
+      /<figure><img src="\/dsl-architecture\.svg" loading="lazy" alt="([^"]+)" aria-describedby="dsl-architecture-caption" width="900" height="600"><figcaption id="dsl-architecture-caption">([^<]+)<\/figcaption><\/figure>/,
+    );
+    assert.ok(figureMatch, 'Expected <figure> with <img>, aria-describedby, and <figcaption>');
+
+    const [, altText, captionText] = figureMatch;
+    assert.match(altText, /four layers/i);
+    assert.match(altText, /below/i);
+    assert.match(captionText, /Polars DataFrame/i);
+
+    for (const expected of [
+      'User Code',
+      'Public API',
+      'alphalab.api',
+      'AlphaLabClient',
+      'lookup()',
+      'get()',
+      'query()',
+      'universe()',
+      'compute()',
+      'operators',
+      'Internal Module',
+      'SecurityMaster',
+      'CalendarMaster',
+      'StorageBackend',
+      'parser._evaluate',
+      'SafeEvaluator',
+      'Core Classes',
+      'Alpha',
+      'Data Layer',
+      '$LOCAL_STORAGE_PATH',
+      'meta/master/',
+      'security_master.parquet',
+      'calendar_master.parquet',
+      'prev_universe.json',
+      'meta/universe/',
+      'top3000.txt',
+      'features/',
+      'close.arrow',
+      'volume.arrow',
+      'raw/ticks/',
+      'ticks.parquet',
+      'raw/fundamental/',
+      'fundamental.parquet',
+      'pl.DataFrame',
+      'Directional flows',
+    ]) {
+      assert.ok(html.includes(expected), `Expected DSL page to include "${expected}"`);
+    }
+  });
+
+  it('includes title and desc metadata in dsl-architecture.svg', () => {
+    const svg = readFileSync(path.join(distDir, 'dsl-architecture.svg'), 'utf8');
+    assert.match(svg, /role="img"/);
+    assert.match(svg, /aria-labelledby="dsl-architecture-title dsl-architecture-desc"/);
+    assert.match(svg, /<title id="dsl-architecture-title">AlphaLab API Architecture<\/title>/);
+    assert.match(svg, /<desc id="dsl-architecture-desc">[^<]+<\/desc>/);
+  });
+
+  it('sets initial loading aria-label identifying ts_mean(close, 10) on home page #chart', () => {
+    const html = readFileSync(path.join(distDir, 'index.html'), 'utf8');
+    assert.match(
+      html,
+      /<svg id="chart" role="img" viewBox="0 0 440 190" aria-label="ts_mean\(close, 10\) chart on synthetic closing prices, loading"><\/svg>/,
+    );
+  });
+
+  it('updates #chart aria-label across ts_mean, ts_delta, and ts_max and excludes warm-up days', async t => {
+    const csv = readFileSync(path.join(distDir, 'prices.csv'), 'utf8');
+    const prices = csv.trim().split('\n').slice(1).map(row => Number(row.split(',')[1]));
+    const fmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 });
+
+    const { choices, chart, slider, cleanup } = await mountExamples({
+      caseName: 'all-expressions',
+      fetchImpl: async () => ({ ok: true, text: async () => csv }),
+    });
+    t.after(cleanup);
+
+    // Default: ts_mean(close, 10)
+    const meanSeries = prices.map((_, i) => {
+      const slice = prices.slice(Math.max(0, i + 1 - 10), i + 1);
+      return slice.reduce((a, b) => a + b, 0) / slice.length;
+    });
+    const meanLabel = chart.getAttribute('aria-label');
+    assert.equal(
+      meanLabel,
+      `ts_mean(close, 10) signal over ${prices.length} days, ranging from ${fmt.format(Math.min(...meanSeries))} to ${fmt.format(Math.max(...meanSeries))}`,
+    );
+
+    // Switch to ts_delta(close, 5): first 5 days are warm-up (null) and excluded from low/high
+    choices[1].click();
+    const deltaPoints = prices.slice(5).map((value, idx) => value - prices[idx]);
+    const deltaLabel = chart.getAttribute('aria-label');
+    assert.equal(
+      deltaLabel,
+      `ts_delta(close, 5) signal over ${prices.length} days (5 warm-up days excluded), ranging from ${fmt.format(Math.min(...deltaPoints))} to ${fmt.format(Math.max(...deltaPoints))}`,
+    );
+
+    // Scrubbing slider updates aria-valuetext without mutating #chart aria-label
+    slider.value = '3';
+    slider.oninput();
+    assert.equal(slider.getAttribute('aria-valuetext'), 'Day 3 · Awaiting history');
+    assert.equal(chart.getAttribute('aria-label'), deltaLabel);
+
+    // Switch to ts_max(close, 20)
+    choices[2].click();
+    const maxSeries = prices.map((_, i) => Math.max(...prices.slice(Math.max(0, i + 1 - 20), i + 1)));
+    assert.equal(
+      chart.getAttribute('aria-label'),
+      `ts_max(close, 20) signal over ${prices.length} days, ranging from ${fmt.format(Math.min(...maxSeries))} to ${fmt.format(Math.max(...maxSeries))}`,
+    );
+  });
+
+  it('sets #chart aria-label to unavailable state when /prices.csv fails to load', async () => {
+    const httpFailure = await mountExamples({
+      caseName: 'fetch-http-error',
+      fetchImpl: async () => ({ ok: false, status: 500 }),
+    });
+    try {
+      assert.equal(httpFailure.chart.getAttribute('aria-label'), 'Sample chart unavailable. Reload to retry.');
+      assert.equal(httpFailure.description.textContent, 'Sample unavailable. Reload to retry.');
+
+      // Clicking another expression after failure keeps the unavailable label intact
+      httpFailure.choices[1].click();
+      assert.equal(httpFailure.chart.getAttribute('aria-label'), 'Sample chart unavailable. Reload to retry.');
+    } finally {
+      httpFailure.cleanup();
+    }
+
+    const networkFailure = await mountExamples({
+      caseName: 'fetch-network-error',
+      fetchImpl: async () => {
+        throw new Error('Network down');
+      },
+    });
+    try {
+      assert.equal(networkFailure.chart.getAttribute('aria-label'), 'Sample chart unavailable. Reload to retry.');
+      assert.equal(networkFailure.description.textContent, 'Sample unavailable. Reload to retry.');
+    } finally {
+      networkFailure.cleanup();
+    }
+  });
+
+  it('advertises only modifier search shortcuts (Control+k Meta+k) across every built HTML route', () => {
+    const htmlFiles = [];
+    const walk = dir => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith('.html')) htmlFiles.push(full);
+      }
+    };
+    walk(distDir);
+    assert.ok(htmlFiles.length >= 21, `Expected at least 21 built HTML files, found ${htmlFiles.length}`);
+
+    for (const file of htmlFiles) {
+      const html = readFileSync(file, 'utf8');
+      assert.match(
+        html,
+        /<button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="Control\+k Meta\+k" aria-haspopup="dialog">[\s\S]*?<kbd>Ctrl\+K<\/kbd><\/button>/,
+        `Expected modifier-only search shortcut button in ${path.relative(distDir, file)}`,
+      );
+      assert.doesNotMatch(
+        html,
+        /aria-keyshortcuts="[^"]*\//,
+        `Unexpected slash shortcut in aria-keyshortcuts in ${path.relative(distDir, file)}`,
+      );
+    }
+  });
+
+  it('ignores unmodified slash and opens or refocuses search only on Ctrl+K / Meta+K / click', async () => {
+    const appSource = readFileSync(path.join(pagesDir, 'public', 'app.js'), 'utf8');
+
+    function mountApp({ platform = 'Linux x86_64', userAgentDataPlatform } = {}) {
+      const docListeners = new Map();
+      const kbd = { textContent: 'Ctrl+K' };
+      const openSearchBtn = makeElement();
+      openSearchBtn.querySelector = sel => (sel === 'kbd' ? kbd : null);
+
+      const closeSearchBtn = makeElement();
+      const searchInput = makeElement();
+      let focusCount = 0;
+      let selectCount = 0;
+      searchInput.focus = () => { focusCount += 1; };
+      searchInput.select = () => { selectCount += 1; };
+
+      const statusText = makeElement();
+      const results = makeElement();
+      results.replaceChildren = () => {};
+      results.scrollTop = 0;
+
+      const dialog = makeElement();
+      dialog.open = false;
+      dialog.showModal = () => { dialog.open = true; };
+      dialog.close = () => { dialog.open = false; };
+      dialog.querySelector = sel => {
+        if (sel === 'input') return searchInput;
+        if (sel === '.search-status') return statusText;
+        if (sel === '.results') return results;
+        if (sel === '.close-search') return closeSearchBtn;
+        return null;
+      };
+
+      const theme = makeElement();
+      const metaTheme = { content: '' };
+      const menuButton = makeElement();
+      menuButton.focus = () => {};
+      const menu = makeElement();
+      menu.hidden = true;
+      const notice = makeElement();
+
+      const document = {
+        documentElement: { dataset: { theme: 'dark' } },
+        querySelector(sel) {
+          if (sel === '.theme') return theme;
+          if (sel === 'meta[name="theme-color"]') return metaTheme;
+          if (sel === '.menu') return menuButton;
+          if (sel === '#mobile-nav') return menu;
+          if (sel === '.search-dialog') return dialog;
+          if (sel === '.open-search') return openSearchBtn;
+          if (sel === '.notice') return notice;
+          if (sel === '.toc') return null;
+          return null;
+        },
+        querySelectorAll: () => [],
+        addEventListener(type, fn) {
+          if (!docListeners.has(type)) docListeners.set(type, []);
+          docListeners.get(type).push(fn);
+        },
+      };
+
+      const context = {
+        document,
+        navigator: {
+          platform,
+          ...(userAgentDataPlatform ? { userAgentData: { platform: userAgentDataPlatform } } : {}),
+        },
+        matchMedia: () => ({ addEventListener: () => {} }),
+        fetch: async () => ({ ok: true, json: async () => [] }),
+        localStorage: { setItem: () => {} },
+        setTimeout,
+        clearTimeout,
+      };
+
+      vm.runInNewContext(appSource, context);
+
+      const dispatchKeydown = init => {
+        let prevented = false;
+        const event = {
+          key: '',
+          ctrlKey: false,
+          metaKey: false,
+          target: { closest: () => null, matches: () => false },
+          preventDefault() { prevented = true; },
+          ...init,
+        };
+        for (const fn of docListeners.get('keydown') ?? []) fn(event);
+        return { prevented };
+      };
+
+      return {
+        kbd,
+        dialog,
+        openSearchBtn,
+        dispatchKeydown,
+        get focusCount() { return focusCount; },
+        get selectCount() { return selectCount; },
+      };
+    }
+
+    const linux = mountApp({ platform: 'Linux x86_64' });
+    assert.equal(linux.kbd.textContent, 'Ctrl+K');
+
+    // Unmodified slash must not open search or preventDefault
+    const slashEvent = linux.dispatchKeydown({ key: '/' });
+    assert.equal(slashEvent.prevented, false);
+    assert.equal(linux.dialog.open, false);
+    assert.equal(linux.focusCount, 0);
+
+    // Ctrl+K opens search and focuses/selects input
+    const ctrlK = linux.dispatchKeydown({ key: 'k', ctrlKey: true });
+    assert.equal(ctrlK.prevented, true);
+    assert.equal(linux.dialog.open, true);
+    assert.equal(linux.focusCount, 1);
+    assert.equal(linux.selectCount, 1);
+
+    // Meta+K while dialog is already open refocuses the input
+    const metaKWhileOpen = linux.dispatchKeydown({ key: 'K', metaKey: true });
+    assert.equal(metaKWhileOpen.prevented, true);
+    assert.equal(linux.dialog.open, true);
+    assert.equal(linux.focusCount, 2);
+
+    // Closing dialog and clicking button opens search again
+    linux.dialog.close();
+    linux.openSearchBtn.click();
+    assert.equal(linux.dialog.open, true);
+
+    // Apple platforms display Cmd+K
+    const mac = mountApp({ platform: 'MacIntel', userAgentDataPlatform: 'macOS' });
+    assert.equal(mac.kbd.textContent, 'Cmd+K');
+  });
+});

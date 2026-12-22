@@ -234,10 +234,12 @@ def build_features_pv1(
     classification = pl.read_parquet(client.local_path(CLASSIFICATION_KEY))
     out_root = client.local_path(UPLOAD_PREFIX.rstrip("/"))
     names = build_pv1(panel, classification, out_root, years, fields)
-    for field in names:
-        for year in years:
-            for suffix in ("parquet", "meta.json"):
-                path = out_root / field / f"year={year}.{suffix}"
-                if path.exists():
-                    client.put_file(path, f"{UPLOAD_PREFIX}{field}/{path.name}")
+    uploads = [
+        (path, f"{UPLOAD_PREFIX}{field}/{path.name}")
+        for field in names
+        for year in years
+        for suffix in ("parquet", "meta.json")
+        if (path := out_root / field / f"year={year}.{suffix}").exists()
+    ]
+    client.put_files(uploads)
     return names

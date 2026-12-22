@@ -28,7 +28,7 @@ from alphalab.sim.calibration_evidence import CalibrationEvidenceError, require_
 from alphalab.sim.engine import simulate
 from alphalab.sim.metrics import metrics, yearly
 from alphalab.sim.settings import Conventions, SimSettings
-from alphalab.sim.store import FeatureStore
+from alphalab.sim.store import FeatureStore, UnreadableInput
 from tests.unit.sim.calib_expressions import CALIB_EXPRESSIONS
 from tests.unit.sim.conftest import put_field, put_matrix, put_universe, write_calendar
 
@@ -373,8 +373,9 @@ def test_missing_fields_do_not_hide_invalid_settings_or_feature_errors(synth):
 
     sig = next((root / "features" / "sig").glob("*.parquet"))
     sig.write_bytes(b"corrupt")
-    with pytest.raises(pl.exceptions.ComputeError):
+    with pytest.raises(UnreadableInput) as exc_info:
         calibrate._fit(alpha, CONV, FeatureStore(root))
+    assert isinstance(exc_info.value.__cause__, pl.exceptions.ComputeError)
 
 
 def test_operator_runtime_error_is_not_reported_as_missing_data(synth):

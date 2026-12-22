@@ -11,6 +11,7 @@ const operations = {
 };
 const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 });
 let prices;
+let failed = false;
 function plot(op, days) {
   const series = prices.map((value, i) => operations[op](prices.slice(Math.max(0, i + 1 - days), i + 1), prices[i - days]));
   const points = series.filter(v => v != null);
@@ -27,6 +28,8 @@ function plot(op, days) {
   const cursor = chart.querySelector('.cursor');
   const dot = chart.querySelector('circle');
   const first = series.length - points.length;
+  const warmup = first > 0 ? ` (${first} warm-up days excluded)` : '';
+  chart.setAttribute('aria-label', `${op}(close, ${days}) signal over ${series.length} days${warmup}, ranging from ${number.format(low)} to ${number.format(high)}`);
   slider.min = 1;
   slider.max = series.length;
   slider.value = series.length;
@@ -53,6 +56,7 @@ function selectExample() {
   for (const node of panels) node.hidden = node !== panel;
   title.textContent = `${op}(close, ${days})`;
   if (prices) plot(op, Number(days));
+  else if (!failed) chart.setAttribute('aria-label', `${op}(close, ${days}) chart on synthetic closing prices, loading`);
 }
 for (const choice of choices) {
   choice.addEventListener('click', () => {
@@ -70,5 +74,7 @@ try {
   prices = (await response.text()).trim().split('\n').slice(1).map(row => Number(row.split(',')[1]));
   selectExample();
 } catch {
+  failed = true;
+  chart.setAttribute('aria-label', 'Sample chart unavailable. Reload to retry.');
   description.textContent = 'Sample unavailable. Reload to retry.';
 }

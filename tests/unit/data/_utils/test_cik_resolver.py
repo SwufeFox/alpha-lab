@@ -3,12 +3,15 @@ Unit tests for storage.cik_resolver module
 Tests CIKResolver functionality against SecurityMaster-backed data.
 """
 import datetime as dt
-from unittest.mock import Mock
+import threading
+import time
+from unittest.mock import Mock, patch
 
 import polars as pl
 import pytest
 
 from alphalab.data._utils import CIKResolver
+from alphalab.data.master.security_master import SecurityMaster
 
 
 class TestCIKResolver:
@@ -250,3 +253,56 @@ class TestCIKResolver:
         assert stats['total_entries'] == 3
         assert stats['cached_ciks'] == 2
         assert stats['null_entries'] == 1
+
+    def test_batch_prefetch_ciks_2025_200_symbols_single_sec_request(self):
+        """200 symbols in year=2025 with batch_size=100 triggers exactly 1 SEC HTTP request."""
+        symbols = [f"SYM{i:03d}" for i in range(200)]
+        payload = {
+            "fields": ["cik", "name", "ticker", "exchange"],
+            "data": [
+                [100000 + i, f"Company {i}", sym, "Nasdaq"]
+                for i, sym in enumerate(symbols)
+            ],
+        }
+
+        def slow_get(*args, **kwargs):
+            time.sleep(0.01)
+            resp = Mock()
+            resp.json.return_value = payload
+            return resp
+
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+        sm._sec_exchange_mapping = None
+        sm._sec_exchange_lock = threading.Lock()
+        sm._sec_rate_limiter = Mock()
+
+        resolver = CIKResolver(security_master=sm, logger=Mock())
+
+        with patch(
+            "alphalab.data.master.security_master.requests.get",
+            side_effect=slow_get,
+        ) as mock_get:
+            result = resolver.batch_prefetch_ciks(symbols, year=2025, batch_size=100)
+
+        assert mock_get.call_count == 1
+        assert sm._sec_rate_limiter.acquire.call_count == 1
+        assert len(result) == 200
+        assert result["SYM000"] == "0000100000"
+        assert result["SYM199"] == "0000100199"
+
+    def test_batch_prefetch_ciks_2025_prewarm_failure_logs_debug_and_falls_back(self):
+        """Pre-warm error in batch_prefetch_ciks logs at debug level and falls back to master_tb."""
+        security_master = Mock()
+        security_master._fetch_sec_exchange_mapping.side_effect = RuntimeError("sec timeout")
+        security_master.get_security_id.return_value = "sid_1"
+        security_master.master_tb = self._make_master_tb("sid_1", 320193)
+
+        logger = Mock()
+        resolver = CIKResolver(security_master=security_master, logger=logger)
+
+        result = resolver.batch_prefetch_ciks(["AAPL"], year=2025, batch_size=2)
+
+        assert result == {"AAPL": "0000320193"}
+        debug_messages = [str(call) for call in logger.debug.call_args_list]
+        assert any("pre-warm failed" in msg.lower() for msg in debug_messages)

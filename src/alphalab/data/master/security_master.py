@@ -2,6 +2,7 @@ import datetime as dt
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Set, Tuple
@@ -36,6 +37,10 @@ GICS_MAPPING_PATH = _SOURCE_MASTER_PATH.with_name("morningstar_to_gics.yaml")
 def _normalize_ticker(ticker: str) -> str:
     """Remove separators and uppercase: 'BRK.B' -> 'BRKB', 'BRK-B' -> 'BRKB'."""
     return ticker.replace('.', '').replace('-', '').upper()
+
+
+# Fallback lock for lazy lock initialization on SecurityMaster.__new__ instances
+_SEC_EXCHANGE_INIT_LOCK = threading.Lock()
 
 
 # OpenFIGI rate limits (with API key: 25 req/6s, 100 jobs/req)
@@ -201,11 +206,16 @@ class SecurityMaster:
     # CRSP data coverage end date
     CRSP_LATEST_DATE = '2024-12-31'
 
-    def __init__(self, local_path: Optional[Path] = None):
+    def __init__(
+        self,
+        local_path: Optional[Path] = None,
+        sec_rate_limiter: Optional[RateLimiter] = None,
+    ):
         """
         Initialize SecurityMaster from local parquet.
 
         :param local_path: Path to local parquet file (default: data/meta/master/security_master.parquet)
+        :param sec_rate_limiter: Optional shared RateLimiter for SEC API requests
         """
         self.logger = setup_logger(
             name="master.SecurityMaster",
@@ -216,6 +226,13 @@ class SecurityMaster:
 
         # Cache for GICS mapping (loaded on-demand)
         self._gics_mapping: Optional[Dict] = None
+
+        # Thread-safe cache and rate limiter for SEC exchange mapping
+        self._sec_exchange_mapping: Optional[pl.DataFrame] = None
+        self._sec_exchange_lock = threading.Lock()
+        self._sec_rate_limiter = (
+            sec_rate_limiter if sec_rate_limiter is not None else RateLimiter(max_rate=9.5)
+        )
 
         if local_path is None:
             local_path = LOCAL_MASTER_PATH
@@ -264,49 +281,76 @@ class SecurityMaster:
         if not row_dict.get('company') or row_dict['company'] == '':
             row_dict['company'] = sec_info.get('company')
 
-    def _fetch_sec_exchange_mapping(self) -> pl.DataFrame:
+    def _fetch_sec_exchange_mapping(self, refresh: bool = False) -> pl.DataFrame:
         """
         Fetch SEC company tickers with exchange info.
 
         Uses company_tickers_exchange.json which provides exchange field.
+        Results are cached per SecurityMaster instance with thread-safe locking.
         Returns DataFrame with columns: [ticker, cik, company, exchange]
+
+        :param refresh: If True, bypass cache and re-fetch fresh SEC data
         """
-        url = "https://www.sec.gov/files/company_tickers_exchange.json"
-        headers = {'User-Agent': os.getenv('SEC_USER_AGENT', 'name@example.com')}
+        if not refresh:
+            cached = getattr(self, "_sec_exchange_mapping", None)
+            if cached is not None:
+                return cached
 
-        self.logger.debug("Fetching SEC company tickers with exchange info...")
-        response = requests.get(url, headers=headers, timeout=30)
-        response.raise_for_status()
+        lock = getattr(self, "_sec_exchange_lock", None)
+        if lock is None:
+            with _SEC_EXCHANGE_INIT_LOCK:
+                lock = getattr(self, "_sec_exchange_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._sec_exchange_lock = lock
 
-        data = response.json()
-        # Columnar format: {"fields": ["cik", "name", "ticker", "exchange"], "data": [[...], ...]}
-        fields = data['fields']
-        cik_idx = fields.index('cik')
-        name_idx = fields.index('name')
-        ticker_idx = fields.index('ticker')
-        exchange_idx = fields.index('exchange')
+        with lock:
+            if not refresh:
+                cached = getattr(self, "_sec_exchange_mapping", None)
+                if cached is not None:
+                    return cached
 
-        records = []
-        for row in data['data']:
-            cik_raw = row[cik_idx]
-            ticker_raw = str(row[ticker_idx])
-            name = str(row[name_idx])
-            exchange = str(row[exchange_idx]) if row[exchange_idx] else None
+            rate_limiter = getattr(self, "_sec_rate_limiter", None)
+            if rate_limiter is not None:
+                rate_limiter.acquire()
 
-            ticker = _normalize_ticker(ticker_raw)
-            cik = str(cik_raw).zfill(10)
+            url = "https://www.sec.gov/files/company_tickers_exchange.json"
+            headers = {'User-Agent': os.getenv('SEC_USER_AGENT', 'name@example.com')}
 
-            if ticker and cik != '0000000000':
-                records.append({
-                    'ticker': ticker,
-                    'cik': cik,
-                    'company': name,
-                    'exchange': exchange,
-                })
+            self.logger.debug("Fetching SEC company tickers with exchange info...")
+            response = requests.get(url, headers=headers, timeout=30)
+            response.raise_for_status()
 
-        df = pl.DataFrame(records)
-        self.logger.debug(f"Loaded {len(df)} tickers from SEC (with exchange)")
-        return df
+            data = response.json()
+            # Columnar format: {"fields": ["cik", "name", "ticker", "exchange"], "data": [[...], ...]}
+            fields = data['fields']
+            cik_idx = fields.index('cik')
+            name_idx = fields.index('name')
+            ticker_idx = fields.index('ticker')
+            exchange_idx = fields.index('exchange')
+
+            records = []
+            for row in data['data']:
+                cik_raw = row[cik_idx]
+                ticker_raw = str(row[ticker_idx])
+                name = str(row[name_idx])
+                exchange = str(row[exchange_idx]) if row[exchange_idx] else None
+
+                ticker = _normalize_ticker(ticker_raw)
+                cik = str(cik_raw).zfill(10)
+
+                if ticker and cik != '0000000000':
+                    records.append({
+                        'ticker': ticker,
+                        'cik': cik,
+                        'company': name,
+                        'exchange': exchange,
+                    })
+
+            df = pl.DataFrame(records)
+            self._sec_exchange_mapping = df
+            self.logger.debug(f"Loaded {len(df)} tickers from SEC (with exchange)")
+            return df
 
     def _fetch_yfinance_metadata(self, tickers: List[str]) -> Dict[str, Dict[str, str]]:
         """
@@ -815,7 +859,7 @@ class SecurityMaster:
 
         # 1. Fetch SEC data with exchange info
         try:
-            sec_df = self._fetch_sec_exchange_mapping()
+            sec_df = self._fetch_sec_exchange_mapping(refresh=True)
         except Exception as e:
             self.logger.error(f"Failed to fetch SEC data: {e}")
             sec_df = pl.DataFrame({

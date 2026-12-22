@@ -297,6 +297,7 @@ def build_features_news18(
                 parts[f].append(long)
             del pairs, hit, mapped
         log.info("%d: %d entity-days, %d linked", year, n_pairs, n_linked)
+        uploads: list[tuple[Path, str]] = []
         for f in want:
             long = pl.concat(parts.pop(f)) if parts.get(f) else None
             if long is None or long.is_empty():
@@ -310,9 +311,10 @@ def build_features_news18(
             _write(wide, f, out_root, year, {**meta0, "rule": rule})
             for suffix in ("parquet", "meta.json"):
                 path = out_root / f / f"year={year}.{suffix}"
-                client.put_file(path, f"{UPLOAD_PREFIX}{f}/{path.name}")
+                uploads.append((path, f"{UPLOAD_PREFIX}{f}/{path.name}"))
             written[f] = None
             del long, wide
+        client.put_files(uploads)
         gc.collect()
         log.info("%d: %d fields written so far", year, len(written))
     return [f for f in want if f in written]

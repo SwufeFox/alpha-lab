@@ -34,9 +34,13 @@ function render(doc) {
     return id;
   }
   class Chapter extends Renderer {
+    section = doc.title;
+    tableCounts = new Map();
+    codeCounts = new Map();
     heading({ depth, tokens, text }) {
       const label = text.replaceAll('`', '');
       const id = anchor(label);
+      this.section = label;
       if (depth === 2) toc.push({ label, id });
       return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
     }
@@ -51,10 +55,17 @@ function render(doc) {
       }
       return super.link({ ...token, href });
     }
+    paragraph(token) {
+      if (token.tokens.length === 1 && token.tokens[0].type === 'image') {
+        return `${this.image(token.tokens[0])}\n`;
+      }
+      return super.paragraph(token);
+    }
     image(token) {
       const file = path.join(path.dirname(doc.file), token.href);
       if (file !== 'assets/image/dsl-architecture.svg') throw new Error(`Unexpected image: ${file}`);
-      return `<img src="/dsl-architecture.svg" loading="lazy" alt="${escape(token.text)}" width="900" height="600">`;
+      const captionId = 'dsl-architecture-caption';
+      return `<figure><img src="/dsl-architecture.svg" loading="lazy" alt="${escape(token.text)}" aria-describedby="${captionId}" width="900" height="600"><figcaption id="${captionId}">AlphaLab API architecture connecting User Code through Public API, Internal Modules, Core Classes, and the Data Layer to a wide-format Polars DataFrame output. See the structured breakdown below for all components and flows.</figcaption></figure>`;
     }
     table(token) {
       if (doc.file === 'fields.qmd' || doc.file === 'cli.qmd') {
@@ -64,10 +75,16 @@ function render(doc) {
           first.tokens.unshift({ type: 'html', text: `<span id="${id}"></span>` });
         }
       }
-      return `<div class="table-wrapper" tabindex="0">${super.table(token)}</div>`;
+      const count = (this.tableCounts.get(this.section) ?? 0) + 1;
+      this.tableCounts.set(this.section, count);
+      const label = count > 1 ? `${this.section} table ${count}` : `${this.section} table`;
+      return `<div class="table-wrapper" tabindex="0" role="region" aria-label="${escape(label)}">${super.table(token)}</div>`;
     }
     code({ text, lang = '' }) {
-      return codeBlock(text.replace(/^#\| .*\n/gm, ''), lang.replace(/[{}]/g, ''));
+      const count = (this.codeCounts.get(this.section) ?? 0) + 1;
+      this.codeCounts.set(this.section, count);
+      const context = count > 1 ? `${this.section} (${count})` : this.section;
+      return codeBlock(text.replace(/^#\| .*\n/gm, ''), lang.replace(/[{}]/g, ''), '', context);
     }
   }
   const markdown = new Marked().setOptions({ renderer: new Chapter() });
