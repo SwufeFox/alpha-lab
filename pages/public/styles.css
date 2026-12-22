@@ -193,8 +193,8 @@ article h3 { font-size: 21px; margin: 28px 0 12px; }
 article p, article li, article ul { margin-block: .65em; }
 article strong { color: var(--text); }
 article img { width: 100%; height: auto; border-radius: 6px; background: white; }
-article a { color: var(--accent); }
-article a:hover { text-decoration: underline; text-underline-offset: 4px; }
+article a, .crumb a { color: var(--accent); text-decoration-line: underline; text-underline-offset: .2em; text-decoration-thickness: 1px; text-decoration-skip-ink: auto; }
+article a:hover, article a:focus-visible, .crumb a:hover, .crumb a:focus-visible { text-decoration-thickness: 2px; }
 article hr { border: 0; border-top: 1px solid var(--border); margin-block: 40px; }
 article :target, article tr:has(:target) { background-color: var(--tint); }
 code, pre { font-family: var(--mono); font-weight: 400; }
@@ -208,9 +208,10 @@ th { background: var(--surface); color: var(--text); }
 td:first-child { white-space: nowrap; }
 td:not(:first-child) { min-width: 144px; }
 td:last-child { min-width: 230px; }
-.source { margin-top: 42px; color: var(--muted); }
+.source { margin-top: 42px; color: var(--muted); text-decoration-line: none; }
 .pager { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--border); gap: 30px; }
-.pager a { max-width: 48%; }
+.pager a { max-width: 48%; text-decoration-line: none; }
+.pager a:hover { text-decoration: underline; text-underline-offset: 4px; }
 .pager span { color: var(--muted); display: block; font-size: 13px; }
 .pager :last-child { text-align: right; }
 .snippet { margin-block: 24px; border-radius: 12px; border: 1px solid var(--border); overflow: hidden; background: var(--surface); }
