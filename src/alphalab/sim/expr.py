@@ -258,9 +258,9 @@ def result_fields(expr: str, known: Iterable[str]) -> set[str]:
 
 def is_operator_name(name: str) -> bool:
     """Whether the DSL evaluator resolves ``name``, when no variable holds it, to a function (a builtin such as
-    ``abs``, the ``ops`` namespace, or a callable of the operators module: ``SafeEvaluator.visit_Name``), or it is
-    a BRAIN spelling that ``prepare`` maps to one (``ts_std_dev``)."""
-    return name in _BUILTINS or name == "ops" or name in BRAIN_TO_LOCAL or callable(getattr(operators, name, None))
+    ``abs``, the ``ops`` namespace, or a public operator in ``operators.__all__``: ``SafeEvaluator.visit_Name``), or
+    it is a BRAIN spelling that ``prepare`` maps to one (``ts_std_dev``)."""
+    return name in _BUILTINS or name == "ops" or name in BRAIN_TO_LOCAL or name in operators.__all__
 
 
 def renamed_operators(expr: str, allowed: Iterable[str] = (), fields: Iterable[str] = ()) -> list[str]:
