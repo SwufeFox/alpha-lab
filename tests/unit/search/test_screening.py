@@ -873,3 +873,64 @@ def test_a_resumed_run_refuses_another_config_or_pool_setup(snap, tmp_path, monk
     with pytest.raises(IncompatibleCheckpoint, match="pool statuses"):
         screen_generation(_run(snap, tmp_path), g2, snap, pool, against={"pooled"})
     assert _run(snap, tmp_path).spent == 1  # nothing more was charged
+
+
+def test_custom_statuses_excluding_submitted_evaluates_each_set_in_one_pass(tmp_path, monkeypatch):
+    from alphalab.brain.pool.admission import PoolCorrIndex
+
+    p = _pnl(3.0, seed=10)
+    unrelated = _pnl(2.0, seed=11)
+    pool = Pool(tmp_path)
+    pooled_id = add_member(pool, _series(unrelated), status="pooled")
+    submitted_id = add_member(pool, _series(p), status="submitted")
+
+    view = PoolView.of(pool, statuses={"pooled"})
+    assert view.against == (pooled_id,) and view.submitted == (submitted_id,)
+
+    calls = []
+    orig_corrs = PoolCorrIndex.corrs
+
+    def spy_corrs(self, new_pnl, window_years=4):
+        calls.append(len(new_pnl))
+        return orig_corrs(self, new_pnl, window_years=window_years)
+
+    monkeypatch.setattr(PoolCorrIndex, "corrs", spy_corrs)
+    r = evaluate(sim(pnl=p), subs(3.0), pool=pool, view=view, cfg=CFG)
+
+    # Single correlation pass computes both against and submitted
+    assert len(calls) == 1
+    assert r.correlation.passed and r.correlation.max_corr_id == pooled_id and r.correlation.blocking == []
+    assert r.max_corr_submitted == pytest.approx(1.0, abs=1e-12)
+
+
+def test_screen_generation_reuses_single_corr_index_across_candidates(snap, tmp_path, monkeypatch):
+    from alphalab.brain.pool.admission import PoolCorrIndex
+
+    monkeypatch.setattr(SearchSnapshot, "simulate", _fake_simulate())
+    pool = Pool(tmp_path / "pool")
+    add_member(pool, _series(_pnl(2.0, 21)), status="pooled")
+    add_member(pool, _series(_pnl(2.0, 22)), status="submitted")
+
+    init_count = 0
+    corrs_count = 0
+    orig_init = PoolCorrIndex.__init__
+    orig_corrs = PoolCorrIndex.corrs
+
+    def spy_init(self, others):
+        nonlocal init_count
+        init_count += 1
+        return orig_init(self, others)
+
+    def spy_corrs(self, new_pnl, window_years=4):
+        nonlocal corrs_count
+        corrs_count += 1
+        return orig_corrs(self, new_pnl, window_years=window_years)
+
+    monkeypatch.setattr(PoolCorrIndex, "__init__", spy_init)
+    monkeypatch.setattr(PoolCorrIndex, "corrs", spy_corrs)
+
+    g = _snap_gen(snap, limit=3)
+    out = screen_generation(_run(snap, tmp_path), g, snap, pool)
+    assert len(out.results) == 3
+    assert init_count == 1  # built once for the generation
+    assert corrs_count == 3  # one pass per candidate (no duplicate submitted pass)
