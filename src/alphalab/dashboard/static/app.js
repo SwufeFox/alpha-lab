@@ -41,6 +41,16 @@ let plotBounds = null;
 let evaluatedRun = null;
 let runCheck = null;
 let savedCheck = null;
+let correlationRequestId = 0;
+let correlationAbortController = null;
+
+function cancelCorrelationRequest() {
+  correlationRequestId += 1;
+  if (correlationAbortController) {
+    correlationAbortController.abort();
+    correlationAbortController = null;
+  }
+}
 
 function readRun() {
   return {
@@ -89,8 +99,9 @@ class RequestError extends Error {
   }
 }
 
-async function request(url, method = "GET", data) {
+async function request(url, method = "GET", data, signal) {
   const options = {method, headers: {Accept: "application/json"}};
+  if (signal) options.signal = signal;
   if (data !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(data);
@@ -233,12 +244,33 @@ function initialize() {
 }
 
 function resetDraft() {
+  cancelCorrelationRequest();
   useDetails(null);
   versions = [];
   savedCheck = null;
   useVersion(null);
   renderAlphaOptions();
   renderEvaluation(null);
+}
+
+async function loadSavedCorrelations(alpha, latest) {
+  cancelCorrelationRequest();
+  const requestId = correlationRequestId;
+  const controller = new AbortController();
+  correlationAbortController = controller;
+  try {
+    const rows = await request(`${alphaURL(alpha)}/correlations`, "GET", undefined, controller.signal);
+    if (requestId !== correlationRequestId || activeAlpha !== alpha || versions[0] !== latest) return;
+    savedCheck = rows;
+    if (!evaluatedRun) renderSavedCorrelations();
+  } catch (error) {
+    if (error?.name === "AbortError" || requestId !== correlationRequestId || activeAlpha !== alpha || versions[0] !== latest) {
+      return;
+    }
+    showError(error.message);
+  } finally {
+    if (correlationAbortController === controller) correlationAbortController = null;
+  }
 }
 
 async function selectAlpha() {
@@ -248,24 +280,25 @@ async function selectAlpha() {
     ui["alpha-select"].value = activeAlpha?.id ?? "";
     return;
   }
+  let latest = null;
   try {
     await perform("Loading alpha…", async () => {
+      cancelCorrelationRequest();
       const path = alphaURL(next);
-      const [versionResult, correlationResult] = await Promise.allSettled([
-        request(`${path}/versions`), request(`${path}/correlations`),
-      ]);
-      if (versionResult.status === "rejected") throw versionResult.reason;
-      versions = versionResult.value.sort((a, b) => b.version - a.version);
+      const rows = await request(`${path}/versions`);
+      versions = rows.sort((a, b) => b.version - a.version);
       useDetails(next);
-      const latest = versions[0];
-      savedCheck = latest && correlationResult.status === "fulfilled" ? correlationResult.value : null;
-      useVersion(latest ?? null);
+      latest = versions[0] ?? null;
+      savedCheck = null;
+      useVersion(latest);
       renderEvaluation(null);
-      if (latest && correlationResult.status === "rejected") throw correlationResult.reason;
       return "Alpha loaded";
     });
   } finally {
     ui["alpha-select"].value = activeAlpha?.id ?? "";
+  }
+  if (activeAlpha === next && latest) {
+    loadSavedCorrelations(next, latest);
   }
 }
 
@@ -331,6 +364,7 @@ async function saveDetails() {
 async function saveVersion() {
   if (!validateRun() || (!activeAlpha && !validateDetails())) return;
   await perform("Saving version…", async () => {
+    cancelCorrelationRequest();
     const input = readRun();
     if (!activeAlpha) {
       const created = await request("/api/alphas", "POST", readDetails());
@@ -350,6 +384,7 @@ async function saveVersion() {
 function deleteAlpha() {
   if (!activeAlpha || !window.confirm(`Delete “${activeAlpha.name}” and all its versions?`)) return;
   return perform("Deleting alpha…", async () => {
+    cancelCorrelationRequest();
     await request(alphaURL(activeAlpha), "DELETE");
     alphas = alphas.filter(alpha => alpha !== activeAlpha);
     resetDraft();
@@ -359,6 +394,7 @@ function deleteAlpha() {
 
 function submitAlpha() {
   return perform("Checking saved version…", async () => {
+    cancelCorrelationRequest();
     try {
       const result = await request(`${alphaURL(activeAlpha)}/submit`, "POST");
       savedCheck = result.correlations;
@@ -378,6 +414,7 @@ function submitAlpha() {
 function evaluate() {
   if (ui.run.disabled || !validateRun()) return;
   return perform("Running backtest…", async () => {
+    cancelCorrelationRequest();
     const input = readRun();
     const data = await request("/api/evaluate", "POST", input);
     renderEvaluation(data, input);
