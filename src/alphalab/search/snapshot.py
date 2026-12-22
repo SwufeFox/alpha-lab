@@ -81,13 +81,23 @@ from alphalab.search.run_state import SnapshotRef
 from alphalab.sim.engine import WARMUP_SESSIONS, SimResult, simulate
 from alphalab.sim.expr import variable_names
 from alphalab.sim.settings import Conventions, SimSettings
-from alphalab.sim.store import FeatureStore, InputChanged, UnreadableInput
+from alphalab.sim.store import (
+    _FRAME_CACHE_BYTES,
+    _MASK_CACHE_BYTES,
+    _PREPARED_INPUT_BYTES,
+    FeatureStore,
+    InputChanged,
+    UnreadableInput,
+)
 
 SELECTION_START, SELECTION_END = date(2014, 1, 1), date(2023, 12, 31)
 HOLDOUT_START = date(2024, 1, 1)
 DATASETS = ("pv1", "fundamental6", "fundamental2")
 SEARCH_UNIVERSE = "TOP3000"  # FeatureStore takes every window's securities (its columns) from it
 UNIVERSES = (SEARCH_UNIVERSE, "TOP1000", "TOP500")  # the search universe first, then the sub-universe checks
+_SNAPSHOT_FRAME_CACHE_BYTES = _FRAME_CACHE_BYTES  # 512 MiB: keeps combined caches well inside MemoryMax=3G
+_SNAPSHOT_MASK_CACHE_BYTES = _MASK_CACHE_BYTES  # 64 MiB: dedicated boolean universe masks
+_SNAPSHOT_INPUT_CACHE_BYTES = _PREPARED_INPUT_BYTES  # 256 MiB: prepared (shifted/masked) expression inputs
 VERIFIED = frozenset({"replicated", "approximated"})
 PV1_INTERNAL = frozenset(f for f in PV1_FIELDS if f.startswith("_"))  # simulator inputs, not search fields
 EXCLUDED = {  # verified in the field map, but not usable as stored (ENG-251)
@@ -456,6 +466,11 @@ def load_snapshot(
                             f"window takes its securities from it")
     store = FeatureStore.from_env(fetch_missing=True) if store is None else store.snapshot_view()
     store.lean = True  # its own store, read for the same windows run after run: cache those, not their sources
+    store.set_cache_budgets(
+        frame_bytes=_SNAPSHOT_FRAME_CACHE_BYTES,
+        mask_bytes=_SNAPSHOT_MASK_CACHE_BYTES,
+        input_bytes=_SNAPSHOT_INPUT_CACHE_BYTES,
+    )
     conv = Conventions.load() if conventions is None else conventions
     if conv.price_adjustment != "raw":
         raise SnapshotError(f"price_adjustment must be 'raw', got {conv.price_adjustment!r}: back-adjusted levels are "
