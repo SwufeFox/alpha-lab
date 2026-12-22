@@ -7,6 +7,8 @@ Uses numba-optimized kernels for performance.
 import numpy as np
 import polars as pl
 
+from alphalab.dsl.operators import _numba_kernels as kernels
+
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
@@ -36,34 +38,34 @@ def trade_when(
     Returns:
         Wide DataFrame with conditional alpha values
     """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from alphalab.dsl.operators._numba_kernels import trade_when_column
-
-    date_col = trigger_trade.columns[0]
-    value_cols = _get_value_cols(trigger_trade)
-
-    # Extract arrays
-    trade_values = trigger_trade.select(value_cols).to_numpy().astype(np.float64)
-    alpha_values = alpha.select(value_cols).to_numpy().astype(np.float64)
-
-    # Handle scalar exit
-    if isinstance(trigger_exit, (int, float)):
-        exit_values = np.full_like(trade_values, trigger_exit)
-    else:
-        exit_values = trigger_exit.select(value_cols).to_numpy().astype(np.float64)
-
-    def process_col(idx: int) -> tuple[str, np.ndarray]:
-        return (
-            value_cols[idx],
-            trade_when_column(
-                trade_values[:, idx],
-                alpha_values[:, idx],
-                exit_values[:, idx],
-            ),
+    date_col, *columns = trigger_trade.columns
+    if not columns:
+        return trigger_trade.select(date_col)
+    if trigger_trade.height == 0:
+        return pl.DataFrame(
+            {
+                date_col: trigger_trade[date_col],
+                **{col: pl.Series([], dtype=pl.Float64) for col in columns},
+            }
         )
 
-    with ThreadPoolExecutor(max_workers=min(8, len(value_cols))) as executor:
-        col_results = dict(executor.map(process_col, range(len(value_cols))))
+    trade_values = np.ascontiguousarray(
+        trigger_trade.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
+    )
+    alpha_values = np.ascontiguousarray(
+        alpha.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
+    )
 
-    return pl.DataFrame({date_col: trigger_trade[date_col], **col_results})
+    if isinstance(trigger_exit, (int, float)):
+        result = kernels.trade_when_scalar_exit_columns(
+            trade_values, alpha_values, float(trigger_exit)
+        )
+    else:
+        exit_values = np.ascontiguousarray(
+            trigger_exit.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
+        )
+        result = kernels.trade_when_columns(trade_values, alpha_values, exit_values)
+
+    return pl.DataFrame(result.T, schema=columns, orient="row").insert_column(
+        0, trigger_trade[date_col]
+    )
