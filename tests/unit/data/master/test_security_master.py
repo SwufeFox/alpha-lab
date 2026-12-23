@@ -1351,3 +1351,212 @@ class TestOpenFIGIRetryBehavior:
 
         assert call_count == 2
         assert result['AAPL'] == 'FIGI1'
+
+
+class TestSecurityMasterLazyIndexes:
+    """Test lazy hash indexes, invalidation, thread safety, and DEBUG logging guard."""
+
+    def test_replacing_master_tb_invalidates_cached_indexes(self):
+        """Replacing sm.master_tb invalidates cached indexes and returns newly added rows."""
+        initial_tb = pl.DataFrame({
+            'security_id': [101],
+            'symbol': ['AAA'],
+            'company': ['Alpha Corp'],
+            'cik': ['0000000101'],
+            'start_date': [dt.date(2020, 1, 1)],
+            'end_date': [dt.date(2024, 12, 31)],
+        })
+        sm = _make_security_master(initial_tb)
+
+        # Warm the index cache
+        assert sm.get_security_id('AAA', '2024-06-30', auto_resolve=False) == 101
+        assert sm.sid_to_info(101, '2024-06-30', info='company') == 'Alpha Corp'
+        assert sm.get_symbol_history(101) == [('AAA', '2020-01-01', '2024-12-31')]
+        with pytest.raises(ValueError, match="Symbol NEWCO not found"):
+            sm.get_security_id('NEWCO', '2025-06-30', auto_resolve=False)
+
+        # Replace master_tb directly with updated + newly added rows
+        updated_tb = pl.DataFrame({
+            'security_id': [101, 202],
+            'symbol': ['AAA', 'NEWCO'],
+            'company': ['Alpha Corp Updated', 'NewCo Inc'],
+            'cik': ['0000000101', '0000000202'],
+            'start_date': [dt.date(2020, 1, 1), dt.date(2025, 1, 1)],
+            'end_date': [dt.date(2025, 12, 31), dt.date(2025, 12, 31)],
+        })
+        sm.master_tb = updated_tb
+
+        assert sm.get_security_id('NEWCO', '2025-06-30', auto_resolve=False) == 202
+        assert sm.sid_to_info(202, '2025-06-30', info='company') == 'NewCo Inc'
+        assert sm.sid_to_info(101, '2025-06-30', info='company') == 'Alpha Corp Updated'
+        assert sm.get_symbol_history(202) == [('NEWCO', '2025-01-01', '2025-12-31')]
+
+    def test_auto_resolve_skips_sid_to_info_at_info_level_and_logs_at_debug(self, caplog):
+        """auto_resolve skips sid_to_info when logger is INFO and logs when DEBUG is enabled."""
+        import logging
+
+        master_tb = pl.DataFrame({
+            'security_id': [101, 101],
+            'symbol': ['FB', 'META'],
+            'company': ['Meta Platforms', 'Meta Platforms'],
+            'cik': ['0001326801', '0001326801'],
+            'start_date': [dt.date(2012, 5, 18), dt.date(2022, 6, 9)],
+            'end_date': [dt.date(2022, 6, 8), dt.date(2024, 12, 31)],
+        })
+        real_logger = logging.getLogger('test.security_master.auto_resolve_guard')
+        real_logger.setLevel(logging.INFO)
+        sm = _make_security_master(master_tb, logger=real_logger)
+
+        with patch.object(sm, 'sid_to_info', wraps=sm.sid_to_info) as spy_info:
+            assert sm.auto_resolve('FB', '2024-06-30') == 101
+            spy_info.assert_not_called()
+
+        real_logger.setLevel(logging.DEBUG)
+        with caplog.at_level(logging.DEBUG, logger='test.security_master.auto_resolve_guard'):
+            with patch.object(sm, 'sid_to_info', wraps=sm.sid_to_info) as spy_info:
+                assert sm.auto_resolve('FB', '2024-06-30') == 101
+                assert spy_info.call_count == 2
+
+        assert any("auto_resolve triggered for symbol='FB'" in rec.message for rec in caplog.records)
+
+    def test_lazy_index_concurrent_100_threads_builds_once(self):
+        """100 concurrent threads on a cold __new__ SecurityMaster build indexes exactly once."""
+        master_tb = pl.DataFrame({
+            'security_id': [101, 102],
+            'symbol': ['AAPL', 'MSFT'],
+            'start_date': [dt.date(2020, 1, 1), dt.date(2020, 1, 1)],
+            'end_date': [dt.date(2025, 12, 31), dt.date(2025, 12, 31)],
+        })
+        sm = _make_security_master(master_tb)
+
+        build_calls = 0
+        orig_build = SecurityMaster._build_indexes
+
+        def slow_build(df):
+            nonlocal build_calls
+            build_calls += 1
+            time.sleep(0.02)
+            return orig_build(df)
+
+        barrier = threading.Barrier(100)
+
+        def worker(i: int) -> int:
+            barrier.wait()
+            sym = 'AAPL' if i % 2 == 0 else 'MSFT'
+            return sm.get_security_id(sym, '2024-06-30', auto_resolve=False)
+
+        with patch.object(SecurityMaster, '_build_indexes', side_effect=slow_build):
+            with ThreadPoolExecutor(max_workers=100) as executor:
+                results = list(executor.map(worker, range(100)))
+
+        assert build_calls == 1
+        assert all(
+            res == (101 if i % 2 == 0 else 102)
+            for i, res in enumerate(results)
+        )
+
+    def test_lookup_sec_cik_caches_and_refreshes(self):
+        """_lookup_sec_cik uses cached dict and updates on refresh=True."""
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+
+        resp1 = Mock()
+        resp1.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [
+                [320193, 'Apple Inc', 'AAPL', 'Nasdaq'],
+                [999999, 'Apple Duplicate', 'AAPL', 'NYSE'],
+            ],
+        }
+        resp2 = Mock()
+        resp2.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [
+                [789019, 'Microsoft Corp', 'MSFT', 'Nasdaq'],
+            ],
+        }
+
+        with patch('alphalab.data.master.security_master.requests.get', side_effect=[resp1, resp2]) as mock_get:
+            # First-match semantics preserved
+            assert sm._lookup_sec_cik('AAPL') == '0000320193'
+            assert sm._lookup_sec_cik('MISSING') is None
+            assert mock_get.call_count == 1
+
+            # Refresh updates the cached dict
+            sm._fetch_sec_exchange_mapping(refresh=True)
+            assert sm._lookup_sec_cik('MSFT') == '0000789019'
+            assert sm._lookup_sec_cik('AAPL') is None
+            assert mock_get.call_count == 2
+
+    @given(
+        rows=st.lists(
+            st.tuples(
+                st.one_of(st.none(), st.integers(min_value=1, max_value=5)),
+                st.one_of(st.none(), st.sampled_from(['AAA', 'BBB', 'CCC'])),
+                st.integers(min_value=2018, max_value=2022),
+                st.integers(min_value=0, max_value=3),
+                st.one_of(st.none(), st.sampled_from(['0000000001', '0000000002'])),
+            ),
+            min_size=1,
+            max_size=12,
+        ),
+        query_sym=st.sampled_from(['AAA', 'BBB', 'CCC', 'DDD']),
+        query_year=st.integers(min_value=2018, max_value=2025),
+    )
+    def test_indexed_lookups_match_polars_reference_property(self, rows, query_sym, query_year):
+        """Property: indexed get_security_id, sid_to_info, and get_symbol_history match Polars filters."""
+        sids, syms, sds, eds, ciks = [], [], [], [], []
+        for sid, sym, start_y, span, cik in rows:
+            sids.append(sid)
+            syms.append(sym)
+            sds.append(dt.date(start_y, 1, 1))
+            eds.append(dt.date(start_y + span, 12, 31))
+            ciks.append(cik)
+
+        df = pl.DataFrame(
+            {
+                'security_id': pl.Series(sids, dtype=pl.Int64),
+                'symbol': pl.Series(syms, dtype=pl.Utf8),
+                'start_date': pl.Series(sds, dtype=pl.Date),
+                'end_date': pl.Series(eds, dtype=pl.Date),
+                'cik': pl.Series(ciks, dtype=pl.Utf8),
+            }
+        )
+        sm = _make_security_master(df)
+        day_str = f"{query_year}-06-30"
+        date_check = dt.date(query_year, 6, 30)
+
+        # Compare get_security_id(auto_resolve=False)
+        ref_match = df.filter(
+            pl.col('symbol').eq(query_sym),
+            pl.col('start_date').le(date_check),
+            pl.col('end_date').ge(date_check),
+        )
+        if ref_match.is_empty():
+            with pytest.raises(ValueError, match="not found"):
+                sm.get_security_id(query_sym, day_str, auto_resolve=False)
+        else:
+            ref_sid = ref_match.head(1).select('security_id').item()
+            if ref_sid is None:
+                with pytest.raises(ValueError, match="security_id is None"):
+                    sm.get_security_id(query_sym, day_str, auto_resolve=False)
+            else:
+                assert sm.get_security_id(query_sym, day_str, auto_resolve=False) == ref_sid
+                # Compare sid_to_info
+                ref_cik = df.filter(
+                    pl.col('security_id').eq(ref_sid),
+                    pl.col('start_date').le(date_check),
+                    pl.col('end_date').ge(date_check),
+                ).select('cik').head(1).item()
+                assert sm.sid_to_info(ref_sid, day_str, info='cik') == ref_cik
+                # Compare get_symbol_history
+                ref_hist = set(
+                    (sym, sd.isoformat(), ed.isoformat())
+                    for sym, sd, ed in df.filter(pl.col('security_id').eq(ref_sid))
+                    .group_by('symbol')
+                    .agg(pl.col('start_date').min(), pl.col('end_date').max())
+                    .select(['symbol', 'start_date', 'end_date'])
+                    .rows()
+                )
+                assert set(sm.get_symbol_history(ref_sid)) == ref_hist
+

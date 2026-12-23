@@ -409,25 +409,155 @@ def rolling_decay_linear_online(x: np.ndarray, result: np.ndarray, d: int) -> No
             result[i] = wsum / weight_sum
 
 
+@njit(cache=True, inline="always")
+def _resync_decay_sums(x: np.ndarray, start: int, d: int) -> tuple[float, float]:
+    """Recompute weighted and unweighted sums with Neumaier compensation."""
+    wsum, wcorr = 0.0, 0.0
+    sx, scorr = 0.0, 0.0
+    for j in range(d):
+        val = x[start + j]
+        wval = (j + 1) * val
+        wupd = wsum + wval
+        if abs(wsum) >= abs(wval):
+            wcorr += (wsum - wupd) + wval
+        else:
+            wcorr += (wval - wupd) + wsum
+        wsum = wupd
+
+        supd = sx + val
+        if abs(sx) >= abs(val):
+            scorr += (sx - supd) + val
+        else:
+            scorr += (val - supd) + sx
+        sx = supd
+    return wsum + wcorr, sx + scorr
+
+
 @njit(cache=True)
-def rolling_decay_linear_dense(x: np.ndarray, result: np.ndarray, d: int) -> None:
-    """Weighted mean with the compensated float summation used by Python's sum."""
+def rolling_decay_linear_dense(
+    x: np.ndarray,
+    is_null: np.ndarray,
+    result: np.ndarray,
+    valid: np.ndarray,
+    d: int,
+) -> None:
+    """O(n) rolling linear decay distinguishing Polars null, IEEE NaN, and inf."""
+    n = len(x)
+    if n < d:
+        result[:] = np.nan
+        valid[:] = False
+        return
+
     result[:d - 1] = np.nan
-    denominator = d * (d + 1) / 2
-    for i in range(d - 1, len(x)):
-        start = i - d + 1
-        total, correction = 0.0, 0.0
+    valid[:d - 1] = False
+
+    weight_sum = d * (d + 1) / 2.0
+    has_nulls = len(is_null) > 0
+    resync_interval = max(d * 8, 512)
+
+    wsum = 0.0
+    sx = 0.0
+    null_count = 0
+    nan_count = 0
+    inf_count = 0
+
+    for j in range(d):
+        val = x[j]
+        if has_nulls and is_null[j]:
+            null_count += 1
+        elif np.isnan(val):
+            nan_count += 1
+        elif np.isinf(val):
+            inf_count += 1
+        else:
+            wsum += (j + 1) * val
+            sx += val
+
+    had_nonfinite = False
+    steps_since_resync = 0
+    if null_count > 0:
+        valid[d - 1] = False
+        result[d - 1] = np.nan
+        had_nonfinite = True
+    elif nan_count > 0:
+        valid[d - 1] = True
+        result[d - 1] = np.nan
+        had_nonfinite = True
+    elif inf_count > 0:
+        valid[d - 1] = True
+        total = 0.0
         for j in range(d):
-            value = (j + 1) * x[start + j]
-            updated = total + value
-            if abs(total) >= abs(value):
-                correction += (total - updated) + value
-            else:
-                correction += (value - updated) + total
-            total = updated
-        if correction != 0 and np.isfinite(correction):
-            total += correction
-        result[i] = total / denominator
+            total += (j + 1) * x[j]
+        result[d - 1] = total / weight_sum
+        had_nonfinite = True
+    else:
+        wsum, sx = _resync_decay_sums(x, 0, d)
+        valid[d - 1] = True
+        result[d - 1] = wsum / weight_sum
+
+    for i in range(d, n):
+        old_idx = i - d
+        old_x = x[old_idx]
+        new_x = x[i]
+
+        old_is_null = has_nulls and is_null[old_idx]
+        old_is_nan = (not old_is_null) and np.isnan(old_x)
+        old_is_inf = (not old_is_null) and np.isinf(old_x)
+        old_is_finite = not (old_is_null or old_is_nan or old_is_inf)
+
+        new_is_null = has_nulls and is_null[i]
+        new_is_nan = (not new_is_null) and np.isnan(new_x)
+        new_is_inf = (not new_is_null) and np.isinf(new_x)
+        new_is_finite = not (new_is_null or new_is_nan or new_is_inf)
+
+        if old_is_null:
+            null_count -= 1
+        elif old_is_nan:
+            nan_count -= 1
+        elif old_is_inf:
+            inf_count -= 1
+
+        if new_is_null:
+            null_count += 1
+        elif new_is_nan:
+            nan_count += 1
+        elif new_is_inf:
+            inf_count += 1
+
+        if new_is_finite:
+            wsum = wsum - sx + d * new_x
+        else:
+            wsum = wsum - sx
+
+        if old_is_finite:
+            sx -= old_x
+        if new_is_finite:
+            sx += new_x
+
+        if null_count > 0:
+            valid[i] = False
+            result[i] = np.nan
+            had_nonfinite = True
+        elif nan_count > 0:
+            valid[i] = True
+            result[i] = np.nan
+            had_nonfinite = True
+        elif inf_count > 0:
+            valid[i] = True
+            total = 0.0
+            start = i - d + 1
+            for j in range(d):
+                total += (j + 1) * x[start + j]
+            result[i] = total / weight_sum
+            had_nonfinite = True
+        else:
+            steps_since_resync += 1
+            if had_nonfinite or steps_since_resync >= resync_interval:
+                wsum, sx = _resync_decay_sums(x, i - d + 1, d)
+                had_nonfinite = False
+                steps_since_resync = 0
+            valid[i] = True
+            result[i] = wsum / weight_sum
 
 
 @njit(cache=True)
@@ -704,8 +834,22 @@ def decay_columns(values, d):
 
 
 @njit(cache=True, parallel=True, nogil=True)
-def dense_decay_columns(values, d):
-    return _rolling_columns(values, rolling_decay_linear_dense, (d,))
+def dense_decay_columns(
+    values: np.ndarray,
+    null_mask: np.ndarray,
+    d: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    n_cols, n_rows = values.shape
+    result = np.empty((n_cols, n_rows), dtype=np.float64)
+    valid = np.empty((n_cols, n_rows), dtype=np.bool_)
+    has_nulls = null_mask.shape[0] > 0
+    empty_mask = np.empty(0, dtype=np.bool_)
+
+    for c in prange(n_cols):
+        col_null = null_mask[c] if has_nulls else empty_mask
+        rolling_decay_linear_dense(values[c], col_null, result[c], valid[c], d)
+
+    return result, valid
 
 
 @njit(cache=True, parallel=True, nogil=True)
@@ -1083,176 +1227,343 @@ def factorize_float64_bits(bits: np.ndarray) -> np.ndarray:
     return out
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
+def transpose_c_to_f_float64(arr: np.ndarray) -> np.ndarray:
+    """Parallel cache-tiled transpose returning C-contiguous (n_cols, n_rows).
+
+    Taking `.T` on the returned array yields a zero-copy F-contiguous
+    `(n_rows, n_cols)` view suitable for columnar Polars DataFrame ingestion.
+    """
+    n_rows, n_cols = arr.shape
+    out_t = np.empty((n_cols, n_rows), dtype=np.float64)
+    tile = 32
+    n_row_tiles = (n_rows + tile - 1) // tile
+    n_col_tiles = (n_cols + tile - 1) // tile
+    n_tiles = n_row_tiles * n_col_tiles
+
+    for tile_idx in prange(n_tiles):
+        rt = tile_idx // n_col_tiles
+        ct = tile_idx % n_col_tiles
+        i0 = rt * tile
+        i1 = min(i0 + tile, n_rows)
+        j0 = ct * tile
+        j1 = min(j0 + tile, n_cols)
+        for i in range(i0, i1):
+            for j in range(j0, j1):
+                out_t[j, i] = arr[i, j]
+
+    return out_t
+
+
+@njit(cache=True, parallel=True)
 def group_neutralize_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     """Subtract group mean from each value, row by row."""
     n_rows, n_cols = values.shape
-    result = np.empty_like(values)
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_rows == 0 or n_cols == 0:
+        return result
 
-    for i in range(n_rows):
-        max_gid = -1
-        for j in range(n_cols):
-            if groups[i, j] > max_gid:
-                max_gid = groups[i, j]
+    chunk_size = 64
+    n_chunks = (n_rows + chunk_size - 1) // chunk_size
 
-        if max_gid < 0:
+    for chunk in prange(n_chunks):
+        start = chunk * chunk_size
+        end = min(start + chunk_size, n_rows)
+
+        chunk_max_gid = -1
+        for i in range(start, end):
             for j in range(n_cols):
-                result[i, j] = np.nan
+                gid = groups[i, j]
+                if gid > chunk_max_gid:
+                    chunk_max_gid = gid
+
+        if chunk_max_gid < 0:
+            for i in range(start, end):
+                for j in range(n_cols):
+                    result[i, j] = np.nan
             continue
 
-        n_groups = max_gid + 1
-        group_sum = np.zeros(n_groups, dtype=np.float64)
-        group_count = np.zeros(n_groups, dtype=np.int32)
+        cap = chunk_max_gid + 1
+        group_sum = np.zeros(cap, dtype=np.float64)
+        group_count = np.zeros(cap, dtype=np.int32)
+        group_mean = np.empty(cap, dtype=np.float64)
 
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                group_sum[gid] += val
-                group_count[gid] += 1
+        for i in range(start, end):
+            max_gid = -1
+            for j in range(n_cols):
+                gid = groups[i, j]
+                if gid > max_gid:
+                    max_gid = gid
+                val = values[i, j]
+                if gid >= 0 and not np.isnan(val):
+                    group_sum[gid] += val
+                    group_count[gid] += 1
 
-        group_mean = np.empty(n_groups, dtype=np.float64)
-        for g in range(n_groups):
-            if group_count[g] > 0:
-                group_mean[g] = group_sum[g] / group_count[g]
+            if max_gid < 0:
+                for j in range(n_cols):
+                    result[i, j] = np.nan
+                continue
+
+            n_groups = max_gid + 1
+            for g in range(n_groups):
+                if group_count[g] > 0:
+                    group_mean[g] = group_sum[g] / group_count[g]
+                else:
+                    group_mean[g] = np.nan
+
+            for j in range(n_cols):
+                gid = groups[i, j]
+                val = values[i, j]
+                if gid >= 0 and not np.isnan(val):
+                    result[i, j] = val - group_mean[gid]
+                else:
+                    result[i, j] = np.nan
+
+            if n_groups <= n_cols:
+                for g in range(n_groups):
+                    group_sum[g] = 0.0
+                    group_count[g] = 0
             else:
-                group_mean[g] = np.nan
-
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                result[i, j] = val - group_mean[gid]
-            else:
-                result[i, j] = np.nan
+                for j in range(n_cols):
+                    gid = groups[i, j]
+                    if gid >= 0:
+                        group_sum[gid] = 0.0
+                        group_count[gid] = 0
 
     return result
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def group_zscore_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     """Z-score within groups, row by row."""
     n_rows, n_cols = values.shape
-    result = np.empty_like(values)
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_rows == 0 or n_cols == 0:
+        return result
 
-    for i in range(n_rows):
-        max_gid = -1
-        for j in range(n_cols):
-            if groups[i, j] > max_gid:
-                max_gid = groups[i, j]
+    chunk_size = 64
+    n_chunks = (n_rows + chunk_size - 1) // chunk_size
 
-        if max_gid < 0:
+    for chunk in prange(n_chunks):
+        start = chunk * chunk_size
+        end = min(start + chunk_size, n_rows)
+
+        chunk_max_gid = -1
+        for i in range(start, end):
             for j in range(n_cols):
-                result[i, j] = np.nan
+                gid = groups[i, j]
+                if gid > chunk_max_gid:
+                    chunk_max_gid = gid
+
+        if chunk_max_gid < 0:
+            for i in range(start, end):
+                for j in range(n_cols):
+                    result[i, j] = np.nan
             continue
 
-        n_groups = max_gid + 1
-        group_sum = np.zeros(n_groups, dtype=np.float64)
-        group_sum_sq = np.zeros(n_groups, dtype=np.float64)
-        group_count = np.zeros(n_groups, dtype=np.int32)
+        cap = chunk_max_gid + 1
+        group_sum = np.zeros(cap, dtype=np.float64)
+        group_sum_sq = np.zeros(cap, dtype=np.float64)
+        group_count = np.zeros(cap, dtype=np.int32)
+        group_mean = np.empty(cap, dtype=np.float64)
+        group_std = np.empty(cap, dtype=np.float64)
 
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                group_sum[gid] += val
-                group_sum_sq[gid] += val * val
-                group_count[gid] += 1
+        for i in range(start, end):
+            max_gid = -1
+            for j in range(n_cols):
+                gid = groups[i, j]
+                if gid > max_gid:
+                    max_gid = gid
+                val = values[i, j]
+                if gid >= 0 and not np.isnan(val):
+                    group_sum[gid] += val
+                    group_sum_sq[gid] += val * val
+                    group_count[gid] += 1
 
-        group_mean = np.empty(n_groups, dtype=np.float64)
-        group_std = np.empty(n_groups, dtype=np.float64)
-        for g in range(n_groups):
-            if group_count[g] > 0:
-                mean = group_sum[g] / group_count[g]
-                group_mean[g] = mean
-                variance = group_sum_sq[g] / group_count[g] - mean * mean
-                group_std[g] = np.sqrt(max(0.0, variance))
-            else:
-                group_mean[g] = np.nan
-                group_std[g] = np.nan
+            if max_gid < 0:
+                for j in range(n_cols):
+                    result[i, j] = np.nan
+                continue
 
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                std = group_std[gid]
-                if std > 0:
-                    result[i, j] = (val - group_mean[gid]) / std
+            n_groups = max_gid + 1
+            for g in range(n_groups):
+                if group_count[g] > 0:
+                    mean = group_sum[g] / group_count[g]
+                    group_mean[g] = mean
+                    variance = group_sum_sq[g] / group_count[g] - mean * mean
+                    group_std[g] = np.sqrt(max(0.0, variance))
+                else:
+                    group_mean[g] = np.nan
+                    group_std[g] = np.nan
+
+            for j in range(n_cols):
+                gid = groups[i, j]
+                val = values[i, j]
+                if gid >= 0 and not np.isnan(val):
+                    std = group_std[gid]
+                    if std > 0:
+                        result[i, j] = (val - group_mean[gid]) / std
+                    else:
+                        result[i, j] = np.nan
                 else:
                     result[i, j] = np.nan
+
+            if n_groups <= n_cols:
+                for g in range(n_groups):
+                    group_sum[g] = 0.0
+                    group_sum_sq[g] = 0.0
+                    group_count[g] = 0
             else:
-                result[i, j] = np.nan
+                for j in range(n_cols):
+                    gid = groups[i, j]
+                    if gid >= 0:
+                        group_sum[gid] = 0.0
+                        group_sum_sq[gid] = 0.0
+                        group_count[gid] = 0
 
     return result
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def group_scale_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     """Min-max scale within groups to [0, 1], row by row."""
     n_rows, n_cols = values.shape
-    result = np.empty_like(values)
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_rows == 0 or n_cols == 0:
+        return result
 
-    for i in range(n_rows):
-        max_gid = -1
-        for j in range(n_cols):
-            if groups[i, j] > max_gid:
-                max_gid = groups[i, j]
+    chunk_size = 64
+    n_chunks = (n_rows + chunk_size - 1) // chunk_size
 
-        if max_gid < 0:
+    for chunk in prange(n_chunks):
+        start = chunk * chunk_size
+        end = min(start + chunk_size, n_rows)
+
+        chunk_max_gid = -1
+        for i in range(start, end):
             for j in range(n_cols):
-                result[i, j] = np.nan
+                gid = groups[i, j]
+                if gid > chunk_max_gid:
+                    chunk_max_gid = gid
+
+        if chunk_max_gid < 0:
+            for i in range(start, end):
+                for j in range(n_cols):
+                    result[i, j] = np.nan
             continue
 
-        n_groups = max_gid + 1
-        group_min = np.full(n_groups, np.inf, dtype=np.float64)
-        group_max = np.full(n_groups, -np.inf, dtype=np.float64)
+        cap = chunk_max_gid + 1
+        group_min = np.full(cap, np.inf, dtype=np.float64)
+        group_max = np.full(cap, -np.inf, dtype=np.float64)
 
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                if val < group_min[gid]:
-                    group_min[gid] = val
-                if val > group_max[gid]:
-                    group_max[gid] = val
+        for i in range(start, end):
+            max_gid = -1
+            for j in range(n_cols):
+                gid = groups[i, j]
+                if gid > max_gid:
+                    max_gid = gid
+                val = values[i, j]
+                if gid >= 0 and not np.isnan(val):
+                    if val < group_min[gid]:
+                        group_min[gid] = val
+                    if val > group_max[gid]:
+                        group_max[gid] = val
 
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                rng = group_max[gid] - group_min[gid]
-                if rng > 0:
-                    result[i, j] = (val - group_min[gid]) / rng
+            if max_gid < 0:
+                for j in range(n_cols):
+                    result[i, j] = np.nan
+                continue
+
+            n_groups = max_gid + 1
+            for j in range(n_cols):
+                gid = groups[i, j]
+                val = values[i, j]
+                if gid >= 0 and not np.isnan(val):
+                    rng = group_max[gid] - group_min[gid]
+                    if rng > 0:
+                        result[i, j] = (val - group_min[gid]) / rng
+                    else:
+                        result[i, j] = np.nan
                 else:
                     result[i, j] = np.nan
+
+            if n_groups <= n_cols:
+                for g in range(n_groups):
+                    group_min[g] = np.inf
+                    group_max[g] = -np.inf
             else:
-                result[i, j] = np.nan
+                for j in range(n_cols):
+                    gid = groups[i, j]
+                    if gid >= 0:
+                        group_min[gid] = np.inf
+                        group_max[gid] = -np.inf
 
     return result
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def group_extreme_rows(values: np.ndarray, groups: np.ndarray, minimum: bool) -> np.ndarray:
     """Broadcast each group's finite minimum or maximum to its members."""
     n_rows, n_cols = values.shape
-    result = np.full_like(values, np.nan)
-    if not groups.size:
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_rows == 0 or n_cols == 0:
         return result
+
     default = np.inf if minimum else -np.inf
-    extreme = np.full(groups.max() + 1, default, dtype=np.float64)
-    for i in range(n_rows):
-        for j in range(n_cols):
-            group, value = groups[i, j], values[i, j]
-            if group >= 0 and (value < extreme[group] if minimum else value > extreme[group]):
-                extreme[group] = value
-        for j in range(n_cols):
-            group = groups[i, j]
-            if group >= 0 and extreme[group] != default:
-                result[i, j] = extreme[group]
-        for j in range(n_cols):
-            group = groups[i, j]
-            if group >= 0:
-                extreme[group] = default
+    chunk_size = 64
+    n_chunks = (n_rows + chunk_size - 1) // chunk_size
+
+    for chunk in prange(n_chunks):
+        start = chunk * chunk_size
+        end = min(start + chunk_size, n_rows)
+
+        chunk_max_gid = -1
+        for i in range(start, end):
+            for j in range(n_cols):
+                gid = groups[i, j]
+                if gid > chunk_max_gid:
+                    chunk_max_gid = gid
+
+        if chunk_max_gid < 0:
+            for i in range(start, end):
+                for j in range(n_cols):
+                    result[i, j] = np.nan
+            continue
+
+        cap = chunk_max_gid + 1
+        extreme = np.full(cap, default, dtype=np.float64)
+
+        for i in range(start, end):
+            max_gid = -1
+            for j in range(n_cols):
+                group, value = groups[i, j], values[i, j]
+                if group > max_gid:
+                    max_gid = group
+                if group >= 0 and (value < extreme[group] if minimum else value > extreme[group]):
+                    extreme[group] = value
+
+            if max_gid < 0:
+                for j in range(n_cols):
+                    result[i, j] = np.nan
+                continue
+
+            n_groups = max_gid + 1
+            for j in range(n_cols):
+                group = groups[i, j]
+                if group >= 0 and extreme[group] != default:
+                    result[i, j] = extreme[group]
+                else:
+                    result[i, j] = np.nan
+
+            if n_groups <= n_cols:
+                for g in range(n_groups):
+                    extreme[g] = default
+            else:
+                for j in range(n_cols):
+                    group = groups[i, j]
+                    if group >= 0:
+                        extreme[group] = default
+
     return result
 
 
@@ -1363,7 +1674,7 @@ def group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     return result
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def group_mean_rows(
     values: np.ndarray,
     weights: np.ndarray,
@@ -1371,44 +1682,76 @@ def group_mean_rows(
 ) -> np.ndarray:
     """Weighted mean within groups, broadcast to all members, row by row."""
     n_rows, n_cols = values.shape
-    result = np.empty_like(values)
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_rows == 0 or n_cols == 0:
+        return result
 
-    for i in range(n_rows):
-        max_gid = -1
-        for j in range(n_cols):
-            if groups[i, j] > max_gid:
-                max_gid = groups[i, j]
+    chunk_size = 64
+    n_chunks = (n_rows + chunk_size - 1) // chunk_size
 
-        if max_gid < 0:
+    for chunk in prange(n_chunks):
+        start = chunk * chunk_size
+        end = min(start + chunk_size, n_rows)
+
+        chunk_max_gid = -1
+        for i in range(start, end):
             for j in range(n_cols):
-                result[i, j] = np.nan
+                gid = groups[i, j]
+                if gid > chunk_max_gid:
+                    chunk_max_gid = gid
+
+        if chunk_max_gid < 0:
+            for i in range(start, end):
+                for j in range(n_cols):
+                    result[i, j] = np.nan
             continue
 
-        n_groups = max_gid + 1
-        weighted_sum = np.zeros(n_groups, dtype=np.float64)
-        weight_sum = np.zeros(n_groups, dtype=np.float64)
+        cap = chunk_max_gid + 1
+        weighted_sum = np.zeros(cap, dtype=np.float64)
+        weight_sum = np.zeros(cap, dtype=np.float64)
+        group_mean = np.empty(cap, dtype=np.float64)
 
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            w = weights[i, j]
-            if gid >= 0 and not np.isnan(val) and not np.isnan(w):
-                weighted_sum[gid] += val * w
-                weight_sum[gid] += w
+        for i in range(start, end):
+            max_gid = -1
+            for j in range(n_cols):
+                gid = groups[i, j]
+                if gid > max_gid:
+                    max_gid = gid
+                val = values[i, j]
+                w = weights[i, j]
+                if gid >= 0 and not np.isnan(val) and not np.isnan(w):
+                    weighted_sum[gid] += val * w
+                    weight_sum[gid] += w
 
-        group_mean = np.empty(n_groups, dtype=np.float64)
-        for g in range(n_groups):
-            if weight_sum[g] > 0:
-                group_mean[g] = weighted_sum[g] / weight_sum[g]
+            if max_gid < 0:
+                for j in range(n_cols):
+                    result[i, j] = np.nan
+                continue
+
+            n_groups = max_gid + 1
+            for g in range(n_groups):
+                if weight_sum[g] > 0:
+                    group_mean[g] = weighted_sum[g] / weight_sum[g]
+                else:
+                    group_mean[g] = np.nan
+
+            for j in range(n_cols):
+                gid = groups[i, j]
+                if gid >= 0:
+                    result[i, j] = group_mean[gid]
+                else:
+                    result[i, j] = np.nan
+
+            if n_groups <= n_cols:
+                for g in range(n_groups):
+                    weighted_sum[g] = 0.0
+                    weight_sum[g] = 0.0
             else:
-                group_mean[g] = np.nan
-
-        for j in range(n_cols):
-            gid = groups[i, j]
-            if gid >= 0:
-                result[i, j] = group_mean[gid]
-            else:
-                result[i, j] = np.nan
+                for j in range(n_cols):
+                    gid = groups[i, j]
+                    if gid >= 0:
+                        weighted_sum[gid] = 0.0
+                        weight_sum[gid] = 0.0
 
     return result
 
@@ -1543,7 +1886,7 @@ def group_backfill_kernel(
 # ============================================================================
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, nogil=True)
 def quantile_transform_2d(
     values: np.ndarray,
     driver: int,
@@ -1611,5 +1954,344 @@ def quantile_transform_2d(
                 transformed = np.tan(np.pi * (shifted - 0.5)) * sigma
 
             out[valid_idx[k]] = transformed
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def zscore_rows(values: np.ndarray) -> np.ndarray:
+    """Row-wise z-score using two-pass centered variance (ddof=0)."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        total = 0.0
+        count = 0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                total += val
+                count += 1
+
+        if count == 0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        mean = total / count
+        sq = 0.0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                diff = val - mean
+                sq += diff * diff
+
+        std = np.sqrt(sq / count)
+        if std == 0.0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                out[j] = (val - mean) / std
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def scale_symmetric_rows(values: np.ndarray, scale_factor: float) -> np.ndarray:
+    """Row-wise symmetric scaling so sum(abs(x)) equals scale_factor."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        abs_sum = 0.0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                abs_sum += abs(val)
+
+        if abs_sum == 0.0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                out[j] = val * scale_factor / abs_sum
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def scale_asymmetric_rows(
+    values: np.ndarray,
+    longscale: float,
+    shortscale: float,
+) -> np.ndarray:
+    """Row-wise asymmetric scaling of positive and negative entries."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        long_sum = 0.0
+        short_sum = 0.0
+        for j in range(n_cols):
+            val = row[j]
+            if val > 0.0:
+                long_sum += val
+            elif val < 0.0:
+                short_sum -= val
+
+        long_factor = longscale / long_sum if long_sum > 0.0 else 0.0
+        short_factor = shortscale / short_sum if short_sum > 0.0 else 0.0
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            elif val > 0.0:
+                out[j] = val * long_factor
+            elif val < 0.0:
+                out[j] = val * short_factor
+            else:
+                out[j] = 0.0
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def normalize_rows(
+    values: np.ndarray,
+    use_std: bool,
+    limit: float,
+) -> np.ndarray:
+    """Row-wise mean subtraction with optional two-pass std division and clipping."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    apply_limit = limit > 0.0
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        total = 0.0
+        count = 0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                total += val
+                count += 1
+
+        if count == 0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        mean = total / count
+        if use_std:
+            sq = 0.0
+            for j in range(n_cols):
+                val = row[j]
+                if not np.isnan(val):
+                    diff = val - mean
+                    sq += diff * diff
+
+            std = np.sqrt(sq / count)
+            if std == 0.0:
+                for j in range(n_cols):
+                    out[j] = np.nan
+                continue
+
+            for j in range(n_cols):
+                val = row[j]
+                if np.isnan(val):
+                    out[j] = np.nan
+                else:
+                    v = (val - mean) / std
+                    if apply_limit:
+                        if v < -limit:
+                            v = -limit
+                        elif v > limit:
+                            v = limit
+                    out[j] = v
+        else:
+            for j in range(n_cols):
+                val = row[j]
+                if np.isnan(val):
+                    out[j] = np.nan
+                else:
+                    v = val - mean
+                    if apply_limit:
+                        if v < -limit:
+                            v = -limit
+                        elif v > limit:
+                            v = limit
+                    out[j] = v
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def winsorize_rows(values: np.ndarray, std_mult: float) -> np.ndarray:
+    """Row-wise winsorization to [mean - std_mult * sd, mean + std_mult * sd]."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        total = 0.0
+        count = 0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                total += val
+                count += 1
+
+        if count == 0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        mean = total / count
+        sq = 0.0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                diff = val - mean
+                sq += diff * diff
+
+        sd = np.sqrt(sq / count)
+        lower = mean - std_mult * sd
+        upper = mean + std_mult * sd
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                if val < lower:
+                    val = lower
+                if val > upper:
+                    val = upper
+                out[j] = val
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def scale_down_rows(values: np.ndarray, constant: float) -> np.ndarray:
+    """Row-wise min-max scaling to [0, 1] followed by subtracting constant."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        low = np.inf
+        high = -np.inf
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                if val < low:
+                    low = val
+                if val > high:
+                    high = val
+
+        spread = high - low
+        if not (spread > 0.0):
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                out[j] = (val - low) / spread - constant
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def vector_neut_rows(values: np.ndarray, direction: np.ndarray) -> np.ndarray:
+    """Remove row-wise projection of values onto direction over jointly finite entries."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        v_row = values[i]
+        d_row = direction[i]
+        out = result[i]
+
+        denom = 0.0
+        dot = 0.0
+        for j in range(n_cols):
+            v = v_row[j]
+            d = d_row[j]
+            if not np.isnan(v) and not np.isnan(d):
+                denom += d * d
+                dot += v * d
+
+        proj = dot / denom if denom > 0.0 else 0.0
+
+        for j in range(n_cols):
+            v = v_row[j]
+            d = d_row[j]
+            if np.isnan(v) or np.isnan(d):
+                out[j] = np.nan
+            else:
+                out[j] = v - proj * d
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def bucket_rows(
+    values: np.ndarray,
+    start: float,
+    end: float,
+    step: float,
+) -> np.ndarray:
+    """Assign finite values to discrete bucket lower bounds clipped to [start, end - step]."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    upper = end - step
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                b = np.floor((val - start) / step) * step + start
+                if b < start:
+                    b = start
+                if b > upper:
+                    b = upper
+                out[j] = b
 
     return result

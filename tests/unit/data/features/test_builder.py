@@ -90,3 +90,75 @@ class TestFeatureBuilder:
 
         for field in ["sector", "industry", "subindustry", "exchange"]:
             assert field in written
+
+    def test_build_all_reads_each_fundamental_parquet_once(
+        self, raw_data_dir, trading_days, security_ids, mock_security_master, monkeypatch
+    ):
+        """Regression test: build_all reads each security's fundamental.parquet once across all raw fields."""
+        from alphalab.data.features.builder import FeatureBuilder
+
+        fundamental_reads = 0
+        orig_read_parquet = pl.read_parquet
+
+        def counting_read_parquet(source, *args, **kwargs):
+            nonlocal fundamental_reads
+            if str(source).endswith("fundamental.parquet"):
+                fundamental_reads += 1
+            return orig_read_parquet(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", counting_read_parquet)
+
+        builder = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        written = builder.build_all(trading_days, security_ids, overwrite=True)
+
+        assert fundamental_reads == len(security_ids)
+        for field in ["sharesout", "cap", "debt", "ebitda", "eps", "sales_growth"]:
+            assert field in written
+
+    def test_build_all_incremental_skips_parquet_reads(
+        self, raw_data_dir, trading_days, security_ids, mock_security_master, monkeypatch
+    ):
+        """overwrite=False performs zero Parquet reads when all raw fundamental .arrow files exist,
+        and only requests missing raw fundamental fields in a single pass when partially present."""
+        from alphalab.data.features.builder import FeatureBuilder
+
+        # Initial full build
+        builder = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        builder.build_all(trading_days, security_ids, overwrite=True)
+
+        fundamental_reads = 0
+        orig_read_parquet = pl.read_parquet
+
+        def counting_read_parquet(source, *args, **kwargs):
+            nonlocal fundamental_reads
+            if str(source).endswith("fundamental.parquet"):
+                fundamental_reads += 1
+            return orig_read_parquet(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", counting_read_parquet)
+
+        # All .arrow files exist -> zero fundamental Parquet reads
+        builder2 = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        builder2.build_all(trading_days, security_ids, overwrite=False)
+        assert fundamental_reads == 0
+
+        # Remove two raw fundamental .arrow files -> single pass for only those two
+        features_dir = raw_data_dir / "data" / "features"
+        (features_dir / "assets.arrow").unlink()
+        (features_dir / "income.arrow").unlink()
+
+        requested_batches: list[list[tuple[str, str]]] = []
+        builder3 = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        orig_batch = builder3._fundamental.build_raw_batch
+
+        def spy_batch(field_concepts, tdays, sids):
+            requested_batches.append(list(field_concepts))
+            return orig_batch(field_concepts, tdays, sids)
+
+        monkeypatch.setattr(builder3._fundamental, "build_raw_batch", spy_batch)
+
+        builder3.build_all(trading_days, security_ids, overwrite=False)
+        assert fundamental_reads == len(security_ids)
+        assert len(requested_batches) == 1
+        assert set(requested_batches[0]) == {("assets", "assets"), ("income", "income")}
+

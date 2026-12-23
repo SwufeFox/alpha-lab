@@ -262,6 +262,68 @@ class TestDenseCodesEquivalence:
         assert cp["A"][0] != cp["C"][0]
 
 
+class TestDenseCodesLayout:
+    """Verify _dense_codes always returns a C-contiguous int32 matrix."""
+
+    @pytest.mark.parametrize(
+        "name,df",
+        [
+            (
+                "float64",
+                pl.DataFrame({"A": [1.0, -0.0, np.nan, 2.0], "B": [0.0, 2.0, 1.0, np.inf]}),
+            ),
+            (
+                "int64",
+                pl.DataFrame(
+                    {
+                        "A": pl.Series([10, 20, None, 30], dtype=pl.Int64),
+                        "B": pl.Series([20, 30, 10, None], dtype=pl.Int64),
+                    }
+                ),
+            ),
+            (
+                "utf8",
+                pl.DataFrame({"A": ["tech", "fin", None, "tech"], "B": ["fin", "energy", "tech", ""]}),
+            ),
+            (
+                "categorical",
+                pl.DataFrame(
+                    {
+                        "A": pl.Series(["tech", "fin", None, "tech"], dtype=pl.Categorical),
+                        "B": pl.Series(["fin", "energy", "tech", None], dtype=pl.Categorical),
+                    }
+                ),
+            ),
+            (
+                "enum",
+                pl.DataFrame(
+                    {
+                        "A": pl.Series(["g0", "g1", None, "g0"], dtype=pl.Enum(["g0", "g1", "g2"])),
+                        "B": pl.Series(["g1", "g2", "g0", "g1"], dtype=pl.Enum(["g0", "g1", "g2"])),
+                    }
+                ),
+            ),
+            (
+                "empty_cols",
+                pl.DataFrame({"Date": [1, 2, 3]}).drop("Date"),
+            ),
+            (
+                "empty_rows_float64",
+                pl.DataFrame({"A": pl.Series([], dtype=pl.Float64), "B": pl.Series([], dtype=pl.Float64)}),
+            ),
+            (
+                "empty_rows_utf8",
+                pl.DataFrame({"A": pl.Series([], dtype=pl.Utf8), "B": pl.Series([], dtype=pl.Utf8)}),
+            ),
+        ],
+    )
+    def test_dense_codes_returns_c_contiguous_int32(self, name: str, df: pl.DataFrame) -> None:
+        codes = _dense_codes(df)
+        assert codes.dtype == np.int32, name
+        assert codes.shape == df.shape, name
+        assert codes.flags.c_contiguous, f"{name}: expected C-contiguous array, got flags={codes.flags}"
+
+
 class TestDenseCodesRegressionGuard:
     """Fail if _dense_codes reverts to np.unique sorting or Python object-array conversion."""
 
