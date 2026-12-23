@@ -202,6 +202,15 @@ class TestFeaturesAPI:
         with pytest.raises(pl.exceptions.ColumnNotFoundError):
             client.get("low", symbols=None)
 
+    def test_features_invalid_string_date_raises_compute_error_not_storage_error(self, features_dir, client):
+        """Malformed Date string propagates Polars ComputeError rather than StorageError."""
+        feat_dir = features_dir / "data" / "features"
+        pl.DataFrame({"Date": ["not-a-date"], "100": [1.0]}).write_ipc(str(feat_dir / "low.arrow"))
+
+        with pytest.raises(pl.exceptions.ComputeError):
+            client.get("low", symbols=["AAPL"])
+
+
 
 class TestQueryAPI:
     @pytest.fixture

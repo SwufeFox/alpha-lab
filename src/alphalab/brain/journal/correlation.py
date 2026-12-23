@@ -21,6 +21,8 @@ def _pearson_finite(x: np.ndarray, y: np.ndarray) -> float | None:
         return None
     xm = x[mask]
     ym = y[mask]
+    if xm.min() == xm.max() or ym.min() == ym.max():
+        return None
     dx = xm - xm.mean()
     dy = ym - ym.mean()
     x_ss = float(np.dot(dx, dx))
@@ -61,13 +63,15 @@ class SubmittedCorrelationIndex:
         self._dates = dates
         self._date_to_col = {d: i for i, d in enumerate(dates)}
         self._matrix = matrix
-        self._all_finite = matrix.size > 0 and not bool(np.isnan(matrix).any())
+        self._all_finite = matrix.size > 0 and bool(np.isfinite(matrix).all())
         if self._all_finite:
             self._full_dy: np.ndarray | None = matrix - matrix.mean(axis=1, keepdims=True)
             self._full_y_ss: np.ndarray | None = np.einsum("ij,ij->i", self._full_dy, self._full_dy)
+            self._full_nonconst: np.ndarray | None = matrix.min(axis=1) != matrix.max(axis=1)
         else:
             self._full_dy = None
             self._full_y_ss = None
+            self._full_nonconst = None
         self.version_to_alpha: dict[str, str] = dict(zip(version_ids, alpha_ids, strict=True))
 
     @classmethod
@@ -176,22 +180,31 @@ class SubmittedCorrelationIndex:
         )
 
         if self._all_finite:
+            if x.min() == x.max():
+                return CheckResult(details=[])
             dx = x - x.mean()
             x_ss = float(np.dot(dx, dx))
             if x_ss == 0.0:
                 return CheckResult(details=[])
             active_indices = np.arange(n_rows, dtype=np.intp) if row_indices is None else row_indices
-            if full_axis and self._full_dy is not None and self._full_y_ss is not None:
+            if (
+                full_axis
+                and self._full_dy is not None
+                and self._full_y_ss is not None
+                and self._full_nonconst is not None
+            ):
                 dy = self._full_dy if row_indices is None else self._full_dy[row_indices]
                 y_ss = self._full_y_ss if row_indices is None else self._full_y_ss[row_indices]
+                y_nonconst = self._full_nonconst if row_indices is None else self._full_nonconst[row_indices]
                 xy = dy @ dx
             else:
                 Y_act = self._matrix[:, cols] if row_indices is None else self._matrix[row_indices][:, cols]
+                y_nonconst = Y_act.min(axis=1) != Y_act.max(axis=1)
                 dy = Y_act - Y_act.mean(axis=1, keepdims=True)
                 y_ss = np.einsum("ij,ij->i", dy, dy)
                 xy = dy @ dx
             denom = sqrt(x_ss) * np.sqrt(y_ss)
-            good = (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
+            good = y_nonconst & (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
         else:
             if full_axis:
                 Y = self._matrix if row_indices is None else self._matrix[row_indices]
@@ -199,7 +212,7 @@ class SubmittedCorrelationIndex:
                 Y = self._matrix[:, cols]
             else:
                 Y = self._matrix[row_indices][:, cols]
-            valid = ~np.isnan(Y)
+            valid = np.isfinite(Y)
             counts = valid.sum(axis=1)
             has_pairs = counts >= 2
             if not np.any(has_pairs):
@@ -211,18 +224,26 @@ class SubmittedCorrelationIndex:
             V_act = valid[has_pairs]
 
             if bool(V_act.all()):
+                if x.min() == x.max():
+                    return CheckResult(details=[])
                 dx = x - x.mean()
                 x_ss = float(np.dot(dx, dx))
                 if x_ss == 0.0:
                     return CheckResult(details=[])
+                y_nonconst = Y_act.min(axis=1) != Y_act.max(axis=1)
                 dy = Y_act - Y_act.mean(axis=1, keepdims=True)
                 y_ss = np.einsum("ij,ij->i", dy, dy)
                 xy = dy @ dx
                 denom = sqrt(x_ss) * np.sqrt(y_ss)
-                good = (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
+                good = y_nonconst & (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
             else:
                 n_act = counts[has_pairs].astype(np.float64)
                 Y_zero = np.where(V_act, Y_act, 0.0)
+                x_min = np.where(V_act, x, np.inf).min(axis=1)
+                x_max = np.where(V_act, x, -np.inf).max(axis=1)
+                y_min = np.where(V_act, Y_act, np.inf).min(axis=1)
+                y_max = np.where(V_act, Y_act, -np.inf).max(axis=1)
+                nonconst = (x_min != x_max) & (y_min != y_max)
                 x_mean = (V_act.astype(np.float64) @ x) / n_act
                 y_mean = Y_zero.sum(axis=1) / n_act
                 dx = np.where(V_act, x - x_mean[:, None], 0.0)
@@ -231,7 +252,7 @@ class SubmittedCorrelationIndex:
                 y_ss = np.einsum("ij,ij->i", dy, dy)
                 xy = np.einsum("ij,ij->i", dx, dy)
                 denom = np.sqrt(x_ss_arr) * np.sqrt(y_ss)
-                good = (x_ss_arr > 0.0) & (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
+                good = nonconst & (x_ss_arr > 0.0) & (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
 
         corrs = np.full(len(active_indices), np.nan, dtype=np.float64)
         np.divide(xy, denom, out=corrs, where=good)

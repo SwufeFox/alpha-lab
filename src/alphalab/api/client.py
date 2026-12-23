@@ -122,7 +122,8 @@ class AlphaLabClient:
             raise StorageError("scan_ipc", path, e) from e
 
         available_cols = set(schema.names())
-        has_date = "Date" in available_cols
+        if "Date" not in available_cols:
+            raise pl.exceptions.ColumnNotFoundError("Date")
 
         # Project requested security_id columns before collecting rows
         rename_map: dict[str, str] | None = None
@@ -134,12 +135,11 @@ class AlphaLabClient:
             rename_map = {sid: sid_to_symbol[sid] for sid in sid_cols}
 
         # Cast date if needed and push down date filter into lazy scan
-        if has_date:
-            if schema["Date"] == pl.String:
-                lf = lf.with_columns(pl.col("Date").str.to_date())
-            lf = lf.filter(
-                (pl.col("Date") >= start) & (pl.col("Date") <= end)
-            )
+        if schema["Date"] == pl.String:
+            lf = lf.with_columns(pl.col("Date").str.to_date())
+        lf = lf.filter(
+            (pl.col("Date") >= start) & (pl.col("Date") <= end)
+        )
 
         if rename_map is not None:
             lf = lf.rename(rename_map)
@@ -148,7 +148,13 @@ class AlphaLabClient:
 
         try:
             return lf.collect()
-        except pl.exceptions.ColumnNotFoundError:
+        except (
+            pl.exceptions.ColumnNotFoundError,
+            pl.exceptions.ComputeError,
+            pl.exceptions.DuplicateError,
+            pl.exceptions.InvalidOperationError,
+            pl.exceptions.SchemaError,
+        ):
             raise
         except Exception as e:
             raise StorageError("scan_ipc", path, e) from e

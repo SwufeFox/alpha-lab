@@ -451,57 +451,108 @@ def test_submitted_correlation_index_matches_check_correlation_across_edge_cases
     assert empty_index.check(pl.Series([0.01, 0.02]), 1.0, [date(2024, 1, 1), date(2024, 1, 2)]).details == []
 
 
-def test_submitted_correlation_index_matches_check_correlation_property():
-    """Property test: vectorized index matches check_correlation within 1e-12 on arbitrary panels."""
-    from datetime import date, timedelta
-    from hypothesis import given, settings, strategies as st
+def test_constant_non_binary_exact_float_series_treated_as_zero_variance():
+    """Constant float series like [0.1, 0.1, 0.1] must have undefined correlation (not corr=1.0)."""
+    from datetime import date
+    import numpy as np
 
     from alphalab.brain.journal.correlation import SubmittedCorrelationIndex, check_correlation
     from alphalab.brain.journal.models import Version
 
-    base_date = date(2024, 1, 1)
-    all_dates = [base_date + timedelta(days=i) for i in range(8)]
-    ret_val = st.one_of(
-        st.none(),
-        st.just(float("nan")),
-        st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
-    )
-    point_st = st.fixed_dictionaries({
-        "date": st.sampled_from([d.isoformat() for d in all_dates]),
-        "ret": ret_val,
-    })
-    sharpe_st = st.one_of(
-        st.just(0.0),
-        st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
-    )
+    dates = [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+    const_full = [
+        {"date": "2024-01-01", "ret": 0.1},
+        {"date": "2024-01-02", "ret": 0.1},
+        {"date": "2024-01-03", "ret": 0.1},
+    ]
+    const_sparse = [
+        {"date": "2024-01-01", "ret": 0.1},
+        {"date": "2024-01-02", "ret": 0.1},
+        {"date": "2024-01-03", "ret": 0.1},
+        {"date": "2024-01-04", "ret": None},
+    ]
+    existing = [
+        Version("c-full", "cf", 1, "x", sharpe=1.0, pnl_data=const_full),
+        Version("c-sparse", "cs", 1, "y", sharpe=1.0, pnl_data=const_sparse),
+    ]
+    cand = pl.Series([0.1, 0.1, 0.1, 0.2])
 
-    @given(
-        cand_vals=st.lists(
-            st.one_of(
-                st.just(float("nan")),
-                st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
-            ),
-            min_size=len(all_dates),
-            max_size=len(all_dates),
-        ),
-        cand_sharpe=sharpe_st,
-        alpha_specs=st.lists(
-            st.tuples(sharpe_st, st.lists(point_st, min_size=0, max_size=10)),
-            min_size=0,
-            max_size=6,
-        ),
-    )
-    @settings(max_examples=75, deadline=None)
-    def _check(cand_vals, cand_sharpe, alpha_specs):
-        existing = [
-            Version(f"a{i}-v1", f"a{i}", 1, "close", sharpe=s, pnl_data=pts)
-            for i, (s, pts) in enumerate(alpha_specs)
-        ]
-        new_pnl = pl.Series("pnl", cand_vals, dtype=pl.Float64)
-        expected = check_correlation(new_pnl, cand_sharpe, existing, dates=all_dates)
-        index = SubmittedCorrelationIndex.from_versions(existing)
-        actual = index.check(new_pnl, cand_sharpe, all_dates)
-        _assert_check_results_match(actual, expected)
+    ref = check_correlation(cand, 1.0, existing, dates=dates)
+    idx = SubmittedCorrelationIndex.from_versions(existing)
+    got = idx.check(cand, 1.0, dates)
+    assert ref.details == [] and ref.passed is True
+    assert got.details == [] and got.passed is True
 
-    _check()
+    # Direct index with all-finite constant row and all-finite constant candidate
+    full_idx = SubmittedCorrelationIndex.from_versions([existing[0]])
+    full_got = full_idx.check(pl.Series([0.1, 0.1, 0.1]), 1.0, dates[:3])
+    assert full_got.details == [] and full_got.passed is True
+
+    # Direct index constructed with inf must not mark _all_finite=True
+    inf_idx = SubmittedCorrelationIndex(
+        version_ids=("v1",),
+        alpha_ids=("a1",),
+        sharpes=np.array([1.0]),
+        dates=("2024-01-01", "2024-01-02", "2024-01-03"),
+        matrix=np.array([[1.0, float("inf"), 3.0]]),
+    )
+    assert inf_idx._all_finite is False
+    inf_got = inf_idx.check(pl.Series([1.0, 2.0, 3.0]), 1.0, dates[:3])
+    assert len(inf_got.details) == 1
+    assert inf_got.details[0].corr == pytest.approx(1.0, abs=1e-12)
+
+
+from datetime import date as _date, timedelta as _timedelta
+from hypothesis import given as _given, settings as _settings, strategies as _st
+
+_PROP_ALL_DATES = [_date(2024, 1, 1) + _timedelta(days=i) for i in range(8)]
+_PROP_RET_VAL = _st.one_of(
+    _st.none(),
+    _st.just(float("nan")),
+    _st.sampled_from([0.1, 0.3, -0.1]),
+    _st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+)
+_PROP_POINT = _st.fixed_dictionaries({
+    "date": _st.sampled_from([d.isoformat() for d in _PROP_ALL_DATES]),
+    "ret": _PROP_RET_VAL,
+})
+_PROP_SHARPE = _st.one_of(
+    _st.just(0.0),
+    _st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
+)
+
+
+@_given(
+    cand_vals=_st.lists(
+        _st.one_of(
+            _st.just(float("nan")),
+            _st.sampled_from([0.1, 0.3, -0.1]),
+            _st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=len(_PROP_ALL_DATES),
+        max_size=len(_PROP_ALL_DATES),
+    ),
+    cand_sharpe=_PROP_SHARPE,
+    alpha_specs=_st.lists(
+        _st.tuples(_PROP_SHARPE, _st.lists(_PROP_POINT, min_size=0, max_size=10)),
+        min_size=0,
+        max_size=6,
+    ),
+)
+@_settings(max_examples=75, deadline=None)
+def test_submitted_correlation_index_matches_check_correlation_property(cand_vals, cand_sharpe, alpha_specs):
+    """Property test: vectorized index matches check_correlation within 1e-12 on arbitrary panels."""
+    from alphalab.brain.journal.correlation import SubmittedCorrelationIndex, check_correlation
+    from alphalab.brain.journal.models import Version
+
+    existing = [
+        Version(f"a{i}-v1", f"a{i}", 1, "close", sharpe=s, pnl_data=pts)
+        for i, (s, pts) in enumerate(alpha_specs)
+    ]
+    new_pnl = pl.Series("pnl", cand_vals, dtype=pl.Float64)
+    expected = check_correlation(new_pnl, cand_sharpe, existing, dates=_PROP_ALL_DATES)
+    index = SubmittedCorrelationIndex.from_versions(existing)
+    actual = index.check(new_pnl, cand_sharpe, _PROP_ALL_DATES)
+    _assert_check_results_match(actual, expected)
+
 

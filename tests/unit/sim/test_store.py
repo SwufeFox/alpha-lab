@@ -1277,3 +1277,57 @@ def test_validation_cache_ignored_by_year_files_and_lake_prune(tmp_path):
     _, _, held_without_cache = lake.prune(max_gb=1.0)
     assert held_with_cache == held_without_cache
 
+
+def test_check_years_schema_accepts_boolean_null_and_rejects_non_date(tmp_path):
+    days = [date(2020, 6, 1), date(2020, 6, 2)]
+    write_calendar(tmp_path, days)
+    field_dir = tmp_path / "features" / "f"
+    field_dir.mkdir(parents=True)
+    path = field_dir / "year=2020.parquet"
+
+    # Boolean and Null security columns are accepted (load() casts them to Float64).
+    pl.DataFrame({
+        "date": days,
+        "1": pl.Series([True, False], dtype=pl.Boolean),
+        "2": pl.Series([None, None], dtype=pl.Null),
+    }).write_parquet(path)
+    FeatureStore(tmp_path).check_years("f", days[0], days[-1])
+
+    # Non-Date `date` column (e.g. String or Int64) is rejected.
+    for bad_dates in (["2020-06-01", "2020-06-02"], [1, 2]):
+        pl.DataFrame({"date": bad_dates, "1": [1.0, 2.0]}).write_parquet(path)
+        with pytest.raises(UnreadableInput, match="features/f/year=2020.parquet"):
+            FeatureStore(tmp_path).check_years("f", days[0], days[-1])
+
+
+def test_check_years_refuses_validation_cache_inside_git_checkout(tmp_path):
+    repo = tmp_path / "repo"
+    write_calendar(repo, D)
+    _put(repo, "close", [(d, 1, 10.0) for d in D])
+    (repo / ".git").mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="the validation cache is private"):
+        FeatureStore(repo).check_years("close", D[0], D[-1])
+    assert not (repo / ".validation_cache.json").exists()
+    assert not (repo / ".validation_cache.lock").exists()
+
+
+def test_check_years_concurrent_cache_writes_preserve_all_entries(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    write_calendar(tmp_path, D)
+    fields = [f"f{i}" for i in range(6)]
+    for f in fields:
+        _put(tmp_path, f, [(d, 1, 10.0) for d in D])
+
+    def run_field(f: str) -> None:
+        FeatureStore(tmp_path).check_years(f, D[0], D[-1])
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(run_field, fields))
+
+    payload = json.loads((tmp_path / ".validation_cache.json").read_text(encoding="utf-8"))
+    expected = {f"features/{f}/year={y}.parquet" for f in fields for y in (2020, 2021)}
+    assert expected.issubset(payload["entries"])
+
+

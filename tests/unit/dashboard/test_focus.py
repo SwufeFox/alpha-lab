@@ -72,9 +72,11 @@ def test_focus_guard_and_fallbacks_wired_in_app_js():
     js = APP_JS.read_text(encoding="utf-8")
     assert '"main"' in js
     assert "function canFocus(element)" in js
+    assert 'element.closest("[inert]")' in js
+    assert 'element.hasAttribute("tabindex")' in js
     assert "async function perform(progress, operation, fallbackFocus = [])" in js
     assert "focused !== document.body" in js
-    assert "[ui.expression, ui.main]" in js
+    assert "[ui.expression]" in js
     assert '[ui["alpha-name"], ui["alpha-select"]]' in js
     assert '[ui.expression, ui["new-alpha"]]' in js
 

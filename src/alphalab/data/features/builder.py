@@ -52,13 +52,23 @@ class FeatureBuilder:
         order = get_build_order()
         written: dict[str, str] = {}
 
+        # Count how many fields that will actually be built depend on each upstream field,
+        # so unused wide tables are never loaded and finished dependencies are freed promptly.
+        will_build = {
+            field_name
+            for field_name in order
+            if overwrite or not (out_dir / f"{field_name}.arrow").exists()
+        }
+        remaining_consumers: dict[str, int] = {}
+        for field_name in will_build:
+            for dep in ALL_FIELDS[field_name].depends_on:
+                remaining_consumers[dep] = remaining_consumers.get(dep, 0) + 1
+
         pending_fundamental: list[tuple[str, str]] = []
         for field_name in order:
             spec = ALL_FIELDS[field_name]
-            if spec.source == FieldSource.FUNDAMENTAL_RAW and spec.concept:
-                out_path = out_dir / f"{field_name}.arrow"
-                if overwrite or not out_path.exists():
-                    pending_fundamental.append((field_name, spec.concept))
+            if spec.source == FieldSource.FUNDAMENTAL_RAW and spec.concept and field_name in will_build:
+                pending_fundamental.append((field_name, spec.concept))
 
         fundamental_batch = (
             self._fundamental.build_raw_batch(
@@ -73,9 +83,9 @@ class FeatureBuilder:
             out_path = out_dir / f"{field_name}.arrow"
             pbar.set_postfix(field=field_name[:15])
 
-            if not overwrite and out_path.exists():
-                # Load into cache for downstream deps
-                self._built[field_name] = pl.read_ipc(str(out_path))
+            if field_name not in will_build:
+                if remaining_consumers.get(field_name, 0) > 0:
+                    self._built[field_name] = pl.read_ipc(str(out_path))
                 written[field_name] = str(out_path)
                 self._logger.debug(f"Skipped (exists): {field_name}")
                 continue
@@ -84,9 +94,18 @@ class FeatureBuilder:
                 df = fundamental_batch.pop(field_name)
             else:
                 df = self._build_single(field_name, trading_days, security_ids)
-            self._built[field_name] = df
+
             df.write_ipc(str(out_path))
             written[field_name] = str(out_path)
+            if remaining_consumers.get(field_name, 0) > 0:
+                self._built[field_name] = df
+            for dep in ALL_FIELDS[field_name].depends_on:
+                left = remaining_consumers.get(dep, 0) - 1
+                if left <= 0:
+                    remaining_consumers.pop(dep, None)
+                    self._built.pop(dep, None)
+                else:
+                    remaining_consumers[dep] = left
             self._logger.debug(f"Built: {field_name} → {out_path}")
 
         pbar.close()
@@ -111,12 +130,6 @@ class FeatureBuilder:
         if spec.category == FieldCategory.PRICE_VOLUME and spec.source == FieldSource.COMPUTED:
             return self._ticks.build_computed(
                 field_name, self._built, trading_days, security_ids
-            )
-
-        # Raw fundamental
-        if spec.source == FieldSource.FUNDAMENTAL_RAW and spec.concept:
-            return self._fundamental.build_raw(
-                field_name, spec.concept, trading_days, security_ids
             )
 
         # Derived (arithmetic)

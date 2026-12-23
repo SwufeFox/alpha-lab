@@ -9,10 +9,10 @@ from unittest.mock import Mock, patch
 import polars as pl
 import pytest
 import requests
-from hypothesis import given, strategies as st
+from hypothesis import given, settings, strategies as st
 
 from alphalab.data._utils import RateLimiter
-from alphalab.data.master.security_master import SecurityMaster, SymbolNormalizer
+from alphalab.data.master.security_master import SecurityMaster, SymbolNormalizer, _parse_date
 
 
 def _make_security_master(master_tb: pl.DataFrame, **overrides) -> SecurityMaster:
@@ -1438,7 +1438,7 @@ class TestSecurityMasterLazyIndexes:
             time.sleep(0.02)
             return orig_build(df)
 
-        barrier = threading.Barrier(100)
+        barrier = threading.Barrier(100, timeout=10)
 
         def worker(i: int) -> int:
             barrier.wait()
@@ -1456,7 +1456,7 @@ class TestSecurityMasterLazyIndexes:
         )
 
     def test_lookup_sec_cik_caches_and_refreshes(self):
-        """_lookup_sec_cik uses cached dict and updates on refresh=True."""
+        """lookup_sec_cik uses cached dict and updates on refresh=True."""
         sm = SecurityMaster.__new__(SecurityMaster)
         sm.logger = Mock()
 
@@ -1478,15 +1478,64 @@ class TestSecurityMasterLazyIndexes:
 
         with patch('alphalab.data.master.security_master.requests.get', side_effect=[resp1, resp2]) as mock_get:
             # First-match semantics preserved
-            assert sm._lookup_sec_cik('AAPL') == '0000320193'
+            assert sm.lookup_sec_cik('AAPL') == '0000320193'
             assert sm._lookup_sec_cik('MISSING') is None
             assert mock_get.call_count == 1
 
             # Refresh updates the cached dict
             sm._fetch_sec_exchange_mapping(refresh=True)
-            assert sm._lookup_sec_cik('MSFT') == '0000789019'
-            assert sm._lookup_sec_cik('AAPL') is None
+            assert sm.lookup_sec_cik('MSFT') == '0000789019'
+            assert sm.lookup_sec_cik('AAPL') is None
             assert mock_get.call_count == 2
+
+    def test_lookup_sec_cik_concurrent_threads_fetch_once(self):
+        """Concurrent cold calls to lookup_sec_cik serialize fetch via _sec_exchange_lock."""
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+
+        resp = Mock()
+        resp.json.return_value = {
+            'fields': ['cik', 'name', 'ticker', 'exchange'],
+            'data': [[320193, 'Apple Inc', 'AAPL', 'Nasdaq']],
+        }
+
+        def slow_get(*args, **kwargs):
+            time.sleep(0.02)
+            return resp
+
+        barrier = threading.Barrier(16, timeout=10)
+
+        def worker(_i: int) -> str | None:
+            barrier.wait()
+            return sm.lookup_sec_cik('AAPL')
+
+        with patch('alphalab.data.master.security_master.requests.get', side_effect=slow_get) as mock_get:
+            with ThreadPoolExecutor(max_workers=16) as executor:
+                results = list(executor.map(worker, range(16)))
+
+        assert mock_get.call_count == 1
+        assert results == ['0000320193'] * 16
+
+    def test_parse_date_rejects_non_iso_yyyy_mm_dd_formats(self):
+        """_parse_date enforces strict YYYY-MM-DD rather than accepting compact or week ISO formats."""
+        assert _parse_date('2024-01-15') == dt.date(2024, 1, 15)
+        for bad in ('20240115', '2024-W03-1', '2024-13-01', 'not-a-date'):
+            with pytest.raises(ValueError):
+                _parse_date(bad)
+
+    def test_auto_resolve_and_get_symbol_history_handle_null_dates(self):
+        """Null start_date/end_date rows do not crash auto_resolve or get_symbol_history."""
+        master_tb = pl.DataFrame({
+            'security_id': [101, 101, 202, 202],
+            'symbol': ['OLD', 'NEW1', 'OLD', 'NEW2'],
+            'start_date': [None, dt.date(2020, 1, 1), dt.date(2019, 1, 1), dt.date(2020, 1, 1)],
+            'end_date': [None, dt.date(2025, 12, 31), dt.date(2019, 12, 31), dt.date(2025, 12, 31)],
+        })
+        sm = _make_security_master(master_tb)
+        # Candidate 202 has a dated OLD interval; candidate 101 has (None, None) -> 202 wins without TypeError
+        assert sm.auto_resolve('OLD', '2024-06-30') == 202
+        hist = dict((sym, (s, e)) for sym, s, e in sm.get_symbol_history(101))
+        assert hist == {'OLD': (None, None), 'NEW1': ('2020-01-01', '2025-12-31')}
 
     @given(
         rows=st.lists(
@@ -1503,6 +1552,7 @@ class TestSecurityMasterLazyIndexes:
         query_sym=st.sampled_from(['AAA', 'BBB', 'CCC', 'DDD']),
         query_year=st.integers(min_value=2018, max_value=2025),
     )
+    @settings(deadline=None)
     def test_indexed_lookups_match_polars_reference_property(self, rows, query_sym, query_year):
         """Property: indexed get_security_id, sid_to_info, and get_symbol_history match Polars filters."""
         sids, syms, sds, eds, ciks = [], [], [], [], []

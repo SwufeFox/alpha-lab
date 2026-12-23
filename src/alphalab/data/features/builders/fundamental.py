@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Sequence
+import os
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from pathlib import Path
@@ -13,6 +14,47 @@ import polars as pl
 from alphalab.data.features.registry import _DERIVED_FORMULAS
 
 _BASE_COLUMNS = ("as_of_date", "concept", "value")
+_DEFAULT_MAX_WORKERS = min(8, max(1, os.cpu_count() or 4))
+
+
+class _LazyFundamentalBatch(Mapping[str, pl.DataFrame]):
+    """Memory-bounded batch view that holds sparse filings and forward-fills one field on demand."""
+
+    def __init__(
+        self,
+        calendar: pl.DataFrame,
+        field_to_concept: dict[str, str],
+        sparse_by_concept: dict[str, dict[str, pl.DataFrame]],
+    ) -> None:
+        self._calendar = calendar
+        self._field_to_concept = field_to_concept
+        self._sparse_by_concept = sparse_by_concept
+
+    def _materialize(self, concept: str) -> pl.DataFrame:
+        sparse = self._sparse_by_concept.get(concept)
+        if not sparse:
+            return self._calendar
+        return self._calendar.with_columns(
+            self._calendar.join_asof(sparse[sid], on="Date", strategy="backward").get_column(sid)
+            for sid in sorted(sparse)
+        )
+
+    def __getitem__(self, field_name: str) -> pl.DataFrame:
+        concept = self._field_to_concept[field_name]
+        return self._materialize(concept)
+
+    def pop(self, field_name: str) -> pl.DataFrame:
+        concept = self._field_to_concept.pop(field_name)
+        df = self._materialize(concept)
+        if concept not in self._field_to_concept.values():
+            self._sparse_by_concept.pop(concept, None)
+        return df
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._field_to_concept)
+
+    def __len__(self) -> int:
+        return len(self._field_to_concept)
 
 
 class FundamentalFeatureBuilder:
@@ -88,8 +130,10 @@ class FundamentalFeatureBuilder:
                 if len(result) > 0:
                     concept_dfs[concept_name] = result
             return security_id, concept_dfs
+        except MemoryError:
+            raise
         except Exception as exc:
-            self._logger.debug(f"Failed reading {path}: {exc}")
+            self._logger.warning(f"Failed reading {path}: {exc}")
             return security_id, {}
 
     def _read_concept(
@@ -99,58 +143,39 @@ class FundamentalFeatureBuilder:
         sid, concept_dfs = self._read_concepts(security_id, (concept,))
         return sid, concept_dfs.get(concept)
 
-    def _read_and_join_concepts(
-        self,
-        security_id: str,
-        concepts: Collection[str],
-        calendar: pl.DataFrame,
-    ) -> tuple[str, dict[str, pl.Series]]:
-        """Read concepts for one security and forward-fill each onto the trading calendar."""
-        sid, concept_dfs = self._read_concepts(security_id, concepts)
-        joined = {
-            concept: calendar.join_asof(df, on="Date", strategy="backward").get_column(sid)
-            for concept, df in concept_dfs.items()
-        }
-        return sid, joined
-
     def build_raw_batch(
         self,
         field_concepts: Sequence[tuple[str, str]],
         trading_days: list[date],
         security_ids: list[str],
-    ) -> dict[str, pl.DataFrame]:
-        """Build wide tables for multiple raw fundamental concepts in a single Parquet pass."""
+    ) -> Mapping[str, pl.DataFrame]:
+        """Read sparse filings for multiple raw fundamental concepts in one Parquet pass
+        and materialize each forward-filled wide table lazily on access."""
         if not field_concepts:
             return {}
 
         calendar = pl.DataFrame({"Date": pl.Series(trading_days, dtype=pl.Date)}).sort("Date")
-        concept_to_fields: dict[str, list[str]] = {}
-        results_by_field: dict[str, dict[str, pl.Series]] = {}
+        field_to_concept: dict[str, str] = {}
+        sparse_by_concept: dict[str, dict[str, pl.DataFrame]] = {}
         for field_name, concept in field_concepts:
-            concept_to_fields.setdefault(concept, []).append(field_name)
-            results_by_field[field_name] = {}
+            field_to_concept[field_name] = concept
+            sparse_by_concept.setdefault(concept, {})
 
-        requested_concepts = tuple(concept_to_fields)
+        requested_concepts = tuple(sparse_by_concept)
 
-        with ThreadPoolExecutor(max_workers=20) as pool:
+        with ThreadPoolExecutor(max_workers=_DEFAULT_MAX_WORKERS) as pool:
             futures = {
                 pool.submit(
-                    self._read_and_join_concepts, sid, requested_concepts, calendar
+                    self._read_concepts, sid, requested_concepts
                 ): sid
                 for sid in security_ids
             }
             for future in as_completed(futures):
-                sid, joined = future.result()
-                for concept, series in joined.items():
-                    for field_name in concept_to_fields[concept]:
-                        results_by_field[field_name][sid] = series
+                sid, concept_dfs = future.result()
+                for concept, df in concept_dfs.items():
+                    sparse_by_concept[concept][sid] = df
 
-        return {
-            field_name: calendar.with_columns(
-                series_by_sid[sid] for sid in sorted(series_by_sid)
-            )
-            for field_name, series_by_sid in results_by_field.items()
-        }
+        return _LazyFundamentalBatch(calendar, field_to_concept, sparse_by_concept)
 
     def build_raw(
         self,
@@ -163,7 +188,7 @@ class FundamentalFeatureBuilder:
         calendar = pl.DataFrame({"Date": pl.Series(trading_days, dtype=pl.Date)}).sort("Date")
         results: dict[str, pl.Series] = {}
 
-        with ThreadPoolExecutor(max_workers=20) as pool:
+        with ThreadPoolExecutor(max_workers=_DEFAULT_MAX_WORKERS) as pool:
             futures = {
                 pool.submit(self._read_concept, sid, concept): sid
                 for sid in security_ids
@@ -211,7 +236,7 @@ class FundamentalFeatureBuilder:
 
     def _empty_wide(self, trading_days: list[date]) -> pl.DataFrame:
         """Return a timestamp-only DataFrame (used when no common sids exist)."""
-        return pl.DataFrame({"Date": trading_days})
+        return pl.DataFrame({"Date": pl.Series(trading_days, dtype=pl.Date)}).sort("Date")
 
     # ── Derived field builder ──
 

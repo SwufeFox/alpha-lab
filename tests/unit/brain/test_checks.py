@@ -360,3 +360,11 @@ def test_weight_lines_wide_weights_override_ignores_stale_max_abs_weight():
     ln = line(r, "max_weight")
     assert not ln.passed and ln.value == pytest.approx(0.15)
 
+
+def test_weight_lines_narrow_weights_without_max_abs_weight_raises():
+    base = make_result()
+    narrow_no_stat = replace(base, weights=pl.DataFrame({"date": base.dates}), max_abs_weight=None)
+    with pytest.raises(ValueError, match="max_abs_weight"):
+        run_checks(narrow_no_stat, GOOD, SUB_OK, None, CFG)
+
+

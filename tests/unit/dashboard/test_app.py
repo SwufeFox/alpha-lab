@@ -305,7 +305,7 @@ class MockOption extends MockElement {
 }
 
 const ids = [
-  "alpha-select", "new-alpha", "status", "save-version", "run", "shortcut", "error", "retry",
+  "main", "alpha-select", "new-alpha", "status", "save-version", "run", "shortcut", "error", "retry",
   "active-alpha", "editor-state", "highlight", "expression", "run-settings", "universe",
   "start-date", "end-date", "alpha-name", "category", "tags", "metadata", "save-details",
   "delete-alpha", "version-select", "version-date", "submit-alpha", "submission-status",
@@ -377,6 +377,12 @@ async function mockFetch(url, options = {}) {
   const method = options.method || "GET";
   if (url === "/api/config") return jsonResponse(configData);
   if (url === "/api/alphas" && method === "GET") return jsonResponse(alphaRows);
+  const aMatch = url.match(/^\/api\/alphas\/([^/]+)$/);
+  if (aMatch && method === "PATCH") {
+    const body = JSON.parse(options.body);
+    const existing = alphaRows.find(row => row.id === aMatch[1]);
+    return jsonResponse({...existing, ...body});
+  }
   const vMatch = url.match(/^\/api\/alphas\/([^/]+)\/versions$/);
   if (vMatch && method === "GET") return jsonResponse(versionByAlpha[vMatch[1]] ?? []);
   if (vMatch && method === "POST") {
@@ -578,6 +584,29 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   assert.equal(errorEl.textContent, "");
   assert.equal(emptyEl.hidden, false);
   assert.equal(emptyEl.textContent, "Run an expression to check correlation with saved alphas.");
+
+  // 9. saveDetails() replacing activeAlpha object mid-flight does not wedge aria-busy.
+  alphaSelect.value = "a1";
+  await alphaSelect.dispatch("change");
+  await flush();
+  const reqDuringPatch = pendingCorrelations[8];
+  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+
+  elements.get("alpha-name").value = "Alpha One Renamed";
+  await elements.get("alpha-name").dispatch("input");
+  await elements.get("save-details").dispatch("click");
+  await flush();
+  await flush();
+  assert.equal(reqDuringPatch.aborted, false);
+
+  reqDuringPatch.gate.resolve(jsonResponse([
+    {id: "sub-1", name: "Submitted A", correlation: 0.42, blocking: false},
+  ]));
+  await flush();
+  await flush();
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.textContent, "Correlations loaded: 1 checked, none blocking");
+  assert.equal(tableWrap.hidden, false);
 })().catch(err => {
   console.error(err);
   process.exit(1);
@@ -728,6 +757,7 @@ def test_correlations_falls_back_to_simulation_for_draft_and_legacy_versions(cli
 
 
 def test_list_versions_skips_pnl_json_deserialization(client, storage, monkeypatch):
+    from types import SimpleNamespace
     import alphalab.brain.journal.repository as repo_module
 
     alpha = make_alpha(client, "Submitted")
@@ -737,15 +767,19 @@ def test_list_versions_skips_pnl_json_deserialization(client, storage, monkeypat
     v2 = client.post(f"{path}/versions", json={**QUERY, "expression": "-close"}).json()
 
     pnl_loads_calls = 0
-    orig_loads = repo_module.json.loads
+    orig_json = repo_module.json
 
     def tracking_loads(raw, *args, **kwargs):
         nonlocal pnl_loads_calls
         if isinstance(raw, str) and '"ret"' in raw:
             pnl_loads_calls += 1
-        return orig_loads(raw, *args, **kwargs)
+        return orig_json.loads(raw, *args, **kwargs)
 
-    monkeypatch.setattr(repo_module.json, "loads", tracking_loads)
+    monkeypatch.setattr(
+        repo_module,
+        "json",
+        SimpleNamespace(loads=tracking_loads, dumps=orig_json.dumps),
+    )
 
     response = client.get(f"{path}/versions")
     assert response.status_code == 200
@@ -806,6 +840,7 @@ def test_dashboard_simulation_run_skips_weights(storage, monkeypatch):
 
 
 def test_warm_correlations_for_series_skips_submitted_pnl_json_loads(client, storage, monkeypatch):
+    from types import SimpleNamespace
     import polars as pl
     import alphalab.brain.journal.repository as repo_module
     from alphalab.dashboard.app import SubmittedCorrelationCache, _correlations_for_series
@@ -822,15 +857,19 @@ def test_warm_correlations_for_series_skips_submitted_pnl_json_loads(client, sto
     assert len(expected) == 1
 
     pnl_loads_calls = 0
-    orig_loads = repo_module.json.loads
+    orig_json = repo_module.json
 
     def tracking_loads(raw, *args, **kwargs):
         nonlocal pnl_loads_calls
         if isinstance(raw, str) and '"ret"' in raw:
             pnl_loads_calls += 1
-        return orig_loads(raw, *args, **kwargs)
+        return orig_json.loads(raw, *args, **kwargs)
 
-    monkeypatch.setattr(repo_module.json, "loads", tracking_loads)
+    monkeypatch.setattr(
+        repo_module,
+        "json",
+        SimpleNamespace(loads=tracking_loads, dumps=orig_json.dumps),
+    )
 
     # Warm HTTP /api/evaluate call does not parse submitted pnl_data JSON
     second_eval = client.post("/api/evaluate", json=QUERY)

@@ -162,3 +162,30 @@ class TestFeatureBuilder:
         assert len(requested_batches) == 1
         assert set(requested_batches[0]) == {("assets", "assets"), ("income", "income")}
 
+    def test_build_all_evicts_built_cache_and_skips_unneeded_reads(
+        self, raw_data_dir, trading_days, security_ids, mock_security_master, monkeypatch
+    ):
+        """Finished dependencies are evicted from _built and unreferenced existing files are not read."""
+        from alphalab.data.features.builder import FeatureBuilder
+
+        builder = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        builder.build_all(trading_days, security_ids, overwrite=True)
+        # All upstream dependencies have been consumed and freed.
+        assert builder._built == {}
+
+        ipc_reads: list[str] = []
+        orig_read_ipc = pl.read_ipc
+
+        def spy_read_ipc(source, *args, **kwargs):
+            ipc_reads.append(str(source))
+            return orig_read_ipc(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_ipc", spy_read_ipc)
+
+        # With everything existing and overwrite=False, zero .arrow files need to be loaded into memory.
+        builder2 = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        builder2.build_all(trading_days, security_ids, overwrite=False)
+        assert ipc_reads == []
+        assert builder2._built == {}
+
+

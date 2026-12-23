@@ -645,6 +645,11 @@ describe('pages accessibility build and labels', () => {
     assert.match(chaptersActiveRule[1], /border-left-color:\s*var\(--accent\)/);
     assert.match(chaptersActiveRule[1], /font-weight:\s*700/);
 
+    const tocActiveRule = css.match(/(?:^|\n)\.toc a\[aria-current\]\s*\{([^}]*)\}/);
+    assert.ok(tocActiveRule, 'Expected .toc a[aria-current] rule in styles.css');
+    assert.match(tocActiveRule[1], /border-left:\s*2px solid var\(--accent\)/);
+    assert.match(tocActiveRule[1], /font-weight:\s*700/);
+
     const dslHtml = readFileSync(path.join(distDir, 'docs/api/dsl/index.html'), 'utf8');
     const chaptersMatch = dslHtml.match(/<nav class="chapters"[\s\S]*?<\/nav>/);
     assert.ok(chaptersMatch, 'Expected .chapters nav in /docs/api/dsl/');
@@ -666,5 +671,16 @@ describe('pages accessibility build and labels', () => {
       /<a href="\/docs\/api\/dsl\/" aria-current="page">Standalone DSL<\/a>/,
       'Expected active chapter link in #mobile-nav to carry aria-current="page"',
     );
+  });
+
+  it('keeps mobile .open-search label visually hidden instead of display:none and gives dsl-architecture.svg a white canvas', () => {
+    const css = readFileSync(path.join(distDir, 'styles.css'), 'utf8');
+    const mobileBlock = css.match(/@media\s*\(max-width:\s*960px\)\s*\{([\s\S]*?)\n\}/);
+    assert.ok(mobileBlock, 'Expected @media (max-width: 960px) block in styles.css');
+    assert.doesNotMatch(mobileBlock[1], /\.open-search\s+span[^{]*\{[^}]*display:\s*none/);
+    assert.match(mobileBlock[1], /\.open-search\s+span\s*\{[^}]*clip-path:\s*inset\(50%\)/);
+
+    const svg = readFileSync(path.join(distDir, 'dsl-architecture.svg'), 'utf8');
+    assert.match(svg, /<rect\s+x="0"\s+y="0"\s+width="900"\s+height="600"\s+fill="#ffffff"\s*\/>/);
   });
 });

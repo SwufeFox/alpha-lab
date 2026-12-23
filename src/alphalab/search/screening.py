@@ -391,15 +391,33 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
 _REAL_SNAPSHOT_SIMULATE = SearchSnapshot.simulate
 
 
+def _func_accepts_kwarg(fn: Any, name: str) -> tuple[bool, bool]:
+    """Return (has_named_param, has_var_keyword) for callable ``fn``."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False, False
+    has_named = any(
+        p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for p in params
+    )
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    return has_named, has_var_kw
+
+
 def _accepts_signal_cache(snapshot: Any) -> bool:
     """Whether ``snapshot.simulate`` accepts ``signal_cache`` (real ``SearchSnapshot`` or explicit parameter)."""
-    target = getattr(snapshot, "_snapshot", snapshot)
-    if getattr(type(target), "simulate", None) is _REAL_SNAPSHOT_SIMULATE:
+    if getattr(type(snapshot), "simulate", None) is _REAL_SNAPSHOT_SIMULATE:
         return True
-    try:
-        return "signal_cache" in inspect.signature(target.simulate).parameters
-    except (TypeError, ValueError):
+    has_named, has_var_kw = _func_accepts_kwarg(snapshot.simulate, "signal_cache")
+    if has_named:
+        return True
+    if not has_var_kw:
         return False
+    inner = getattr(snapshot, "_snapshot", None)
+    if inner is None or inner is snapshot:
+        return False
+    return _accepts_signal_cache(inner)
 
 
 def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = None, *, view: PoolView | None = None,

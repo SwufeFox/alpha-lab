@@ -200,7 +200,7 @@ footer nav a:hover { color: var(--text); }
 .chapters a { border-left: 2px solid transparent; padding-left: 12px; }
 .chapters a[aria-current] { border-left-color: var(--accent); font-weight: 700; }
 .toc a { border-left: 1px solid var(--border); padding-left: 15px; }
-.toc a[aria-current] { border-color: var(--accent); }
+.toc a[aria-current] { border-left: 2px solid var(--accent); padding-left: 14px; font-weight: 700; }
 article { min-width: 0; padding-block: 48px 84px; color: var(--body); line-height: 1.8; overflow-wrap: anywhere; }
 .crumb { color: var(--muted); font-size: var(--text-sm); margin-bottom: 13px; }
 .crumb ol { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
