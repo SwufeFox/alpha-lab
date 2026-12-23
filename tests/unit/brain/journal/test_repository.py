@@ -145,3 +145,74 @@ def test_list_versions_without_pnl_skips_json_loads(repo, monkeypatch):
     assert full_versions[0].pnl_data == [{"date": "2024-01-02", "ret": -0.01}]
     assert full_versions[1].pnl_data == [{"date": "2024-01-02", "ret": 0.01}]
 
+
+def test_get_submitted_pnl_returns_lightweight_submitted_records(repo):
+    """get_submitted_pnl returns only submitted versions with id, alpha_id, sharpe, and pnl_data."""
+    from alphalab.brain.journal.models import Alpha, SubmittedPnl, Version
+
+    repo.create_alpha(Alpha(id="a", name="A", status="submitted"))
+    repo.create_alpha(Alpha(id="b", name="B", status="draft"))
+    pnl = [{"date": "2024-01-02", "ret": 0.01}, {"date": "2024-01-03", "ret": -0.02}]
+    repo.create_version(Version("a-v1", "a", 1, "close", sharpe=1.7, pnl_data=pnl))
+    repo.create_version(Version("b-v1", "b", 1, "-close", sharpe=2.0, pnl_data=pnl))
+
+    rows = repo.get_submitted_pnl()
+    assert rows == [SubmittedPnl(id="a-v1", alpha_id="a", sharpe=1.7, pnl_data=pnl)]
+
+
+def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, monkeypatch):
+    """get_submitted_fingerprint avoids parsing pnl_data JSON and changes on mutations."""
+    import alphalab.brain.journal.repository as repo_module
+    from alphalab.brain.journal.models import Alpha, Version
+
+    repo.create_alpha(Alpha(id="a", name="A", status="submitted"))
+    repo.create_version(Version(
+        "a-v1", "a", 1, "close", sharpe=1.2,
+        pnl_data=[{"date": "2024-01-02", "ret": 0.01}],
+    ))
+
+    loads_calls = 0
+    orig_loads = repo_module.json.loads
+
+    def tracking_loads(raw, *args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return orig_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(repo_module.json, "loads", tracking_loads)
+
+    fp1 = repo.get_submitted_fingerprint()
+    assert loads_calls == 0
+    assert len(fp1) == 1
+    assert fp1[0][0] == "a-v1"
+    assert fp1[0][1] == "a"
+    assert fp1[0][2] == 1.2
+    assert isinstance(fp1[0][4], int) and fp1[0][4] > 0
+
+    # Adding another submitted alpha changes the fingerprint
+    repo.create_alpha(Alpha(id="b", name="B", status="submitted"))
+    repo.create_version(Version(
+        "b-v1", "b", 1, "-close", sharpe=1.5,
+        pnl_data=[{"date": "2024-01-02", "ret": -0.01}],
+    ))
+    fp2 = repo.get_submitted_fingerprint()
+    assert loads_calls == 0
+    assert fp2 != fp1
+
+    # Deleting a submitted alpha changes the fingerprint
+    repo.delete_alpha("b")
+    fp3 = repo.get_submitted_fingerprint()
+    assert loads_calls == 0
+    assert fp3 == fp1
+
+    # Updating sharpe or pnl_data length changes the fingerprint
+    repo._conn.execute(
+        "UPDATE versions SET sharpe = ?, pnl_data = ? WHERE id = ?",
+        (2.5, json.dumps([{"date": "2024-01-02", "ret": 0.01}, {"date": "2024-01-03", "ret": 0.02}]), "a-v1"),
+    )
+    repo._conn.commit()
+    fp4 = repo.get_submitted_fingerprint()
+    assert loads_calls == 0
+    assert fp4 != fp1
+
+

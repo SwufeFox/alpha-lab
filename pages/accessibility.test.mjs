@@ -10,6 +10,33 @@ const pagesDir = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(pagesDir, 'dist');
 const examplesModuleUrl = pathToFileURL(path.join(pagesDir, 'public', 'examples.js')).href;
 
+function parseHexColor(hex) {
+  const clean = hex.trim().replace(/^#/, '');
+  const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
+  assert.match(full, /^[0-9a-f]{6}$/i, `Expected hex color, got "${hex}"`);
+  return [0, 2, 4].map(i => parseInt(full.slice(i, i + 2), 16));
+}
+
+function relativeLuminance(rgb) {
+  const [r, g, b] = rgb.map(channel => {
+    const s = channel / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(c1, c2) {
+  const l1 = relativeLuminance(Array.isArray(c1) ? c1 : parseHexColor(c1));
+  const l2 = relativeLuminance(Array.isArray(c2) ? c2 : parseHexColor(c2));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function alphaBlend(fgHex, bgHex, alpha) {
+  const fg = parseHexColor(fgHex);
+  const bg = parseHexColor(bgHex);
+  return fg.map((channel, i) => channel * alpha + bg[i] * (1 - alpha));
+}
+
 function makeElement(attrs = {}, dataset = {}) {
   const attributes = new Map(Object.entries(attrs));
   const listeners = new Map();
@@ -30,6 +57,9 @@ function makeElement(attrs = {}, dataset = {}) {
     },
     getAttribute(name) {
       return attributes.get(name) ?? null;
+    },
+    removeAttribute(name) {
+      attributes.delete(name);
     },
     addEventListener(type, handler) {
       listeners.set(type, handler);
@@ -180,6 +210,129 @@ describe('pages accessibility build and labels', () => {
     assert.match(svg, /<desc id="dsl-architecture-desc">[^<]+<\/desc>/);
   });
 
+  it('meets WCAG 2.2 AA contrast for all text, strokes, and markers in dsl-architecture.svg', () => {
+    const parseAttrs = tag => {
+      const attrs = {};
+      for (const [, name, value] of tag.matchAll(/([\w:-]+)="([^"]*)"/g)) {
+        attrs[name] = value;
+      }
+      return attrs;
+    };
+
+    const svg = readFileSync(path.join(distDir, 'dsl-architecture.svg'), 'utf8');
+    const white = '#ffffff';
+
+    const rects = [...svg.matchAll(/<rect\b[^>]*>/g)].map(match => parseAttrs(match[0]));
+    assert.ok(rects.length > 0, 'Expected <rect> elements in dsl-architecture.svg');
+
+    for (const rect of rects) {
+      if (rect.stroke && rect.stroke !== 'none') {
+        const vsWhite = contrastRatio(rect.stroke, white);
+        assert.ok(
+          vsWhite >= 3.0,
+          `Expected <rect> stroke ${rect.stroke} vs ${white} >= 3.0:1, got ${vsWhite.toFixed(2)}:1`,
+        );
+        if (rect.fill && rect.fill !== 'none') {
+          const vsFill = contrastRatio(rect.stroke, rect.fill);
+          assert.ok(
+            vsFill >= 3.0,
+            `Expected <rect> stroke ${rect.stroke} vs fill ${rect.fill} >= 3.0:1, got ${vsFill.toFixed(2)}:1`,
+          );
+        }
+      }
+    }
+
+    const filledRects = rects
+      .filter(rect => rect.fill && rect.fill !== 'none')
+      .map(rect => ({
+        x: Number(rect.x),
+        y: Number(rect.y),
+        width: Number(rect.width),
+        height: Number(rect.height),
+        fill: rect.fill,
+      }));
+
+    const paths = [...svg.matchAll(/<path\b[^>]*>/g)].map(match => parseAttrs(match[0]));
+    assert.ok(paths.length > 0, 'Expected <path> elements in dsl-architecture.svg');
+    for (const edge of paths) {
+      if (edge.stroke && edge.stroke !== 'none') {
+        const ratio = contrastRatio(edge.stroke, white);
+        assert.ok(
+          ratio >= 3.0,
+          `Expected <path> stroke ${edge.stroke} vs ${white} >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+        );
+      }
+    }
+
+    const markers = [...svg.matchAll(/<marker\b[^>]*>[\s\S]*?<\/marker>/g)];
+    assert.ok(markers.length > 0, 'Expected <marker> elements in dsl-architecture.svg');
+    for (const [markerBlock] of markers) {
+      const polygonMatch = markerBlock.match(/<polygon\b[^>]*>/);
+      assert.ok(polygonMatch, 'Expected <polygon> inside <marker>');
+      const { fill } = parseAttrs(polygonMatch[0]);
+      const ratio = contrastRatio(fill, white);
+      assert.ok(
+        ratio >= 3.0,
+        `Expected <marker> polygon fill ${fill} vs ${white} >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    const textMatches = [...svg.matchAll(/<text\b([^>]*)>([^<]*)<\/text>/g)];
+    assert.ok(textMatches.length > 0, 'Expected <text> elements in dsl-architecture.svg');
+    for (const [, attrStr, label] of textMatches) {
+      const attrs = parseAttrs(attrStr);
+      const x = Number(attrs.x);
+      const y = Number(attrs.y);
+      let bg = white;
+      for (const rect of filledRects) {
+        if (x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height) {
+          bg = rect.fill;
+        }
+      }
+      const ratio = contrastRatio(attrs.fill, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `Expected <text> "${label}" (${attrs.fill} on ${bg}) >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  });
+
+  it('meets WCAG 2.2 SC 1.4.11 non-text contrast for #chart .cursor in both dark and light themes', () => {
+    const css = readFileSync(path.join(pagesDir, 'public', 'styles.css'), 'utf8');
+    const darkBlock = css.match(/:root\s*\{([\s\S]*?)\}/)?.[1];
+    const lightBlock = css.match(/:root\[data-theme='light'\]\s*\{([\s\S]*?)\}/)?.[1];
+    const cursorRule = css.match(/#chart\s+\.cursor\s*\{([^}]+)\}/)?.[1];
+
+    assert.ok(darkBlock, 'Expected :root theme block in styles.css');
+    assert.ok(lightBlock, "Expected :root[data-theme='light'] theme block in styles.css");
+    assert.ok(cursorRule, 'Expected #chart .cursor rule in styles.css');
+
+    const readVar = (block, name) => {
+      const match = block.match(new RegExp(`${name}:\\s*(#[0-9a-f]{3,6})\\s*;`, 'i'));
+      assert.ok(match, `Expected CSS variable ${name} in theme block`);
+      return match[1];
+    };
+
+    const opacityMatch = cursorRule.match(/opacity:\s*([0-9]*\.?[0-9]+)\s*;/);
+    const opacity = opacityMatch ? Number(opacityMatch[1]) : 1;
+    assert.match(cursorRule, /stroke:\s*var\(--accent\)/);
+    assert.match(cursorRule, /stroke-dasharray:\s*3\s+3/);
+
+    for (const [theme, block] of [
+      ['dark', darkBlock],
+      ['light', lightBlock],
+    ]) {
+      const bg = readVar(block, '--bg');
+      const accent = readVar(block, '--accent');
+      const blended = alphaBlend(accent, bg, opacity);
+      const ratio = contrastRatio(blended, parseHexColor(bg));
+      assert.ok(
+        ratio >= 3.0,
+        `Expected #chart .cursor in ${theme} theme (${accent} at opacity ${opacity} over ${bg}) >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  });
+
   it('sets initial loading aria-label identifying ts_mean(close, 10) on home page #chart', () => {
     const html = readFileSync(path.join(distDir, 'index.html'), 'utf8');
     assert.match(
@@ -280,8 +433,8 @@ describe('pages accessibility build and labels', () => {
       const html = readFileSync(file, 'utf8');
       assert.match(
         html,
-        /<button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="Control\+k Meta\+k" aria-haspopup="dialog">[\s\S]*?<kbd>Ctrl\+K<\/kbd><\/button>/,
-        `Expected modifier-only search shortcut button in ${path.relative(distDir, file)}`,
+        /<button type="button" class="open-search" aria-keyshortcuts="Control\+k Meta\+k" aria-haspopup="dialog">[\s\S]*?<span>Search docs…<\/span><kbd aria-hidden="true">Ctrl\+K<\/kbd><\/button>/,
+        `Expected modifier-only search shortcut button with aria-hidden shortcut hint in ${path.relative(distDir, file)}`,
       );
       assert.doesNotMatch(
         html,
@@ -296,7 +449,8 @@ describe('pages accessibility build and labels', () => {
 
     function mountApp({ platform = 'Linux x86_64', userAgentDataPlatform } = {}) {
       const docListeners = new Map();
-      const kbd = { textContent: 'Ctrl+K' };
+      const kbd = makeElement({ 'aria-hidden': 'true' });
+      kbd.textContent = 'Ctrl+K';
       const openSearchBtn = makeElement();
       openSearchBtn.querySelector = sel => (sel === 'kbd' ? kbd : null);
 
@@ -393,6 +547,7 @@ describe('pages accessibility build and labels', () => {
 
     const linux = mountApp({ platform: 'Linux x86_64' });
     assert.equal(linux.kbd.textContent, 'Ctrl+K');
+    assert.equal(linux.kbd.getAttribute('aria-hidden'), 'true');
 
     // Unmodified slash must not open search or preventDefault
     const slashEvent = linux.dispatchKeydown({ key: '/' });
@@ -418,8 +573,98 @@ describe('pages accessibility build and labels', () => {
     linux.openSearchBtn.click();
     assert.equal(linux.dialog.open, true);
 
-    // Apple platforms display Cmd+K
+    // Apple platforms display Cmd+K while preserving aria-hidden="true"
     const mac = mountApp({ platform: 'MacIntel', userAgentDataPlatform: 'macOS' });
     assert.equal(mac.kbd.textContent, 'Cmd+K');
+    assert.equal(mac.kbd.getAttribute('aria-hidden'), 'true');
+  });
+
+  it('renders non-empty, unique, section-qualified <title> values across every built HTML route', () => {
+    const htmlFiles = [];
+    const walk = dir => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith('.html')) htmlFiles.push(full);
+      }
+    };
+    walk(distDir);
+    assert.ok(htmlFiles.length >= 21, `Expected at least 21 built HTML files, found ${htmlFiles.length}`);
+
+    const titlesByRoute = new Map();
+    const seenTitles = new Map();
+    for (const file of htmlFiles) {
+      const rel = path.relative(distDir, file).replaceAll(path.sep, '/');
+      const html = readFileSync(file, 'utf8');
+      const match = html.match(/<title>([^<]*)<\/title>/);
+      assert.ok(match, `Expected <title> in ${rel}`);
+      const title = match[1].trim();
+      assert.ok(title.length > 0, `Expected non-empty <title> in ${rel}`);
+      assert.equal(
+        seenTitles.has(title),
+        false,
+        `Duplicate <title> "${title}" in ${rel} (already used by ${seenTitles.get(title)})`,
+      );
+      seenTitles.set(title, rel);
+      titlesByRoute.set(rel, title);
+    }
+
+    assert.equal(titlesByRoute.get('docs/api/dsl/index.html'), 'Standalone DSL | API Reference | AlphaLab');
+    assert.equal(
+      titlesByRoute.get('docs/tutorials/04_standalone_dsl/index.html'),
+      'Standalone DSL | Tutorials | AlphaLab',
+    );
+    assert.equal(titlesByRoute.get('docs/api/index.html'), 'API Reference | AlphaLab');
+  });
+
+  it('applies non-color left border and bold weight cues to active .chapters and #mobile-nav links', () => {
+    const css = readFileSync(path.join(distDir, 'styles.css'), 'utf8');
+
+    const mobileLinkRule = css.match(/#mobile-nav a\s*\{([^}]*)\}/);
+    assert.ok(mobileLinkRule, 'Expected #mobile-nav a rule in styles.css');
+    assert.match(mobileLinkRule[1], /border-left:\s*2px solid transparent/);
+    assert.match(mobileLinkRule[1], /padding-left:\s*\d+px/);
+
+    const mobileActiveRule = css.match(/#mobile-nav a\[aria-current\]\s*\{([^}]*)\}/);
+    assert.ok(mobileActiveRule, 'Expected #mobile-nav a[aria-current] rule in styles.css');
+    assert.match(mobileActiveRule[1], /border-left-color:\s*var\(--accent\)/);
+    assert.match(mobileActiveRule[1], /font-weight:\s*700/);
+
+    const sharedNavRule = css.match(/\.chapters a,\s*\.toc a,\s*#mobile-nav section a\s*\{([^}]*)\}/);
+    assert.ok(sharedNavRule, 'Expected shared .chapters a, .toc a, #mobile-nav section a rule in styles.css');
+    assert.match(sharedNavRule[1], /padding-block:\s*6px/);
+    assert.doesNotMatch(sharedNavRule[1], /(?:^|;)\s*padding:\s*6px 0/);
+
+    const chaptersLinkRule = css.match(/(?:^|\n)\.chapters a\s*\{([^}]*)\}/);
+    assert.ok(chaptersLinkRule, 'Expected .chapters a rule in styles.css');
+    assert.match(chaptersLinkRule[1], /border-left:\s*2px solid transparent/);
+    assert.match(chaptersLinkRule[1], /padding-left:\s*\d+px/);
+
+    const chaptersActiveRule = css.match(/(?:^|\n)\.chapters a\[aria-current\]\s*\{([^}]*)\}/);
+    assert.ok(chaptersActiveRule, 'Expected .chapters a[aria-current] rule in styles.css');
+    assert.match(chaptersActiveRule[1], /border-left-color:\s*var\(--accent\)/);
+    assert.match(chaptersActiveRule[1], /font-weight:\s*700/);
+
+    const dslHtml = readFileSync(path.join(distDir, 'docs/api/dsl/index.html'), 'utf8');
+    const chaptersMatch = dslHtml.match(/<nav class="chapters"[\s\S]*?<\/nav>/);
+    assert.ok(chaptersMatch, 'Expected .chapters nav in /docs/api/dsl/');
+    assert.match(
+      chaptersMatch[0],
+      /<a href="\/docs\/api\/dsl\/" aria-current="page">Standalone DSL<\/a>/,
+      'Expected active chapter link to carry aria-current="page"',
+    );
+
+    const mobileNavMatch = dslHtml.match(/<nav aria-label="Mobile navigation" id="mobile-nav"[\s\S]*?<\/nav>/);
+    assert.ok(mobileNavMatch, 'Expected #mobile-nav in /docs/api/dsl/');
+    assert.match(
+      mobileNavMatch[0],
+      /<a href="\/docs\/getting-started\/installation\/" aria-current="location">Documentation<\/a>/,
+      'Expected top-level Documentation link in #mobile-nav to carry aria-current="location"',
+    );
+    assert.match(
+      mobileNavMatch[0],
+      /<a href="\/docs\/api\/dsl\/" aria-current="page">Standalone DSL<\/a>/,
+      'Expected active chapter link in #mobile-nav to carry aria-current="page"',
+    );
   });
 });

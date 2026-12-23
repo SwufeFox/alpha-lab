@@ -52,6 +52,22 @@ class FeatureBuilder:
         order = get_build_order()
         written: dict[str, str] = {}
 
+        pending_fundamental: list[tuple[str, str]] = []
+        for field_name in order:
+            spec = ALL_FIELDS[field_name]
+            if spec.source == FieldSource.FUNDAMENTAL_RAW and spec.concept:
+                out_path = out_dir / f"{field_name}.arrow"
+                if overwrite or not out_path.exists():
+                    pending_fundamental.append((field_name, spec.concept))
+
+        fundamental_batch = (
+            self._fundamental.build_raw_batch(
+                pending_fundamental, trading_days, security_ids
+            )
+            if pending_fundamental
+            else {}
+        )
+
         pbar = tqdm(order, desc="Features build", unit="field", leave=False)
         for field_name in pbar:
             out_path = out_dir / f"{field_name}.arrow"
@@ -64,7 +80,10 @@ class FeatureBuilder:
                 self._logger.debug(f"Skipped (exists): {field_name}")
                 continue
 
-            df = self._build_single(field_name, trading_days, security_ids)
+            if field_name in fundamental_batch:
+                df = fundamental_batch.pop(field_name)
+            else:
+                df = self._build_single(field_name, trading_days, security_ids)
             self._built[field_name] = df
             df.write_ipc(str(out_path))
             written[field_name] = str(out_path)

@@ -73,7 +73,7 @@ export function layout(site, { title, href, main, body }) {
       ${brand}
       <nav aria-label="Main" class="main-links"><ul>${nav}</ul></nav>
       <div class="tools">
-        <button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog">${icon('search', 17)}<span>Search docs…</span><kbd>Ctrl+K</kbd></button>
+        <button type="button" class="open-search" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog">${icon('search', 17)}<span>Search docs…</span><kbd aria-hidden="true">Ctrl+K</kbd></button>
         <button type="button" class="round theme" aria-label="Toggle light theme">${icon('sun')}${icon('moon')}</button>
         <a class="round repo" href="${site.repo}/" aria-label="AlphaLab on GitHub">${icon('github', 21)}</a>
         <button class="round menu" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Navigation menu">${icon('menu', 23)}${icon('close', 23)}</button>
@@ -157,8 +157,11 @@ export function homePage(repo) {
 export function documentPage(site, index, { html, toc }) {
   const current = site.docs[index];
   const neighbour = (doc, label) => doc ? `<a href="${doc.href}"><span>${label}</span>${escape(doc.title)}</a>` : '<span></span>';
+  const title = current.section && current.section !== current.title
+    ? `${current.title} | ${current.section} | AlphaLab`
+    : `${current.title} | AlphaLab`;
   return {
-    href: current.href, title: `${current.title} | AlphaLab`,
+    href: current.href, title,
     body: `<div class="wrap docs">
       <nav class="chapters" aria-label="Documentation chapters">${chapterNav(site, current.href, 'chapters')}</nav>
       <main id="main" tabindex="-1">

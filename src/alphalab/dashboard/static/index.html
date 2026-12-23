@@ -70,9 +70,13 @@
           </div>
           <fieldset id="metadata" class="metadata-grid" disabled>
             <legend class="sr-only">Alpha details</legend>
-            <label class="field">Name <input id="alpha-name" type="text" autocomplete="off" aria-required="true"></label>
+            <label class="field"><span>Name <span class="field-required" aria-hidden="true">(required)</span></span><input id="alpha-name" type="text" autocomplete="off" aria-required="true"></label>
             <label class="field">Category <input id="category" type="text" autocomplete="off"></label>
-            <label class="field full-width">Tags <input id="tags" type="text" autocomplete="off" placeholder="Separate tags with commas"></label>
+            <div class="field full-width">
+              <label for="tags">Tags</label>
+              <input id="tags" type="text" autocomplete="off" aria-describedby="tags-hint">
+              <p id="tags-hint" class="field-hint">Separate tags with commas.</p>
+            </div>
           </fieldset>
           <div class="detail-actions">
             <button id="save-details" type="button" disabled>Save details</button>
@@ -163,6 +167,7 @@
             <h2 id="correlation-title">Alpha correlation</h2>
           </div>
           <p id="correlation-context" class="correlation-context" hidden></p>
+          <p id="correlation-status" class="correlation-status live-hidden" role="status" aria-live="polite"></p>
           <p id="correlation-empty" class="empty-message">Run an expression to check correlation with saved alphas.</p>
           <div id="correlations" class="table-scroll" tabindex="0" role="region" aria-label="Correlation with saved alphas" hidden>
             <table>

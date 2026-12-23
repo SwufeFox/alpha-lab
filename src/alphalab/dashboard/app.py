@@ -8,6 +8,7 @@ from datetime import date
 from importlib.resources import files
 from math import isfinite
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 import polars as pl
@@ -16,7 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from alphalab.brain.journal.correlation import check_correlation
+from alphalab.brain.journal.correlation import SubmittedCorrelationIndex
 from alphalab.brain.journal.models import Alpha, Correlation, Version
 from alphalab.brain.journal.repository import AlphaRepository
 from alphalab.dashboard.models import (
@@ -37,12 +38,41 @@ from alphalab.sim.metrics import Metrics, metrics
 from alphalab.sim.settings import Conventions
 
 
+class SubmittedCorrelationCache:
+    """Thread-safe cache for SubmittedCorrelationIndex validated by a lightweight SQLite fingerprint."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._fingerprint: tuple[tuple[str, str, float | None, str | None, int | None], ...] | None = None
+        self._index: SubmittedCorrelationIndex | None = None
+
+    def get(self, repo: AlphaRepository) -> SubmittedCorrelationIndex:
+        with self._lock:
+            fingerprint = repo.get_submitted_fingerprint()
+            if self._index is not None and self._fingerprint == fingerprint:
+                return self._index
+            index = SubmittedCorrelationIndex.from_versions(repo.get_submitted_pnl())
+            self._fingerprint = fingerprint
+            self._index = index
+            return index
+
+
 def _correlations_for_series(
-    repo: AlphaRepository, pnl: pl.Series, sharpe: float, dates: list[date], *, alpha_id: str | None = None,
+    repo: AlphaRepository,
+    pnl: pl.Series,
+    sharpe: float,
+    dates: list[date],
+    *,
+    alpha_id: str | None = None,
+    cache: SubmittedCorrelationCache | None = None,
 ) -> tuple[list[Correlation], list[CorrelationResponse]]:
-    submitted = [version for version in repo.get_submitted() if version.alpha_id != alpha_id]
-    check = check_correlation(pnl, sharpe, submitted, dates=dates)
-    by_version = {version.id: version.alpha_id for version in submitted}
+    index = (
+        cache.get(repo)
+        if cache is not None
+        else SubmittedCorrelationIndex.from_versions(repo.get_submitted_pnl())
+    )
+    check = index.check(pnl, sharpe, dates, exclude_alpha_id=alpha_id)
+    by_version = index.version_to_alpha
     names = {alpha.id: alpha.name for alpha in repo.list_alphas()} if check.details else {}
     response = [
         CorrelationResponse(
@@ -55,9 +85,16 @@ def _correlations_for_series(
 
 
 def _correlations(
-    repo: AlphaRepository, result: SimResult, overall: Metrics, *, alpha_id: str | None = None,
+    repo: AlphaRepository,
+    result: SimResult,
+    overall: Metrics,
+    *,
+    alpha_id: str | None = None,
+    cache: SubmittedCorrelationCache | None = None,
 ) -> tuple[list[Correlation], list[CorrelationResponse]]:
-    return _correlations_for_series(repo, result.pnl["pnl"], overall.sharpe, result.dates, alpha_id=alpha_id)
+    return _correlations_for_series(
+        repo, result.pnl["pnl"], overall.sharpe, result.dates, alpha_id=alpha_id, cache=cache,
+    )
 
 
 def _stored_pnl(version: Version) -> tuple[pl.Series, list[date], float] | None:
@@ -108,6 +145,7 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
         raise ValueError("the alpha journal must be inside LOCAL_STORAGE_PATH")
     with closing(AlphaRepository(db_path)):
         pass
+    correlation_cache = SubmittedCorrelationCache()
 
     app = FastAPI(title="AlphaLab Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     assets = files("alphalab.dashboard").joinpath("static")
@@ -177,7 +215,7 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
     def evaluate(query: EvaluationRequest) -> dict:
         result, overall, preview = run(query, preview=True)
         with closing(open_repo()) as repo:
-            _, correlations = _correlations(repo, result, overall)
+            _, correlations = _correlations(repo, result, overall, cache=correlation_cache)
         return {**api_metrics(overall, result), "preview": preview, "correlations": correlations}
 
     @app.get("/api/alphas", response_model=list[AlphaResponse])
@@ -236,9 +274,11 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
             stored = _stored_pnl(version)
             if stored is not None:
                 pnl, dates, sharpe = stored
-                return _correlations_for_series(repo, pnl, sharpe, dates, alpha_id=alpha_id)[1]
+                return _correlations_for_series(
+                    repo, pnl, sharpe, dates, alpha_id=alpha_id, cache=correlation_cache,
+                )[1]
             result, overall, _ = run(_saved_query(version))
-            return _correlations(repo, result, overall, alpha_id=alpha_id)[1]
+            return _correlations(repo, result, overall, alpha_id=alpha_id, cache=correlation_cache)[1]
 
     @app.post("/api/alphas/{alpha_id}/submit")
     def submit(alpha_id: str) -> SubmissionResponse:
@@ -249,11 +289,15 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
             if version is None:
                 raise HTTPException(409, "Save a version before submitting.")
             result, overall, _ = run(_saved_query(version))
+            # Pre-warm the correlation index before acquiring the SQLite write lock.
+            correlation_cache.get(repo)
             with repo.writing():
                 latest = repo.latest_version(alpha_id)
                 if latest is None or latest.id != version.id:
                     raise HTTPException(409, "The latest saved version changed during evaluation. Submit again to use it.")
-                checks, response = _correlations(repo, result, overall, alpha_id=alpha_id)
+                checks, response = _correlations(
+                    repo, result, overall, alpha_id=alpha_id, cache=correlation_cache,
+                )
                 if any(item.blocking for item in response):
                     raise HTTPException(409, {
                         "message": "The latest version failed the local self-correlation check.",

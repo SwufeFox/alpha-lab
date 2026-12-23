@@ -1129,3 +1129,151 @@ def test_the_year_check_refuses_exactly_what_load_cannot_read(how, year, first):
         assert (refused is None) == (failed is None), (refused, failed)
         if refused is not None:
             assert year >= first and f"features/close/year={year}.parquet" in str(refused), refused
+
+
+def test_check_years_caches_validated_fingerprints_and_invalidates_on_change(root, monkeypatch):
+    """A second check_years call on unchanged files skips Parquet schema and date reads while still enforcing pin
+    checks; modifying a file or its fingerprint invalidates the cached entry."""
+    start, end = D[0], D[-1]
+    store = FeatureStore(root)
+    pins = store.year_files("close", (2020, 2021))
+    assert set(pins) == {2020, 2021}
+
+    schema_reads: list[object] = []
+    date_reads: list[tuple[object, object]] = []
+    orig_schema = pl.read_parquet_schema
+    orig_read = pl.read_parquet
+
+    def spy_schema(source, *args, **kwargs):
+        schema_reads.append(source)
+        return orig_schema(source, *args, **kwargs)
+
+    def spy_read(source, *args, columns=None, **kwargs):
+        if isinstance(source, Path) and source.name == "calendar.parquet":
+            return orig_read(source, *args, columns=columns, **kwargs)
+        date_reads.append((source, columns))
+        return orig_read(source, *args, columns=columns, **kwargs)
+
+    monkeypatch.setattr(pl, "read_parquet_schema", spy_schema)
+    monkeypatch.setattr(pl, "read_parquet", spy_read)
+
+    # Cold check_years validates schema + date column for both years and writes the sidecar cache.
+    store.check_years("close", start, end)
+    assert len(schema_reads) == 2
+    assert len(date_reads) == 2
+    assert (root / ".validation_cache.json").is_file()
+
+    # Warm check_years on a fresh store with pinned files skips Parquet reads completely.
+    schema_reads.clear()
+    date_reads.clear()
+    warm_store = FeatureStore(root)
+    warm_store.year_files("close", (2020, 2021))
+    warm_store.check_years("close", start, end)
+    assert schema_reads == []
+    assert date_reads == []
+
+    # Modifying a pinned file is still caught by _file's pin check even with a warm cache.
+    p2021 = root / "features" / "close" / "year=2021.parquet"
+    df2021 = orig_read(p2021).with_columns((pl.col("1") + 1.0).alias("1"))
+    df2021.write_parquet(p2021)
+    with pytest.raises(InputChanged, match="features/close/year=2021.parquet"):
+        warm_store.check_years("close", start, end)
+
+    # On a fresh store, the changed fingerprint misses the cache for 2021 only; 2020 remains a cache hit.
+    fresh_store = FeatureStore(root)
+    fresh_store.year_files("close", (2020, 2021))
+    fresh_store.check_years("close", start, end)
+    assert len(schema_reads) == 1
+    assert len(date_reads) == 1
+
+    # Replacing a file with an invalid schema invalidates the cache and raises UnreadableInput.
+    _rewrite(p2021, "text")
+    bad_store = FeatureStore(root)
+    bad_store.year_files("close", (2020, 2021))
+    with pytest.raises(UnreadableInput, match="features/close/year=2021.parquet"):
+        bad_store.check_years("close", start, end)
+
+
+@pytest.mark.parametrize(
+    "corrupt_payload",
+    [
+        "{not valid json",
+        json.dumps(["not", "a", "dict"]),
+        json.dumps({"version": 999, "entries": {}}),
+        json.dumps({"version": 1, "entries": {"features/close/year=2020.parquet": "bad"}}),
+        json.dumps({"version": 1, "entries": {"features/close/year=2020.parquet": {"fingerprint": "x", "version": 0}}}),
+    ],
+)
+def test_check_years_recovers_from_corrupt_validation_cache(root, corrupt_payload):
+    cache_path = root / ".validation_cache.json"
+    cache_path.write_text(corrupt_payload, encoding="utf-8")
+
+    store = FeatureStore(root)
+    store.year_files("close", (2020, 2021))
+    store.check_years("close", D[0], D[-1])
+
+    repaired = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert repaired["version"] == 1
+    assert set(repaired["entries"]) == {
+        "features/close/year=2020.parquet",
+        "features/close/year=2021.parquet",
+    }
+
+
+def test_check_years_falls_back_when_validation_cache_unwritable(root):
+    # Making the sidecar path a directory causes both reads and atomic os.replace writes to raise OSError.
+    cache_path = root / ".validation_cache.json"
+    cache_path.mkdir()
+
+    store = FeatureStore(root)
+    store.year_files("close", (2020, 2021))
+    store.check_years("close", D[0], D[-1])
+    assert cache_path.is_dir()
+    assert not list(root.glob(".validation_cache.*.tmp"))
+
+
+def test_check_years_schema_edge_cases(tmp_path):
+    days = [date(2020, 6, 1), date(2020, 6, 2)]
+    write_calendar(tmp_path, days)
+    field_dir = tmp_path / "features" / "f"
+    field_dir.mkdir(parents=True)
+    path = field_dir / "year=2020.parquet"
+
+    # date-only file (0 security columns) is valid.
+    pl.DataFrame({"date": days}).write_parquet(path)
+    FeatureStore(tmp_path).check_years("f", days[0], days[-1])
+
+    # date column not first is rejected.
+    pl.DataFrame({"1": [1.0, 2.0], "date": days}).write_parquet(path)
+    with pytest.raises(UnreadableInput, match="features/f/year=2020.parquet"):
+        FeatureStore(tmp_path).check_years("f", days[0], days[-1])
+
+    # pl.Array column is rejected.
+    pl.DataFrame({"date": days, "1": pl.Series([[1.0, 2.0], [3.0, 4.0]], dtype=pl.Array(pl.Float64, 2))}).write_parquet(
+        path
+    )
+    with pytest.raises(UnreadableInput, match="features/f/year=2020.parquet"):
+        FeatureStore(tmp_path).check_years("f", days[0], days[-1])
+
+
+def test_validation_cache_ignored_by_year_files_and_lake_prune(tmp_path):
+    lake = FakeLake(tmp_path / "mirror", {})
+    root = lake.local_path("alphalab")
+    write_calendar(root, D)
+    _put(root, "close", [(d, 1, 10.0) for d in D])
+    store = FeatureStore(root)
+    before = store.year_files("close")
+    store.check_years("close", D[0], D[-1])
+    assert (root / ".validation_cache.json").is_file()
+    assert store.year_files("close") == before
+
+    # LakeClient.prune must ignore the validation cache file (not count it in held bytes or delete it).
+    (root / ".validation_cache.pending.tmp").write_text("{}", encoding="utf-8")
+    _, _, held_with_cache = lake.prune(max_gb=1.0)
+    assert (root / ".validation_cache.json").is_file()
+    assert (root / ".validation_cache.pending.tmp").is_file()
+    (root / ".validation_cache.json").unlink()
+    (root / ".validation_cache.pending.tmp").unlink()
+    _, _, held_without_cache = lake.prune(max_gb=1.0)
+    assert held_with_cache == held_without_cache
+
