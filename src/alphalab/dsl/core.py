@@ -6,6 +6,19 @@ import operator
 
 import polars as pl
 
+from alphalab.dsl.operators._elementwise import (
+    binary_compare,
+    binary_logical,
+    binary_power,
+)
+from alphalab.dsl.operators._numba_kernels import (
+    OP_EQ,
+    OP_GE,
+    OP_GT,
+    OP_LE,
+    OP_LT,
+    OP_NE,
+)
 from alphalab.dsl.types import AlphaLike, Scalar
 from alphalab.dsl.validation import _validate_alignment
 
@@ -17,6 +30,7 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
 
 _COMPARE = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "==": operator.eq,
             "!=": operator.ne}
+_COMPARE_OP = {"<": OP_LT, "<=": OP_LE, ">": OP_GT, ">=": OP_GE, "==": OP_EQ, "!=": OP_NE}
 _FRAME_ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
 
 
@@ -90,9 +104,19 @@ def _apply_binary_op(left: Alpha, right: AlphaLike, op: str) -> Alpha:
     right_df = right.data if isinstance(right, Alpha) else right
     _validate_alignment(left_df, right_df)
 
-    if value_cols and op in _FRAME_ARITHMETIC:
+    if not value_cols:
+        return Alpha(left_df.select(date_col))
+    if op in _FRAME_ARITHMETIC:
         result = _FRAME_ARITHMETIC[op](left_df.drop(date_col), right_df.drop(date_col))
         return Alpha(result.insert_column(0, left_df[date_col]))
+    if op == "**":
+        powered = binary_power(left_df, right_df)
+        if powered is not None:
+            return Alpha(powered)
+    elif op in _COMPARE_OP:
+        return Alpha(binary_compare(left_df, right_df, op_code=_COMPARE_OP[op], as_float=True))
+    elif op in ("&", "|"):
+        return Alpha(binary_logical(left_df, right_df, is_and=(op == "&"), as_float=True))
     exprs = [_df_expr(c.name, op, c) for c in right_df.get_columns()[1:]]
     return Alpha(left_df.select(pl.col(date_col), *exprs))
 

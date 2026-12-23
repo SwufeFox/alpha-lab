@@ -1595,3 +1595,967 @@ def quantile_transform_2d(
             out[valid_idx[k]] = transformed
 
     return result
+
+
+# ============================================================================
+# Elementwise binary / unary / ternary kernels
+# ============================================================================
+
+OP_LT = 0
+OP_LE = 1
+OP_GT = 2
+OP_GE = 3
+OP_EQ = 4
+OP_NE = 5
+
+
+@register_jitable(inline="always")
+def _pow_ieee(x: float, y: float) -> float:
+    """IEEE 754 pow(x, y) with exact fast paths for common exponents."""
+    if y == 2.0:
+        return x * x
+    if y == 1.0:
+        return x
+    if y == 0.0:
+        return 1.0
+    if y == -1.0:
+        return 1.0 / x
+    if y == 0.5 and x > 0.0:
+        return np.sqrt(x)
+    if x < 0.0 and not np.isinf(x) and np.trunc(y) != y:
+        return np.nan
+    return x ** y
+
+
+@njit(parallel=True, cache=True)
+def elementwise_logical_binary_bool(
+    a: np.ndarray,
+    b: np.ndarray,
+    is_and: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parallel binary logical AND/OR returning bit-packed Boolean + validity masks.
+
+    Missing (NaN/null) in either operand yields null (no Kleene short-circuiting).
+    Input arrays have shape (n_cols, n_rows) C-contiguous float64.
+    """
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    bits = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        nc = 0
+        if is_and:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                x0, y0 = aj[i], bj[i]
+                x1, y1 = aj[i + 1], bj[i + 1]
+                x2, y2 = aj[i + 2], bj[i + 2]
+                x3, y3 = aj[i + 3], bj[i + 3]
+                x4, y4 = aj[i + 4], bj[i + 4]
+                x5, y5 = aj[i + 5], bj[i + 5]
+                x6, y6 = aj[i + 6], bj[i + 6]
+                x7, y7 = aj[i + 7], bj[i + 7]
+                v0 = (x0 == x0) & (y0 == y0)
+                v1 = (x1 == x1) & (y1 == y1)
+                v2 = (x2 == x2) & (y2 == y2)
+                v3 = (x3 == x3) & (y3 == y3)
+                v4 = (x4 == x4) & (y4 == y4)
+                v5 = (x5 == x5) & (y5 == y5)
+                v6 = (x6 == x6) & (y6 == y6)
+                v7 = (x7 == x7) & (y7 == y7)
+                valid[j, byte_idx] = (
+                    v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                    | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+                )
+                b0 = (x0 != 0.0) & (y0 != 0.0)
+                b1 = (x1 != 0.0) & (y1 != 0.0)
+                b2 = (x2 != 0.0) & (y2 != 0.0)
+                b3 = (x3 != 0.0) & (y3 != 0.0)
+                b4 = (x4 != 0.0) & (y4 != 0.0)
+                b5 = (x5 != 0.0) & (y5 != 0.0)
+                b6 = (x6 != 0.0) & (y6 != 0.0)
+                b7 = (x7 != 0.0) & (y7 != 0.0)
+                bits[j, byte_idx] = (
+                    b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)
+                    | (b4 << 4) | (b5 << 5) | (b6 << 6) | (b7 << 7)
+                )
+                nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+            if full_bytes < n_bytes:
+                vmask = np.uint8(0)
+                bmask = np.uint8(0)
+                base = full_bytes << 3
+                for k in range(n_rows - base):
+                    x = aj[base + k]
+                    y = bj[base + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        if x != 0.0 and y != 0.0:
+                            bmask |= np.uint8(1 << k)
+                    else:
+                        nc += 1
+                valid[j, full_bytes] = vmask
+                bits[j, full_bytes] = bmask
+        else:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                x0, y0 = aj[i], bj[i]
+                x1, y1 = aj[i + 1], bj[i + 1]
+                x2, y2 = aj[i + 2], bj[i + 2]
+                x3, y3 = aj[i + 3], bj[i + 3]
+                x4, y4 = aj[i + 4], bj[i + 4]
+                x5, y5 = aj[i + 5], bj[i + 5]
+                x6, y6 = aj[i + 6], bj[i + 6]
+                x7, y7 = aj[i + 7], bj[i + 7]
+                v0 = (x0 == x0) & (y0 == y0)
+                v1 = (x1 == x1) & (y1 == y1)
+                v2 = (x2 == x2) & (y2 == y2)
+                v3 = (x3 == x3) & (y3 == y3)
+                v4 = (x4 == x4) & (y4 == y4)
+                v5 = (x5 == x5) & (y5 == y5)
+                v6 = (x6 == x6) & (y6 == y6)
+                v7 = (x7 == x7) & (y7 == y7)
+                valid[j, byte_idx] = (
+                    v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                    | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+                )
+                b0 = (x0 != 0.0) | (y0 != 0.0)
+                b1 = (x1 != 0.0) | (y1 != 0.0)
+                b2 = (x2 != 0.0) | (y2 != 0.0)
+                b3 = (x3 != 0.0) | (y3 != 0.0)
+                b4 = (x4 != 0.0) | (y4 != 0.0)
+                b5 = (x5 != 0.0) | (y5 != 0.0)
+                b6 = (x6 != 0.0) | (y6 != 0.0)
+                b7 = (x7 != 0.0) | (y7 != 0.0)
+                bits[j, byte_idx] = (
+                    b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)
+                    | (b4 << 4) | (b5 << 5) | (b6 << 6) | (b7 << 7)
+                )
+                nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+            if full_bytes < n_bytes:
+                vmask = np.uint8(0)
+                bmask = np.uint8(0)
+                base = full_bytes << 3
+                for k in range(n_rows - base):
+                    x = aj[base + k]
+                    y = bj[base + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        if x != 0.0 or y != 0.0:
+                            bmask |= np.uint8(1 << k)
+                    else:
+                        nc += 1
+                valid[j, full_bytes] = vmask
+                bits[j, full_bytes] = bmask
+        null_counts[j] = nc
+
+    return bits, valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_logical_binary_f64(
+    a: np.ndarray,
+    b: np.ndarray,
+    out: np.ndarray,
+    is_and: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel binary logical AND/OR writing Float64 (1.0/0.0) into ``out`` + validity mask."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        oj = out[j]
+        nc = 0
+        if is_and:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = 1.0 if (x != 0.0 and y != 0.0) else 0.0
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+            if full_bytes < n_bytes:
+                vmask = np.uint8(0)
+                base = full_bytes << 3
+                for k in range(n_rows - base):
+                    x = aj[base + k]
+                    y = bj[base + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[base + k] = 1.0 if (x != 0.0 and y != 0.0) else 0.0
+                    else:
+                        nc += 1
+                        oj[base + k] = 0.0
+                valid[j, full_bytes] = vmask
+        else:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = 1.0 if (x != 0.0 or y != 0.0) else 0.0
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+            if full_bytes < n_bytes:
+                vmask = np.uint8(0)
+                base = full_bytes << 3
+                for k in range(n_rows - base):
+                    x = aj[base + k]
+                    y = bj[base + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[base + k] = 1.0 if (x != 0.0 or y != 0.0) else 0.0
+                    else:
+                        nc += 1
+                        oj[base + k] = 0.0
+                valid[j, full_bytes] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_logical_not_bool(
+    a: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parallel unary logical NOT returning bit-packed Boolean + validity masks."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    bits = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        nc = 0
+        for byte_idx in range(full_bytes):
+            i = byte_idx << 3
+            x0, x1 = aj[i], aj[i + 1]
+            x2, x3 = aj[i + 2], aj[i + 3]
+            x4, x5 = aj[i + 4], aj[i + 5]
+            x6, x7 = aj[i + 6], aj[i + 7]
+            v0, v1 = (x0 == x0), (x1 == x1)
+            v2, v3 = (x2 == x2), (x3 == x3)
+            v4, v5 = (x4 == x4), (x5 == x5)
+            v6, v7 = (x6 == x6), (x7 == x7)
+            valid[j, byte_idx] = (
+                v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+            )
+            bits[j, byte_idx] = (
+                (x0 == 0.0) | ((x1 == 0.0) << 1) | ((x2 == 0.0) << 2) | ((x3 == 0.0) << 3)
+                | ((x4 == 0.0) << 4) | ((x5 == 0.0) << 5) | ((x6 == 0.0) << 6) | ((x7 == 0.0) << 7)
+            )
+            nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+        if full_bytes < n_bytes:
+            vmask = np.uint8(0)
+            bmask = np.uint8(0)
+            base = full_bytes << 3
+            for k in range(n_rows - base):
+                x = aj[base + k]
+                if x == x:
+                    vmask |= np.uint8(1 << k)
+                    if x == 0.0:
+                        bmask |= np.uint8(1 << k)
+                else:
+                    nc += 1
+            valid[j, full_bytes] = vmask
+            bits[j, full_bytes] = bmask
+        null_counts[j] = nc
+
+    return bits, valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_logical_not_f64(
+    a: np.ndarray,
+    out: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel unary logical NOT writing Float64 (1.0/0.0) into ``out`` + validity mask."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        oj = out[j]
+        nc = 0
+        for byte_idx in range(full_bytes):
+            i = byte_idx << 3
+            vmask = np.uint8(0)
+            for k in range(8):
+                x = aj[i + k]
+                if x == x:
+                    vmask |= np.uint8(1 << k)
+                    oj[i + k] = 1.0 if x == 0.0 else 0.0
+                else:
+                    nc += 1
+                    oj[i + k] = 0.0
+            valid[j, byte_idx] = vmask
+        if full_bytes < n_bytes:
+            vmask = np.uint8(0)
+            base = full_bytes << 3
+            for k in range(n_rows - base):
+                x = aj[base + k]
+                if x == x:
+                    vmask |= np.uint8(1 << k)
+                    oj[base + k] = 1.0 if x == 0.0 else 0.0
+                else:
+                    nc += 1
+                    oj[base + k] = 0.0
+            valid[j, full_bytes] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_compare_bool(
+    a: np.ndarray,
+    b: np.ndarray,
+    op: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parallel elementwise comparison returning bit-packed Boolean + validity masks.
+
+    op: 0=<, 1=<=, 2=>, 3=>=, 4===, 5=!=.
+    Null/NaN in either operand yields null.
+    """
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    bits = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        nc = 0
+        if op == OP_LT:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                x0, y0 = aj[i], bj[i]
+                x1, y1 = aj[i + 1], bj[i + 1]
+                x2, y2 = aj[i + 2], bj[i + 2]
+                x3, y3 = aj[i + 3], bj[i + 3]
+                x4, y4 = aj[i + 4], bj[i + 4]
+                x5, y5 = aj[i + 5], bj[i + 5]
+                x6, y6 = aj[i + 6], bj[i + 6]
+                x7, y7 = aj[i + 7], bj[i + 7]
+                v0 = (x0 == x0) & (y0 == y0)
+                v1 = (x1 == x1) & (y1 == y1)
+                v2 = (x2 == x2) & (y2 == y2)
+                v3 = (x3 == x3) & (y3 == y3)
+                v4 = (x4 == x4) & (y4 == y4)
+                v5 = (x5 == x5) & (y5 == y5)
+                v6 = (x6 == x6) & (y6 == y6)
+                v7 = (x7 == x7) & (y7 == y7)
+                valid[j, byte_idx] = (
+                    v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                    | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+                )
+                bits[j, byte_idx] = (
+                    (x0 < y0) | ((x1 < y1) << 1) | ((x2 < y2) << 2) | ((x3 < y3) << 3)
+                    | ((x4 < y4) << 4) | ((x5 < y5) << 5) | ((x6 < y6) << 6) | ((x7 < y7) << 7)
+                )
+                nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+        elif op == OP_LE:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                x0, y0 = aj[i], bj[i]
+                x1, y1 = aj[i + 1], bj[i + 1]
+                x2, y2 = aj[i + 2], bj[i + 2]
+                x3, y3 = aj[i + 3], bj[i + 3]
+                x4, y4 = aj[i + 4], bj[i + 4]
+                x5, y5 = aj[i + 5], bj[i + 5]
+                x6, y6 = aj[i + 6], bj[i + 6]
+                x7, y7 = aj[i + 7], bj[i + 7]
+                v0 = (x0 == x0) & (y0 == y0)
+                v1 = (x1 == x1) & (y1 == y1)
+                v2 = (x2 == x2) & (y2 == y2)
+                v3 = (x3 == x3) & (y3 == y3)
+                v4 = (x4 == x4) & (y4 == y4)
+                v5 = (x5 == x5) & (y5 == y5)
+                v6 = (x6 == x6) & (y6 == y6)
+                v7 = (x7 == x7) & (y7 == y7)
+                valid[j, byte_idx] = (
+                    v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                    | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+                )
+                bits[j, byte_idx] = (
+                    (x0 <= y0) | ((x1 <= y1) << 1) | ((x2 <= y2) << 2) | ((x3 <= y3) << 3)
+                    | ((x4 <= y4) << 4) | ((x5 <= y5) << 5) | ((x6 <= y6) << 6) | ((x7 <= y7) << 7)
+                )
+                nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+        elif op == OP_GT:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                x0, y0 = aj[i], bj[i]
+                x1, y1 = aj[i + 1], bj[i + 1]
+                x2, y2 = aj[i + 2], bj[i + 2]
+                x3, y3 = aj[i + 3], bj[i + 3]
+                x4, y4 = aj[i + 4], bj[i + 4]
+                x5, y5 = aj[i + 5], bj[i + 5]
+                x6, y6 = aj[i + 6], bj[i + 6]
+                x7, y7 = aj[i + 7], bj[i + 7]
+                v0 = (x0 == x0) & (y0 == y0)
+                v1 = (x1 == x1) & (y1 == y1)
+                v2 = (x2 == x2) & (y2 == y2)
+                v3 = (x3 == x3) & (y3 == y3)
+                v4 = (x4 == x4) & (y4 == y4)
+                v5 = (x5 == x5) & (y5 == y5)
+                v6 = (x6 == x6) & (y6 == y6)
+                v7 = (x7 == x7) & (y7 == y7)
+                valid[j, byte_idx] = (
+                    v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                    | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+                )
+                bits[j, byte_idx] = (
+                    (x0 > y0) | ((x1 > y1) << 1) | ((x2 > y2) << 2) | ((x3 > y3) << 3)
+                    | ((x4 > y4) << 4) | ((x5 > y5) << 5) | ((x6 > y6) << 6) | ((x7 > y7) << 7)
+                )
+                nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+        elif op == OP_GE:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                x0, y0 = aj[i], bj[i]
+                x1, y1 = aj[i + 1], bj[i + 1]
+                x2, y2 = aj[i + 2], bj[i + 2]
+                x3, y3 = aj[i + 3], bj[i + 3]
+                x4, y4 = aj[i + 4], bj[i + 4]
+                x5, y5 = aj[i + 5], bj[i + 5]
+                x6, y6 = aj[i + 6], bj[i + 6]
+                x7, y7 = aj[i + 7], bj[i + 7]
+                v0 = (x0 == x0) & (y0 == y0)
+                v1 = (x1 == x1) & (y1 == y1)
+                v2 = (x2 == x2) & (y2 == y2)
+                v3 = (x3 == x3) & (y3 == y3)
+                v4 = (x4 == x4) & (y4 == y4)
+                v5 = (x5 == x5) & (y5 == y5)
+                v6 = (x6 == x6) & (y6 == y6)
+                v7 = (x7 == x7) & (y7 == y7)
+                valid[j, byte_idx] = (
+                    v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                    | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+                )
+                bits[j, byte_idx] = (
+                    (x0 >= y0) | ((x1 >= y1) << 1) | ((x2 >= y2) << 2) | ((x3 >= y3) << 3)
+                    | ((x4 >= y4) << 4) | ((x5 >= y5) << 5) | ((x6 >= y6) << 6) | ((x7 >= y7) << 7)
+                )
+                nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+        elif op == OP_EQ:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                x0, y0 = aj[i], bj[i]
+                x1, y1 = aj[i + 1], bj[i + 1]
+                x2, y2 = aj[i + 2], bj[i + 2]
+                x3, y3 = aj[i + 3], bj[i + 3]
+                x4, y4 = aj[i + 4], bj[i + 4]
+                x5, y5 = aj[i + 5], bj[i + 5]
+                x6, y6 = aj[i + 6], bj[i + 6]
+                x7, y7 = aj[i + 7], bj[i + 7]
+                v0 = (x0 == x0) & (y0 == y0)
+                v1 = (x1 == x1) & (y1 == y1)
+                v2 = (x2 == x2) & (y2 == y2)
+                v3 = (x3 == x3) & (y3 == y3)
+                v4 = (x4 == x4) & (y4 == y4)
+                v5 = (x5 == x5) & (y5 == y5)
+                v6 = (x6 == x6) & (y6 == y6)
+                v7 = (x7 == x7) & (y7 == y7)
+                valid[j, byte_idx] = (
+                    v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                    | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+                )
+                bits[j, byte_idx] = (
+                    (x0 == y0) | ((x1 == y1) << 1) | ((x2 == y2) << 2) | ((x3 == y3) << 3)
+                    | ((x4 == y4) << 4) | ((x5 == y5) << 5) | ((x6 == y6) << 6) | ((x7 == y7) << 7)
+                )
+                nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+        else:  # OP_NE
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                x0, y0 = aj[i], bj[i]
+                x1, y1 = aj[i + 1], bj[i + 1]
+                x2, y2 = aj[i + 2], bj[i + 2]
+                x3, y3 = aj[i + 3], bj[i + 3]
+                x4, y4 = aj[i + 4], bj[i + 4]
+                x5, y5 = aj[i + 5], bj[i + 5]
+                x6, y6 = aj[i + 6], bj[i + 6]
+                x7, y7 = aj[i + 7], bj[i + 7]
+                v0 = (x0 == x0) & (y0 == y0)
+                v1 = (x1 == x1) & (y1 == y1)
+                v2 = (x2 == x2) & (y2 == y2)
+                v3 = (x3 == x3) & (y3 == y3)
+                v4 = (x4 == x4) & (y4 == y4)
+                v5 = (x5 == x5) & (y5 == y5)
+                v6 = (x6 == x6) & (y6 == y6)
+                v7 = (x7 == x7) & (y7 == y7)
+                valid[j, byte_idx] = (
+                    v0 | (v1 << 1) | (v2 << 2) | (v3 << 3)
+                    | (v4 << 4) | (v5 << 5) | (v6 << 6) | (v7 << 7)
+                )
+                bits[j, byte_idx] = (
+                    (x0 != y0) | ((x1 != y1) << 1) | ((x2 != y2) << 2) | ((x3 != y3) << 3)
+                    | ((x4 != y4) << 4) | ((x5 != y5) << 5) | ((x6 != y6) << 6) | ((x7 != y7) << 7)
+                )
+                nc += 8 - (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7)
+
+        if full_bytes < n_bytes:
+            vmask = np.uint8(0)
+            bmask = np.uint8(0)
+            base = full_bytes << 3
+            for k in range(n_rows - base):
+                x = aj[base + k]
+                y = bj[base + k]
+                if x == x and y == y:
+                    vmask |= np.uint8(1 << k)
+                    if (
+                        (op == OP_LT and x < y)
+                        or (op == OP_LE and x <= y)
+                        or (op == OP_GT and x > y)
+                        or (op == OP_GE and x >= y)
+                        or (op == OP_EQ and x == y)
+                        or (op == OP_NE and x != y)
+                    ):
+                        bmask |= np.uint8(1 << k)
+                else:
+                    nc += 1
+            valid[j, full_bytes] = vmask
+            bits[j, full_bytes] = bmask
+        null_counts[j] = nc
+
+    return bits, valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_compare_f64(
+    a: np.ndarray,
+    b: np.ndarray,
+    out: np.ndarray,
+    op: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel elementwise comparison writing Float64 (1.0/0.0) into ``out`` + validity mask."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        oj = out[j]
+        nc = 0
+        if op == OP_LT:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = 1.0 if x < y else 0.0
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        elif op == OP_LE:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = 1.0 if x <= y else 0.0
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        elif op == OP_GT:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = 1.0 if x > y else 0.0
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        elif op == OP_GE:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = 1.0 if x >= y else 0.0
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        elif op == OP_EQ:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = 1.0 if x == y else 0.0
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        else:  # OP_NE
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = 1.0 if x != y else 0.0
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+
+        if full_bytes < n_bytes:
+            vmask = np.uint8(0)
+            base = full_bytes << 3
+            for k in range(n_rows - base):
+                x = aj[base + k]
+                y = bj[base + k]
+                if x == x and y == y:
+                    vmask |= np.uint8(1 << k)
+                    res = (
+                        (op == OP_LT and x < y)
+                        or (op == OP_LE and x <= y)
+                        or (op == OP_GT and x > y)
+                        or (op == OP_GE and x >= y)
+                        or (op == OP_EQ and x == y)
+                        or (op == OP_NE and x != y)
+                    )
+                    oj[base + k] = 1.0 if res else 0.0
+                else:
+                    nc += 1
+                    oj[base + k] = 0.0
+            valid[j, full_bytes] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_if_else_f64_nonull(
+    cond: np.ndarray,
+    then_arr: np.ndarray,
+    has_then_arr: bool,
+    then_scalar: float,
+    else_arr: np.ndarray,
+    has_else_arr: bool,
+    else_scalar: float,
+    out: np.ndarray,
+) -> None:
+    """Parallel ternary if_else for Float64 branches with no Polars nulls (IEEE NaNs preserved)."""
+    n_cols, n_rows = cond.shape
+    for j in prange(n_cols):
+        cj = cond[j]
+        oj = out[j]
+        if has_then_arr and has_else_arr:
+            tj = then_arr[j]
+            ej = else_arr[j]
+            for i in range(n_rows):
+                c = cj[i]
+                oj[i] = tj[i] if (c == c and c != 0.0) else ej[i]
+        elif has_then_arr:
+            tj = then_arr[j]
+            for i in range(n_rows):
+                c = cj[i]
+                oj[i] = tj[i] if (c == c and c != 0.0) else else_scalar
+        elif has_else_arr:
+            ej = else_arr[j]
+            for i in range(n_rows):
+                c = cj[i]
+                oj[i] = then_scalar if (c == c and c != 0.0) else ej[i]
+        else:
+            for i in range(n_rows):
+                c = cj[i]
+                oj[i] = then_scalar if (c == c and c != 0.0) else else_scalar
+
+
+@njit(parallel=True, cache=True)
+def elementwise_if_else_f64(
+    cond: np.ndarray,
+    then_arr: np.ndarray,
+    then_valid: np.ndarray,
+    has_then_arr: bool,
+    has_then_valid: bool,
+    then_scalar: float,
+    then_scalar_valid: bool,
+    else_arr: np.ndarray,
+    else_valid: np.ndarray,
+    has_else_arr: bool,
+    has_else_valid: bool,
+    else_scalar: float,
+    else_scalar_valid: bool,
+    out: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel ternary if_else for Float64 branches preserving Polars null vs IEEE NaN."""
+    n_cols, n_rows = cond.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        cj = cond[j]
+        oj = out[j]
+        nc = 0
+        for byte_idx in range(n_bytes):
+            base = byte_idx << 3
+            end = base + 8 if byte_idx < full_bytes else n_rows
+            vmask = np.uint8(0)
+            for k in range(end - base):
+                i = base + k
+                c = cj[i]
+                if c == c and c != 0.0:
+                    if has_then_arr:
+                        is_v = then_valid[j, i] if has_then_valid else True
+                        val = then_arr[j, i]
+                    else:
+                        is_v = then_scalar_valid
+                        val = then_scalar
+                else:
+                    if has_else_arr:
+                        is_v = else_valid[j, i] if has_else_valid else True
+                        val = else_arr[j, i]
+                    else:
+                        is_v = else_scalar_valid
+                        val = else_scalar
+                if is_v:
+                    vmask |= np.uint8(1 << k)
+                    oj[i] = val
+                else:
+                    nc += 1
+                    oj[i] = 0.0
+            valid[j, byte_idx] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_if_else_bool(
+    cond: np.ndarray,
+    then_arr: np.ndarray,
+    then_valid: np.ndarray,
+    has_then_arr: bool,
+    has_then_valid: bool,
+    then_scalar: bool,
+    then_scalar_valid: bool,
+    else_arr: np.ndarray,
+    else_valid: np.ndarray,
+    has_else_arr: bool,
+    has_else_valid: bool,
+    else_scalar: bool,
+    else_scalar_valid: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parallel ternary if_else for Boolean branches returning bit-packed values + validity."""
+    n_cols, n_rows = cond.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    bits = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        cj = cond[j]
+        nc = 0
+        for byte_idx in range(n_bytes):
+            base = byte_idx << 3
+            end = base + 8 if byte_idx < full_bytes else n_rows
+            vmask = np.uint8(0)
+            bmask = np.uint8(0)
+            for k in range(end - base):
+                i = base + k
+                c = cj[i]
+                if c == c and c != 0.0:
+                    if has_then_arr:
+                        is_v = then_valid[j, i] if has_then_valid else True
+                        val = then_arr[j, i] != 0.0
+                    else:
+                        is_v = then_scalar_valid
+                        val = then_scalar
+                else:
+                    if has_else_arr:
+                        is_v = else_valid[j, i] if has_else_valid else True
+                        val = else_arr[j, i] != 0.0
+                    else:
+                        is_v = else_scalar_valid
+                        val = else_scalar
+                if is_v:
+                    vmask |= np.uint8(1 << k)
+                    if val:
+                        bmask |= np.uint8(1 << k)
+                else:
+                    nc += 1
+            valid[j, byte_idx] = vmask
+            bits[j, byte_idx] = bmask
+        null_counts[j] = nc
+
+    return bits, valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_if_else_i64(
+    cond: np.ndarray,
+    then_arr: np.ndarray,
+    then_valid: np.ndarray,
+    has_then_arr: bool,
+    has_then_valid: bool,
+    then_scalar: int,
+    then_scalar_valid: bool,
+    else_arr: np.ndarray,
+    else_valid: np.ndarray,
+    has_else_arr: bool,
+    has_else_valid: bool,
+    else_scalar: int,
+    else_scalar_valid: bool,
+    out: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel ternary if_else for Int64 branches preserving exact 64-bit values and nulls."""
+    n_cols, n_rows = cond.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        cj = cond[j]
+        oj = out[j]
+        nc = 0
+        for byte_idx in range(n_bytes):
+            base = byte_idx << 3
+            end = base + 8 if byte_idx < full_bytes else n_rows
+            vmask = np.uint8(0)
+            for k in range(end - base):
+                i = base + k
+                c = cj[i]
+                if c == c and c != 0.0:
+                    if has_then_arr:
+                        is_v = then_valid[j, i] if has_then_valid else True
+                        val = then_arr[j, i]
+                    else:
+                        is_v = then_scalar_valid
+                        val = then_scalar
+                else:
+                    if has_else_arr:
+                        is_v = else_valid[j, i] if has_else_valid else True
+                        val = else_arr[j, i]
+                    else:
+                        is_v = else_scalar_valid
+                        val = else_scalar
+                if is_v:
+                    vmask |= np.uint8(1 << k)
+                    oj[i] = val
+                else:
+                    nc += 1
+                    oj[i] = 0
+            valid[j, byte_idx] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_power_f64_nonull(
+    a: np.ndarray,
+    b: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    """Parallel elementwise power a ** b for Float64 inputs with no Polars nulls."""
+    n_cols, n_rows = a.shape
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        oj = out[j]
+        for i in range(n_rows):
+            oj[i] = _pow_ieee(aj[i], bj[i])
+
+
+@njit(parallel=True, cache=True)
+def elementwise_power_f64_with_nulls(
+    a: np.ndarray,
+    a_valid: np.ndarray,
+    has_a_valid: bool,
+    b: np.ndarray,
+    b_valid: np.ndarray,
+    has_b_valid: bool,
+    out: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel elementwise power a ** b preserving Polars null vs IEEE NaN."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        oj = out[j]
+        nc = 0
+        for byte_idx in range(n_bytes):
+            base = byte_idx << 3
+            end = base + 8 if byte_idx < full_bytes else n_rows
+            vmask = np.uint8(0)
+            for k in range(end - base):
+                i = base + k
+                va = a_valid[j, i] if has_a_valid else True
+                vb = b_valid[j, i] if has_b_valid else True
+                if va and vb:
+                    vmask |= np.uint8(1 << k)
+                    oj[i] = _pow_ieee(aj[i], bj[i])
+                else:
+                    nc += 1
+                    oj[i] = 0.0
+            valid[j, byte_idx] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
