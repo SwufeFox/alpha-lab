@@ -169,7 +169,7 @@ kbd { font: var(--text-xs)/1.5 var(--mono); margin-left: auto; border: 1px solid
 .inspect:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 5px; }
 #chart { display: block; width: 100%; }
 #chart text { font: 12px var(--mono); fill: var(--muted); }
-#chart .cursor { stroke: var(--accent); stroke-dasharray: 3 3; opacity: .65; }
+#chart .cursor { stroke: var(--accent); stroke-dasharray: 3 3; opacity: .85; }
 .plot-description { font-variant-numeric: tabular-nums; }
 #chart .guide { stroke: var(--control-border); }
 #chart .line { stroke: var(--accent); stroke-width: 2; fill: none; stroke-linejoin: round; }
