@@ -59,6 +59,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
+from numba import njit, prange
 
 from alphalab.dsl import Alpha, Scalar, operators
 from alphalab.dsl.parser import _evaluate
@@ -205,16 +206,64 @@ def _vwap_pnl(
     return np.einsum("ij,ij->i", incoming, ret) + np.einsum("ij,ij->i", target - incoming, trade_ret)
 
 
+@njit(parallel=True, cache=True)
+def _decay_kernel(a: np.ndarray, n: int) -> np.ndarray:  # pragma: no cover
+    t_len, n_cols = a.shape
+    out = np.empty((t_len, n_cols), dtype=np.float64)
+    tile = 64
+    n_tiles = (n_cols + tile - 1) // tile
+    fn = float(n)
+    for ti in prange(n_tiles):
+        c0 = ti * tile
+        c1 = c0 + tile
+        if c1 > n_cols:
+            c1 = n_cols
+        width = c1 - c0
+        run_num = np.zeros(width, dtype=np.float64)
+        run_den = np.zeros(width, dtype=np.float64)
+        win_v = np.zeros(width, dtype=np.float64)
+        win_ok = np.zeros(width, dtype=np.float64)
+        for t in range(t_len):
+            has_old = t >= n
+            old_t = t - n
+            for k in range(width):
+                j = c0 + k
+                rn = run_num[k] - win_v[k]
+                rd = run_den[k] - win_ok[k]
+                wv = win_v[k]
+                wo = win_ok[k]
+                if has_old:
+                    old = a[old_t, j]
+                    if not np.isnan(old):
+                        wv -= old
+                        wo -= 1.0
+                if wo == 0.0:
+                    rn = 0.0
+                    rd = 0.0
+                    wv = 0.0
+                val = a[t, j]
+                if not np.isnan(val):
+                    rn += fn * val
+                    rd += fn
+                    wv += val
+                    wo += 1.0
+                    out[t, j] = rn / rd
+                else:
+                    out[t, j] = np.nan
+                run_num[k] = rn
+                run_den[k] = rd
+                win_v[k] = wv
+                win_ok[k] = wo
+    return out
+
+
 def _decay(a: np.ndarray, n: int) -> np.ndarray:
     if n <= 0:
         return a
-    ok = ~np.isnan(a)
-    v = np.where(ok, a, 0.0)
-    num, den = n * v, n * ok.astype(np.float64)
-    for k in range(1, n):
-        num[k:] += (n - k) * v[:-k]
-        den[k:] += (n - k) * ok[:-k]
-    return np.divide(num, den, out=np.full_like(a, np.nan), where=ok)
+    arr = np.ascontiguousarray(a, dtype=np.float64)
+    if arr.shape[0] == 0 or arr.shape[1] == 0:
+        return np.empty_like(arr)
+    return _decay_kernel(arr, n)
 
 
 def _group_codes(
