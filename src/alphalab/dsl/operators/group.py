@@ -21,6 +21,7 @@ from alphalab.dsl.operators._numba_kernels import (
     group_rank_rows,
     group_scale_rows,
     group_zscore_rows,
+    transpose_c_to_f_float64,
 )
 
 
@@ -40,23 +41,19 @@ def _dense_codes(group: pl.DataFrame) -> np.ndarray:
     if any(dt in (pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum) for dt in group.dtypes):
         # Local Polars category table encodes non-null labels to dense 0..K-1 in Rust without Python objects.
         dtype = pl.Categorical(pl.Categories.random())
-        return (
+        codes = (
             group.select(
                 pl.all().cast(pl.Utf8).cast(dtype).to_physical().cast(pl.Int32).fill_null(-1)
             )
-            .to_numpy()
+            .to_numpy(order="c")
         )
+        return np.ascontiguousarray(codes, dtype=np.int32)
     if all(dt == pl.Float64 for dt in group.dtypes):
-        raw = group.to_numpy()
+        raw = group.to_numpy(order="c")
     else:
-        raw = group.select(pl.all().cast(pl.Float64)).to_numpy()
-    if raw.flags.f_contiguous:
-        flat = raw.ravel(order="K")
-        order = "F"
-    else:
-        flat = np.ascontiguousarray(raw, dtype=np.float64).ravel()
-        order = "C"
-    return factorize_float64_bits(flat.view(np.uint64)).reshape(raw.shape, order=order)
+        raw = group.select(pl.all().cast(pl.Float64)).to_numpy(order="c")
+    flat = np.ascontiguousarray(raw, dtype=np.float64).ravel()
+    return factorize_float64_bits(flat.view(np.uint64)).reshape(raw.shape, order="C")
 
 
 def _aligned_codes(group: pl.DataFrame, value_cols: list[str]) -> np.ndarray:
@@ -76,7 +73,7 @@ def _align_and_extract(
     x: pl.DataFrame, group: pl.DataFrame,
 ) -> tuple[np.ndarray, np.ndarray, str, list[str]]:
     date_col, *value_cols = x.columns
-    return finite_values(x, value_cols), _aligned_codes(group, value_cols), date_col, value_cols
+    return finite_values(x, value_cols, order="c"), _aligned_codes(group, value_cols), date_col, value_cols
 
 
 def _rebuild_dataframe(
@@ -90,8 +87,14 @@ def _rebuild_dataframe(
     """Rebuild DataFrame from numpy result array."""
     if not value_cols:
         return x.select(date_col)
+    if result.flags.f_contiguous:
+        f_result = result
+    elif result.dtype == np.float64 and result.ndim == 2 and result.flags.c_contiguous:
+        f_result = transpose_c_to_f_float64(result).T
+    else:
+        f_result = np.asfortranarray(result)
     return pl.DataFrame(
-        np.asfortranarray(result), schema=value_cols, orient="row", nan_to_null=nan_to_null,
+        f_result, schema=value_cols, orient="row", nan_to_null=nan_to_null,
     ).insert_column(0, x[date_col])
 
 
@@ -209,11 +212,11 @@ def group_mean(
     value_cols = _get_value_cols(x)
 
     # Extract aligned arrays
-    values = finite_values(x, value_cols)
+    values = finite_values(x, value_cols, order="c")
     if isinstance(weight, (int, float)):
         weights = np.full(values.shape, float(weight) if np.isfinite(weight) else np.nan)
     else:
-        weights = finite_values(weight, value_cols)
+        weights = finite_values(weight, value_cols, order="c")
 
     groups = _aligned_codes(group, value_cols)
 
