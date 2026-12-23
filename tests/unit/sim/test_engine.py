@@ -7,9 +7,10 @@ from math import isfinite
 import numpy as np
 import polars as pl
 import pytest
+from hypothesis import given, settings as hp_settings, strategies as st
 
 from alphalab.dsl import AlphaParseError, compute
-from alphalab.sim.engine import SimResult, simulate
+from alphalab.sim.engine import SimResult, _decay, simulate
 from alphalab.sim.metrics import metrics, yearly
 from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
@@ -714,3 +715,104 @@ def test_universe_built_under_other_rule_raises(make):
     quarterly = replace(CONV, universe_rule=UniverseRule(rebalance="quarterly"))
     with pytest.raises(ValueError, match=r"TOP3000.*quarterly"):
         simulate("sig", S(), store, quarterly)
+
+
+def _decay_reference(a: np.ndarray, n: int) -> np.ndarray:
+    if n <= 0:
+        return a
+    ok = ~np.isnan(a)
+    v = np.where(ok, a, 0.0)
+    num, den = n * v, n * ok.astype(np.float64)
+    for k in range(1, n):
+        num[k:] += (n - k) * v[:-k]
+        den[k:] += (n - k) * ok[:-k]
+    return np.divide(num, den, out=np.full_like(a, np.nan, dtype=np.float64), where=ok)
+
+
+@pytest.mark.parametrize("n", [0, 1, 5, 20, 60])
+def test_decay_matches_reference_across_windows(n):
+    rng = np.random.default_rng(42)
+    a = rng.standard_normal((140, 135))
+    # Inject NaN gaps of varying lengths, leading/trailing NaNs, and all-NaN columns
+    a[rng.random(a.shape) < 0.2] = np.nan
+    a[30:55, 5:20] = np.nan
+    a[:10, 0] = np.nan
+    a[-10:, 1] = np.nan
+    a[:, 2] = np.nan
+    a[:, 64] = np.nan  # tile boundary column
+    a.setflags(write=False)
+    snapshot = a.copy()
+
+    got = _decay(a, n)
+    want = _decay_reference(a, n)
+
+    if n == 0:
+        assert got is a
+    else:
+        assert got is not a
+        assert got.flags.writeable
+    assert np.array_equal(a, snapshot, equal_nan=True)
+    assert np.array_equal(np.isnan(got), np.isnan(want))
+    valid = ~np.isnan(want)
+    assert np.allclose(got[valid], want[valid], rtol=1e-12, atol=1e-12)
+
+
+def test_decay_edge_cases():
+    rng = np.random.default_rng(7)
+    # n > T
+    short = rng.standard_normal((5, 70))
+    short[2, ::3] = np.nan
+    got_short = _decay(short, 20)
+    want_short = _decay_reference(short, 20)
+    assert np.array_equal(np.isnan(got_short), np.isnan(want_short))
+    assert np.allclose(got_short[~np.isnan(want_short)], want_short[~np.isnan(want_short)], atol=1e-12)
+
+    # Empty matrices (including read-only)
+    for shape in ((0, 4), (4, 0), (0, 0)):
+        empty = np.empty(shape, dtype=np.float64)
+        empty.setflags(write=False)
+        res = _decay(empty, 5)
+        assert res.shape == shape and res.dtype == np.float64 and res.flags.writeable
+
+    # Non-contiguous (Fortran-order and column-strided slice)
+    base = rng.standard_normal((40, 140))
+    base[rng.random(base.shape) < 0.15] = np.nan
+    for view in (np.asfortranarray(base), base[:, ::2]):
+        got = _decay(view, 10)
+        want = _decay_reference(view, 10)
+        assert np.array_equal(np.isnan(got), np.isnan(want))
+        assert np.allclose(got[~np.isnan(want)], want[~np.isnan(want)], atol=1e-12)
+
+    # Reset across NaN gaps prevents floating-point drift from earlier large values
+    gap = np.array([
+        [1e15, 1e15],
+        [np.nan, -1e15],
+        [np.nan, np.nan],
+        [1.0, np.nan],
+        [2.0, np.nan],
+        [3.0, 1.0],
+    ], dtype=np.float64)
+    got_gap = _decay(gap, 3)
+    assert got_gap[3, 0] == 1.0
+    assert got_gap[5, 1] == 1.0
+
+
+@hp_settings(max_examples=40, deadline=None)
+@given(
+    rows=st.integers(min_value=0, max_value=30),
+    cols=st.integers(min_value=0, max_value=70),
+    n=st.integers(min_value=0, max_value=35),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+def test_decay_property_matches_reference(rows, cols, n, seed):
+    rng = np.random.default_rng(seed)
+    a = rng.standard_normal((rows, cols))
+    if a.size:
+        a[rng.random(a.shape) < 0.3] = np.nan
+    got = _decay(a, n)
+    want = _decay_reference(a, n)
+    assert got.shape == want.shape
+    assert np.array_equal(np.isnan(got), np.isnan(want))
+    valid = ~np.isnan(want)
+    if valid.any():
+        assert np.allclose(got[valid], want[valid], rtol=1e-11, atol=1e-11)
