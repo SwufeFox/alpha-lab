@@ -26,10 +26,11 @@ import os
 import re
 from collections import OrderedDict
 from collections.abc import Collection, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date
 from io import BytesIO
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal
 from weakref import WeakSet
 
@@ -50,6 +51,8 @@ _DERIVED_CACHE = 12
 _FRAME_CACHE_BYTES = 512 * 2**20
 _MASK_CACHE_BYTES = 64 * 2**20
 _PREPARED_INPUT_BYTES = 256 * 2**20
+_VALIDATION_CACHE_NAME = ".validation_cache.json"
+_VALIDATION_SCHEMA_VERSION = 1
 
 log = logging.getLogger(__name__)
 
@@ -201,6 +204,22 @@ def _read(name: str, read):
         raise
     except Exception as e:
         raise UnreadableInput(f"{name} cannot be read ({type(e).__name__}: {e})") from e
+
+
+def _validate_matrix_schema(schema: dict[str, pl.DataType]) -> None:
+    """Validate a MATRIX year file's Parquet schema without decoding its value columns."""
+    cols = list(schema.keys())
+    if not cols or cols[0] != "date":
+        raise ValueError("missing leading 'date' column")
+    nested = [c for c, t in schema.items() if c != "date" and isinstance(t, (pl.List, pl.Array))]
+    if nested:
+        raise ValueError(f"{len(nested)} list column(s), e.g. {nested[0]!r}: a VECTOR file, not a matrix")
+    if len(cols) > 1:
+        np.array(cols[1:], dtype=np.int64)
+        non_numeric = [c for c in cols[1:] if not schema[c].is_numeric()]
+        if non_numeric:
+            c0 = non_numeric[0]
+            raise ValueError(f"{len(non_numeric)} non-numeric column(s), e.g. {c0!r} ({schema[c0]})")
 
 
 def _matrix(df: pl.DataFrame):
@@ -884,18 +903,105 @@ class FeatureStore:
                 out.setdefault(year, etag)
         return self._pin_years(f"features/{field}", out, years)
 
+    def _validation_cache_path(self) -> Path:
+        return self.root / _VALIDATION_CACHE_NAME
+
+    def _load_validation_cache(self) -> dict[str, str]:
+        """Load validated ``rel -> fingerprint`` entries matching the current validator schema version.
+        Any unreadable, corrupt, or mismatched cache file falls back to an empty dict."""
+        cache_path = self._validation_cache_path()
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+        if not isinstance(raw, dict) or raw.get("version") != _VALIDATION_SCHEMA_VERSION:
+            return {}
+        entries = raw.get("entries")
+        if not isinstance(entries, dict):
+            return {}
+        out: dict[str, str] = {}
+        for rel, entry in entries.items():
+            if (
+                isinstance(rel, str)
+                and isinstance(entry, dict)
+                and entry.get("version") == _VALIDATION_SCHEMA_VERSION
+                and isinstance(fp := entry.get("fingerprint"), str)
+                and fp
+            ):
+                out[rel] = fp
+        return out
+
+    def _save_validation_cache(self, updates: dict[str, str]) -> None:
+        """Atomically merge ``updates`` into the validation sidecar cache; ignore I/O failures."""
+        if not updates:
+            return
+        cache_path = self._validation_cache_path()
+        part: Path | None = None
+        try:
+            entries = self._load_validation_cache()
+            entries.update(updates)
+            payload = {
+                "version": _VALIDATION_SCHEMA_VERSION,
+                "entries": {
+                    rel: {"fingerprint": fp, "version": _VALIDATION_SCHEMA_VERSION}
+                    for rel, fp in sorted(entries.items())
+                },
+            }
+            data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            self.root.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                dir=self.root,
+                prefix=".validation_cache.",
+                suffix=".tmp",
+                delete=False,
+            ) as out:
+                part = Path(out.name)
+                out.write(data)
+            os.replace(part, cache_path)
+            part = None
+        except OSError as exc:
+            log.debug("could not write validation cache %s: %s", cache_path, exc)
+        finally:
+            if part is not None:
+                with suppress(OSError):
+                    part.unlink(missing_ok=True)
+
     def check_years(self, field: str, start: date, end: date) -> None:
-        """Read every year file of the scalar field ``field`` that a read of [start, end] opens (``session_years``),
-        whole and as pinned, and decode it as a matrix as ``load`` does every year (``_matrix``; the simulator's own
-        inputs, the pv1 fields, are read with ``load``), so a file that cannot be read or decoded, one with list columns
-        included, raises ``UnreadableInput`` naming it here rather than in a run (one that changed since its
-        fingerprint: ``InputChanged``). A missing year file is not an error here (``year_files`` shows it)."""
-        for year in self.session_years(start, end):
-            path = self._file(field, f"year={year}.parquet")  # downloaded when missing; raises if a pinned one is gone
-            if not path.exists():
-                continue
-            df = self._read_parquet(path)
-            _read(path.relative_to(self.root).as_posix(), lambda: _matrix(df))
+        """Validate every year file of the scalar field ``field`` that a read of [start, end] opens
+        (``session_years``), as pinned, via its Parquet schema and ``date`` column, caching validated fingerprints in a
+        sidecar file so unchanged files skip repeat Parquet reads. A file that cannot be read or fails matrix schema
+        validation, one with list or array columns included, raises ``UnreadableInput`` naming it here rather than in a
+        run (one that changed since its fingerprint: ``InputChanged``). A missing year file is not an error here
+        (``year_files`` shows it)."""
+        years = self.session_years(start, end)
+        if not years:
+            return
+        cache = self._load_validation_cache()
+        updates: dict[str, str] = {}
+        try:
+            for year in years:
+                name = f"year={year}.parquet"
+                path = self._file(field, name)  # downloaded when missing; raises if a pinned one is gone
+                if not path.exists():
+                    continue
+                rel = f"features/{field}/{name}"
+                fp = self._sources.pins.get(rel)
+                if fp is None:
+                    try:
+                        fp = _fingerprint(path)
+                    except FileNotFoundError:
+                        continue
+                if cache.get(rel) == fp:
+                    continue
+                schema = self._read_parquet_schema(path)
+                if not schema and not path.exists():
+                    continue
+                _read(rel, lambda: _validate_matrix_schema(schema))
+                self._read_parquet(path, columns=["date"])
+                cache[rel] = fp
+                updates[rel] = fp
+        finally:
+            self._save_validation_cache(updates)
 
     def last_valued(self, field: str, start: date, end: date) -> date | None:
         """The last calendar session in [start, end] on which ``field``'s year files hold a value for any security,
