@@ -1026,9 +1026,14 @@ def test_accepts_signal_cache_checks_outer_wrapper_signature(snap):
         def simulate(self, expr, settings=None, *, universe_override=None, keep_weights=True):
             return None
 
+    class ForwardingLambdaFake:
+        def simulate(self, *args, **kwargs):
+            return LegacyFake().simulate(*args, **kwargs)
+
     assert _accepts_signal_cache(snap) is True
     assert _accepts_signal_cache(_Simulating(snap)) is True
     assert _accepts_signal_cache(_Simulating(LegacyFake())) is False
+    assert _accepts_signal_cache(_Simulating(ForwardingLambdaFake())) is False
     assert _accepts_signal_cache(StrictWrapper(snap)) is False
 
 

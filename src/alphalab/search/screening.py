@@ -406,7 +406,7 @@ def _func_accepts_kwarg(fn: Any, name: str) -> tuple[bool, bool]:
 
 
 def _accepts_signal_cache(snapshot: Any) -> bool:
-    """Whether ``snapshot.simulate`` accepts ``signal_cache`` (real ``SearchSnapshot`` or compatible wrapper)."""
+    """Whether ``snapshot.simulate`` accepts ``signal_cache`` (real ``SearchSnapshot`` or explicit parameter)."""
     if getattr(type(snapshot), "simulate", None) is _REAL_SNAPSHOT_SIMULATE:
         return True
     has_named, has_var_kw = _func_accepts_kwarg(snapshot.simulate, "signal_cache")
@@ -416,7 +416,7 @@ def _accepts_signal_cache(snapshot: Any) -> bool:
         return False
     inner = getattr(snapshot, "_snapshot", None)
     if inner is None or inner is snapshot:
-        return True
+        return False
     return _accepts_signal_cache(inner)
 
 
