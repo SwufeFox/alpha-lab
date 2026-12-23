@@ -16,8 +16,13 @@ from alphalab.build.features_option8 import (
     HV_WINDOWS,
     IV_FIELDS,
     OM_PREFIX,
+    OPTIONABLE_DAYS,
     SKEW_FIELDS,
     _BKEYS,
+    _date_index_map,
+    _extract_chunk,
+    _optionable_from_arrays,
+    _window_rows,
     build_features_option8,
     combine_brackets,
     hv_fields,
@@ -434,4 +439,222 @@ def test_build_features_option8_uploads_via_put_files_with_valid_etags(tmp_path,
         local = client.local_path(key)
         assert local.read_bytes() == payload
         assert mirror_etag(local) == hashlib.md5(payload).hexdigest()
+
+
+def _legacy_arr(w: pl.DataFrame, dates: list[dt.date], cols: list[str]) -> np.ndarray:
+    aligned = w.join(pl.DataFrame({"date": dates}), on="date", how="right").sort("date")
+    return np.column_stack([
+        aligned[c].cast(pl.Float64).fill_null(np.nan).to_numpy() if c in aligned.columns
+        else np.full(len(dates), np.nan)
+        for c in cols
+    ])
+
+
+def _legacy_optionable(dates: list[dt.date], names: list[int], seen: pl.DataFrame) -> np.ndarray:
+    d64 = np.array(dates, dtype="datetime64[D]")
+    col = {n: j for j, n in enumerate(names)}
+    hit = np.zeros((len(dates), len(names)), dtype=np.float64)
+    pos = {d: i for i, d in enumerate(dates)}
+    s = seen.filter(pl.col("sec_id").is_in(names))
+    ii = np.array([pos.get(d, -1) for d in s["date"].to_list()], dtype=np.int64)
+    jj = np.array([col[n] for n in s["sec_id"].to_list()], dtype=np.int64)
+    ok = ii >= 0
+    hit[ii[ok], jj[ok]] = 1.0
+    cum = np.vstack([np.zeros((1, len(names))), np.cumsum(hit, axis=0)])
+    rows = np.arange(len(dates))
+    lo, _ = _window_rows(d64, rows, OPTIONABLE_DAYS)
+    mask = (cum[rows + 1] - cum[lo]) > 0
+    if not seen.is_empty():
+        last = np.datetime64(max(seen["date"].to_list()), "D")
+        after = np.where(d64 > last)[0]
+        if after.size and after[0] > 0:
+            mask[after] = mask[after[0] - 1]
+    return mask
+
+
+def test_date_index_map_and_extract_chunk_handle_missing_dates_columns_and_empty_frames():
+    dates = [D(2022, 1, 3) + dt.timedelta(days=i) for i in range(6)]
+    d64 = np.array(dates, dtype="datetime64[D]")
+
+    # Missing dates at start, middle, and end; plus an extra date not in target dates; plus missing column "3"
+    hi_w = pl.DataFrame({
+        "date": [D(2022, 1, 4), D(2022, 1, 6), D(2022, 1, 20)],
+        "1": [10.0, None, 30.0],
+        "2": [20.0, 22.0, 25.0],
+    })
+    dmap = _date_index_map(d64, hi_w)
+    assert dmap.tolist() == [-1, 0, -1, 1, -1, -1]
+
+    cols = ["1", "3", "2"]
+    got = _extract_chunk(hi_w, cols, set(hi_w.columns), dmap, len(dates))
+    want = _legacy_arr(hi_w, dates, cols)
+    np.testing.assert_array_equal(got, want)
+
+    # Empty wide frame -> all -1 map and all-NaN chunk without out-of-bounds searchsorted indexing
+    empty_w = pl.DataFrame(schema={"date": pl.Date, "1": pl.Float64})
+    empty_map = _date_index_map(d64, empty_w)
+    assert empty_map.tolist() == [-1] * len(dates)
+    empty_chunk = _extract_chunk(empty_w, cols, set(empty_w.columns), empty_map, len(dates))
+    assert empty_chunk.shape == (len(dates), len(cols)) and np.isnan(empty_chunk).all()
+
+    # Empty target dates or empty cols
+    assert _date_index_map(np.empty(0, dtype="datetime64[D]"), hi_w).shape == (0,)
+    assert _extract_chunk(hi_w, [], set(hi_w.columns), dmap, len(dates)).shape == (len(dates), 0)
+    assert _extract_chunk(hi_w, cols, set(hi_w.columns), np.empty(0, dtype=np.int64), 0).shape == (0, len(cols))
+
+    # All columns missing from frame
+    all_missing = _extract_chunk(hi_w, ["99", "100"], set(hi_w.columns), dmap, len(dates))
+    assert all_missing.shape == (len(dates), 2) and np.isnan(all_missing).all()
+
+
+def test_extract_chunk_matches_legacy_right_join_across_random_frames():
+    rng = np.random.default_rng(123)
+    dates = [D(2021, 1, 4) + dt.timedelta(days=i) for i in range(40)]
+    d64 = np.array(dates, dtype="datetime64[D]")
+    all_cols = [str(i) for i in range(1, 25)]
+
+    # Build ret (all dates), hi_w (subset of dates + extra dates + subset of cols), lo_w (disjoint dates)
+    ret_data: dict[str, object] = {"date": dates}
+    hi_dates = sorted(set([dates[i] for i in rng.choice(len(dates), 28, replace=False)] + [D(2020, 12, 1), D(2022, 6, 1)]))
+    hi_data: dict[str, object] = {"date": hi_dates}
+    lo_dates = [D(2020, 1, 1), D(2020, 1, 2)]
+    lo_data: dict[str, object] = {"date": lo_dates}
+    for i, c in enumerate(all_cols):
+        vals = rng.normal(0, 0.02, len(dates))
+        ret_data[c] = [None if rng.random() < 0.1 else float(v) for v in vals]
+        if i % 4 != 0:
+            hi_vals = rng.uniform(10.0, 20.0, len(hi_dates))
+            hi_data[c] = [None if rng.random() < 0.15 else float(v) for v in hi_vals]
+        lo_data[c] = [5.0, 6.0]
+
+    ret = pl.DataFrame(ret_data)
+    hi_w = pl.DataFrame(hi_data)
+    lo_w = pl.DataFrame(lo_data)
+
+    hi_map = _date_index_map(d64, hi_w)
+    lo_map = _date_index_map(d64, lo_w)
+    for start in range(0, len(all_cols), 7):
+        cols = all_cols[start:start + 7]
+        np.testing.assert_array_equal(
+            _extract_chunk(ret, cols, set(ret.columns), None, len(dates)),
+            _legacy_arr(ret, dates, cols),
+        )
+        np.testing.assert_array_equal(
+            _extract_chunk(hi_w, cols, set(hi_w.columns), hi_map, len(dates)),
+            _legacy_arr(hi_w, dates, cols),
+        )
+        np.testing.assert_array_equal(
+            _extract_chunk(lo_w, cols, set(lo_w.columns), lo_map, len(dates)),
+            _legacy_arr(lo_w, dates, cols),
+        )
+
+
+def test_optionable_edge_cases_and_equivalence_with_legacy():
+    dates = [D(2022, 1, 1) + dt.timedelta(days=i) for i in range(90)]
+    seen = pl.DataFrame({
+        "sec_id": [30, 10, 20, 999, 10],
+        "date": [D(2022, 1, 5), D(2022, 1, 10), D(2022, 2, 15), D(2022, 2, 20), D(2021, 12, 15)],
+    })
+
+    # Unsorted names + extra sec_ids/dates in seen + carry-forward after last seen date (2022-02-20, from sec_id 999)
+    unsorted_names = [30, 10, 20, 40]
+    got = optionable(dates, unsorted_names, seen)
+    want = _legacy_optionable(dates, unsorted_names, seen)
+    np.testing.assert_array_equal(got, want)
+
+    # All dates strictly after last_seen (after[0] == 0): must NOT carry forward, stays all False
+    late_dates = [D(2022, 3, 1) + dt.timedelta(days=i) for i in range(10)]
+    got_late = optionable(late_dates, unsorted_names, seen)
+    want_late = _legacy_optionable(late_dates, unsorted_names, seen)
+    np.testing.assert_array_equal(got_late, want_late)
+    assert not got_late.any()
+
+    # Empty seen (both schema-ed and schema-less)
+    empty_seen_typed = pl.DataFrame(schema={"sec_id": pl.Int64, "date": pl.Date})
+    for empty_seen in (empty_seen_typed, pl.DataFrame()):
+        m = optionable(dates, unsorted_names, empty_seen)
+        assert m.shape == (len(dates), len(unsorted_names)) and m.dtype == bool and not m.any()
+
+    # Empty names or empty dates
+    assert optionable(dates, [], seen).shape == (len(dates), 0)
+    assert optionable([], unsorted_names, seen).shape == (0, len(unsorted_names))
+    assert _optionable_from_arrays(
+        np.empty(0, dtype="datetime64[D]"), unsorted_names,
+        np.array([10], dtype=np.int64), np.array(["2022-01-10"], dtype="datetime64[D]"),
+        np.datetime64("2022-01-10", "D"),
+    ).shape == (0, len(unsorted_names))
+
+
+def test_build_features_option8_hv_aligns_missing_dates_and_masks_optionable(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from alphalab.build import features_option8 as o8
+    from alphalab.lake.client import LakeClient
+
+    s3 = MagicMock()
+    s3.put_object.side_effect = lambda *, Bucket, Key, Body: {"ETag": '"etag"'}
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    monkeypatch.setattr(client, "mirror", lambda prefix, **kw: client.local_path(prefix))
+    monkeypatch.setattr(client, "put_files", lambda files: None)
+
+    # Security 10 -> om_secid 100 (optionable), Security 20 -> unmapped (never optionable), Security 30 -> missing high/low
+    id_map_path = client.local_path(o8.ID_MAP_KEY)
+    id_map_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "sec_id": [10, 30],
+        "id_type": ["om_secid", "om_secid"],
+        "id_value": ["100", "300"],
+        "valid_from": [D(2000, 1, 1), D(2000, 1, 1)],
+        "valid_to": [None, None],
+    }, schema={"sec_id": pl.Int64, "id_type": pl.String, "id_value": pl.String,
+               "valid_from": pl.Date, "valid_to": pl.Date}).write_parquet(id_map_path)
+
+    dates_2020 = [D(2020, 12, 1) + dt.timedelta(days=i) for i in range(31)]
+    dates_2021 = [D(2021, 1, 1) + dt.timedelta(days=i) for i in range(40)]
+    all_dates = dates_2020 + dates_2021
+    rng = np.random.default_rng(7)
+    ret_all = rng.normal(0, 0.02, (len(all_dates), 3))
+
+    for year, ds, sl in ((2020, dates_2020, slice(0, len(dates_2020))), (2021, dates_2021, slice(len(dates_2020), None))):
+        ret_df = pl.DataFrame({"date": ds, "10": ret_all[sl, 0], "20": ret_all[sl, 1], "30": ret_all[sl, 2]})
+        # high drops the first date of 2021 and omits security "30"; low omits security "30"
+        hi_df = pl.DataFrame({"date": ds[1:] if year == 2021 else ds,
+                              "10": [11.0] * (len(ds) - (1 if year == 2021 else 0)),
+                              "20": [11.0] * (len(ds) - (1 if year == 2021 else 0))})
+        lo_df = pl.DataFrame({"date": ds, "10": [10.0] * len(ds), "20": [10.0] * len(ds)})
+        for field, df in (("returns", ret_df), ("high", hi_df), ("low", lo_df)):
+            p = client.local_path(f"{o8.UPLOAD_PREFIX}{field}/year={year}.parquet")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            df.write_parquet(p)
+
+    # opvold: secid 100 seen on 2021-01-15 (last opvold date -> carried forward), secid 300 seen on 2020-12-01 (expired)
+    opv_path = client.local_path(f"{o8.OM_PREFIX}opvold/part-0.parquet")
+    opv_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "secid": [100, 300],
+        "date": [D(2021, 1, 15), D(2020, 12, 1)],
+        "cp_flag": ["C", "C"],
+        "volume": [10.0, 10.0],
+        "open_interest": [100.0, 100.0],
+    }).write_parquet(opv_path)
+
+    want_fields = {"historical_volatility_10", "parkinson_volatility_10"}
+    written = build_features_option8(client, range(2021, 2022), want_fields)
+    assert set(written) == want_fields
+
+    hv_out = pl.read_parquet(client.local_path(f"{o8.UPLOAD_PREFIX}historical_volatility_10/year=2021.parquet"))
+    pk_out = pl.read_parquet(client.local_path(f"{o8.UPLOAD_PREFIX}parkinson_volatility_10/year=2021.parquet"))
+
+    # Security 20 is never optionable -> all null; security 30 expired before 2021-01-01 -> all null
+    assert hv_out["20"].null_count() == len(dates_2021)
+    assert hv_out["30"].null_count() == len(dates_2021)
+    assert pk_out["30"].null_count() == len(dates_2021)
+    # Security 10 becomes optionable on 2021-01-15 (index 14) and carries forward through end of window
+    assert hv_out["10"][:14].null_count() == 14
+    assert hv_out["10"][14:].null_count() == 0
+    assert pk_out["10"][14:].null_count() == 0
+
 
