@@ -150,6 +150,7 @@ input:not([type="range"]), select {
   padding-inline: 8px;
   font-size: .94rem;
 }
+input::placeholder { color: var(--muted); opacity: 1; }
 
 .notice, .stale-results {
   margin-block: 14px 0;
@@ -248,6 +249,8 @@ fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .full-width { grid-column: 1 / -1; }
 .field { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: .87rem; font-weight: 600; }
 .field input, .field select { font-weight: 400; }
+.field-required { font-weight: 400; }
+.field-hint { color: var(--muted); font-size: var(--text-sm); font-weight: 400; }
 .detail-actions { flex-wrap: wrap; margin-block-start: 12px; }
 .version-section { margin-block-start: 14px; padding-block-start: 12px; border-top: 1px solid var(--rule); }
 .version-controls, .preview-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin-block-start: 4px; }
@@ -348,6 +351,7 @@ tbody tr:last-child > * { border-bottom: 0; }
   textarea.code { color: CanvasText; caret-color: CanvasText; }
   textarea.code::placeholder { color: CanvasText; }
   textarea.code::selection { color: HighlightText; background: Highlight; }
+  input::placeholder { color: CanvasText; }
 }
 .submission-status, .correlation-context { color: var(--muted); font-size: .86rem; }
 .correlation-context { margin-block-end: 6px; }
