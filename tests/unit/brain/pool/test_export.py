@@ -319,3 +319,25 @@ def test_evaluate_and_add_loads_pool_pnls_once(store, tmp_path, monkeypatch):
     assert len(existing_reads) == len(existing)
     assert set(existing_reads) == set(existing)
     assert pool.get(pid).status in ("pooled", "rejected")
+
+
+def test_evaluate_and_add_skips_weights_and_preserves_checks(store, tmp_path, monkeypatch):
+    conv = Conventions(booksize=1e6, excluded_windows=())
+    orig_sim = export.simulate
+    seen: list[tuple[bool, list[str]]] = []
+
+    def spy_sim(*args, **kwargs):
+        res = orig_sim(*args, **kwargs)
+        seen.append((kwargs.get("keep_weights", True), res.weights.columns))
+        return res
+
+    monkeypatch.setattr(export, "simulate", spy_sim)
+    _, report_fast, _ = export.evaluate_and_add("rank(close - open)", SimSettings(), "fast", store, conv,
+                                                Pool(tmp_path / "p_fast"))
+    assert seen and all(kw is False and cols == ["date"] for kw, cols in seen)
+
+    monkeypatch.setattr(export, "simulate", lambda *a, **kw: orig_sim(*a, **{**kw, "keep_weights": True}))
+    _, report_wide, _ = export.evaluate_and_add("rank(close - open)", SimSettings(), "wide", store, conv,
+                                                Pool(tmp_path / "p_wide"))
+    assert report_fast == report_wide
+

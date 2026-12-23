@@ -1,13 +1,14 @@
 """Correlation check logic."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date
 from math import isfinite, sqrt
 
 import numpy as np
 import polars as pl
 
-from alphalab.brain.journal.models import CheckResult, Correlation, Version
+from alphalab.brain.journal.models import CheckResult, Correlation, SubmittedPnl, Version
 
 CORR_THRESHOLD = 0.7
 IMPROVEMENT_THRESHOLD = 10.0  # percent
@@ -31,6 +32,231 @@ def _pearson_finite(x: np.ndarray, y: np.ndarray) -> float | None:
         return None
     corr = float(np.clip(np.dot(dx, dy) / denom, -1.0, 1.0))
     return corr if isfinite(corr) else None
+
+
+def _improvement_and_pass(new_sharpe: float, exist_sharpe: float, corr: float) -> tuple[float, bool]:
+    """Compute Sharpe improvement percentage and pass decision matching check_correlation."""
+    if exist_sharpe == 0:
+        improv = float("inf") if new_sharpe > 0 else 0.0
+    else:
+        improv = (new_sharpe - exist_sharpe) / abs(exist_sharpe) * 100
+    passed = corr < CORR_THRESHOLD or improv >= IMPROVEMENT_THRESHOLD
+    return improv, passed
+
+
+class SubmittedCorrelationIndex:
+    """Pre-aligned 2D NumPy matrix of submitted PnL histories for vectorized correlation checks."""
+
+    def __init__(
+        self,
+        version_ids: tuple[str, ...],
+        alpha_ids: tuple[str, ...],
+        sharpes: np.ndarray,
+        dates: tuple[str, ...],
+        matrix: np.ndarray,
+    ) -> None:
+        self._version_ids = version_ids
+        self._alpha_ids = alpha_ids
+        self._sharpes = sharpes
+        self._dates = dates
+        self._date_to_col = {d: i for i, d in enumerate(dates)}
+        self._matrix = matrix
+        self._all_finite = matrix.size > 0 and not bool(np.isnan(matrix).any())
+        if self._all_finite:
+            self._full_dy: np.ndarray | None = matrix - matrix.mean(axis=1, keepdims=True)
+            self._full_y_ss: np.ndarray | None = np.einsum("ij,ij->i", self._full_dy, self._full_dy)
+        else:
+            self._full_dy = None
+            self._full_y_ss = None
+        self.version_to_alpha: dict[str, str] = dict(zip(version_ids, alpha_ids, strict=True))
+
+    @classmethod
+    def from_versions(cls, versions: Sequence[Version | SubmittedPnl]) -> SubmittedCorrelationIndex:
+        """Align submitted versions onto a shared sorted date axis inside a float64 matrix."""
+        kept: list[Version | SubmittedPnl] = []
+        date_set: set[str] = set()
+        for version in versions:
+            if not version.pnl_data or version.sharpe is None or not isfinite(version.sharpe):
+                continue
+            kept.append(version)
+            for point in version.pnl_data:
+                date_set.add(point["date"])
+
+        if not kept:
+            return cls(
+                version_ids=(),
+                alpha_ids=(),
+                sharpes=np.empty(0, dtype=np.float64),
+                dates=(),
+                matrix=np.empty((0, 0), dtype=np.float64),
+            )
+
+        sorted_dates = tuple(sorted(date_set))
+        date_to_col = {d: i for i, d in enumerate(sorted_dates)}
+        matrix = np.full((len(kept), len(sorted_dates)), np.nan, dtype=np.float64)
+
+        version_ids: list[str] = []
+        alpha_ids: list[str] = []
+        sharpes = np.empty(len(kept), dtype=np.float64)
+
+        for row_idx, version in enumerate(kept):
+            version_ids.append(version.id)
+            alpha_ids.append(version.alpha_id)
+            sharpes[row_idx] = float(version.sharpe)
+            row = matrix[row_idx]
+            # Iterate in order so duplicate date strings preserve last-entry-wins semantics.
+            for point in version.pnl_data:
+                col = date_to_col[point["date"]]
+                raw_ret = point["ret"]
+                if raw_ret is None:
+                    row[col] = np.nan
+                else:
+                    val = float(raw_ret)
+                    row[col] = val if isfinite(val) else np.nan
+
+        return cls(
+            version_ids=tuple(version_ids),
+            alpha_ids=tuple(alpha_ids),
+            sharpes=sharpes,
+            dates=sorted_dates,
+            matrix=matrix,
+        )
+
+    def check(
+        self,
+        new_pnl: pl.Series,
+        new_sharpe: float,
+        dates: list[date],
+        *,
+        exclude_alpha_id: str | None = None,
+    ) -> CheckResult:
+        """Compute vectorized Pearson correlations against all non-self submitted rows."""
+        new_arr = new_pnl.cast(pl.Float64).fill_null(float("nan")).to_numpy()
+        if len(dates) != len(new_arr):
+            raise ValueError(f"dates length ({len(dates)}) must match new_pnl length ({len(new_arr)})")
+
+        n_rows = len(self._version_ids)
+        if n_rows == 0 or len(new_arr) < 2:
+            return CheckResult(details=[])
+
+        # Align candidate dates to index columns (preserving last-entry-wins on duplicate candidate dates).
+        date_to_col = self._date_to_col
+        cand_by_col: dict[int, float] = {}
+        for day, val in zip(dates, new_arr):
+            col = date_to_col.get(day.isoformat())
+            if col is not None:
+                cand_by_col[col] = float(val)
+
+        if len(cand_by_col) < 2:
+            return CheckResult(details=[])
+
+        finite_pairs = [(col, val) for col, val in cand_by_col.items() if isfinite(val)]
+        if len(finite_pairs) < 2:
+            return CheckResult(details=[])
+
+        cols = np.fromiter((col for col, _ in finite_pairs), dtype=np.intp, count=len(finite_pairs))
+        x = np.fromiter((val for _, val in finite_pairs), dtype=np.float64, count=len(finite_pairs))
+
+        if exclude_alpha_id is None:
+            row_indices: np.ndarray | None = None
+        else:
+            row_indices = np.fromiter(
+                (i for i, aid in enumerate(self._alpha_ids) if aid != exclude_alpha_id),
+                dtype=np.intp,
+            )
+            if len(row_indices) == 0:
+                return CheckResult(details=[])
+
+        n_dates = len(self._dates)
+        full_axis = (
+            len(cols) == n_dates
+            and int(cols[0]) == 0
+            and int(cols[-1]) == n_dates - 1
+            and bool(np.all(cols[1:] == cols[:-1] + 1))
+        )
+
+        if self._all_finite:
+            dx = x - x.mean()
+            x_ss = float(np.dot(dx, dx))
+            if x_ss == 0.0:
+                return CheckResult(details=[])
+            active_indices = np.arange(n_rows, dtype=np.intp) if row_indices is None else row_indices
+            if full_axis and self._full_dy is not None and self._full_y_ss is not None:
+                dy = self._full_dy if row_indices is None else self._full_dy[row_indices]
+                y_ss = self._full_y_ss if row_indices is None else self._full_y_ss[row_indices]
+                xy = dy @ dx
+            else:
+                Y_act = self._matrix[:, cols] if row_indices is None else self._matrix[row_indices][:, cols]
+                dy = Y_act - Y_act.mean(axis=1, keepdims=True)
+                y_ss = np.einsum("ij,ij->i", dy, dy)
+                xy = dy @ dx
+            denom = sqrt(x_ss) * np.sqrt(y_ss)
+            good = (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
+        else:
+            if full_axis:
+                Y = self._matrix if row_indices is None else self._matrix[row_indices]
+            elif row_indices is None:
+                Y = self._matrix[:, cols]
+            else:
+                Y = self._matrix[row_indices][:, cols]
+            valid = ~np.isnan(Y)
+            counts = valid.sum(axis=1)
+            has_pairs = counts >= 2
+            if not np.any(has_pairs):
+                return CheckResult(details=[])
+
+            base_indices = np.arange(n_rows, dtype=np.intp) if row_indices is None else row_indices
+            active_indices = base_indices[has_pairs]
+            Y_act = Y[has_pairs]
+            V_act = valid[has_pairs]
+
+            if bool(V_act.all()):
+                dx = x - x.mean()
+                x_ss = float(np.dot(dx, dx))
+                if x_ss == 0.0:
+                    return CheckResult(details=[])
+                dy = Y_act - Y_act.mean(axis=1, keepdims=True)
+                y_ss = np.einsum("ij,ij->i", dy, dy)
+                xy = dy @ dx
+                denom = sqrt(x_ss) * np.sqrt(y_ss)
+                good = (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
+            else:
+                n_act = counts[has_pairs].astype(np.float64)
+                Y_zero = np.where(V_act, Y_act, 0.0)
+                x_mean = (V_act.astype(np.float64) @ x) / n_act
+                y_mean = Y_zero.sum(axis=1) / n_act
+                dx = np.where(V_act, x - x_mean[:, None], 0.0)
+                dy = np.where(V_act, Y_zero - y_mean[:, None], 0.0)
+                x_ss_arr = np.einsum("ij,ij->i", dx, dx)
+                y_ss = np.einsum("ij,ij->i", dy, dy)
+                xy = np.einsum("ij,ij->i", dx, dy)
+                denom = np.sqrt(x_ss_arr) * np.sqrt(y_ss)
+                good = (x_ss_arr > 0.0) & (y_ss > 0.0) & (denom > 0.0) & np.isfinite(denom)
+
+        corrs = np.full(len(active_indices), np.nan, dtype=np.float64)
+        np.divide(xy, denom, out=corrs, where=good)
+        corrs = np.clip(corrs, -1.0, 1.0)
+
+        details: list[Correlation] = []
+        for pos, row_idx in enumerate(active_indices):
+            corr = float(corrs[pos])
+            if not isfinite(corr):
+                continue
+            exist_sharpe = float(self._sharpes[row_idx])
+            improv, passed = _improvement_and_pass(new_sharpe, exist_sharpe, corr)
+            details.append(
+                Correlation(
+                    new_alpha_id="",
+                    exist_alpha_id=self._version_ids[row_idx],
+                    corr=corr,
+                    new_sharpe=new_sharpe,
+                    exist_sharpe=exist_sharpe,
+                    improvement=improv,
+                    passed=passed,
+                )
+            )
+
+        return CheckResult(details=details)
 
 
 def check_correlation(
@@ -101,11 +327,7 @@ def check_correlation(
         if corr is None:
             continue
 
-        if version.sharpe == 0:
-            improv = float('inf') if new_sharpe > 0 else 0.0
-        else:
-            improv = (new_sharpe - version.sharpe) / abs(version.sharpe) * 100
-        passed = corr < CORR_THRESHOLD or improv >= IMPROVEMENT_THRESHOLD
+        improv, passed = _improvement_and_pass(new_sharpe, version.sharpe, corr)
 
         results.append(
             Correlation(

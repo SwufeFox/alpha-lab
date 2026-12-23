@@ -66,7 +66,12 @@ MULTIPART_THRESHOLD = 8 * 1024 * 1024  # match boto3 TransferConfig default (8 M
 _PENDING_ETAG = b"mirror publication in progress"
 _PENDING_COPY = _PENDING_ETAG + b"\nS3-backed"
 _LOCK_NAME = ".mirror.lock"
+_VALIDATION_CACHE_NAME = ".validation_cache.json"
 _PUBLISH_LOCK_INIT = threading.Lock()
+
+
+def _is_validation_cache(name: str) -> bool:
+    return name == _VALIDATION_CACHE_NAME or (name.startswith(".validation_cache.") and name.endswith(".tmp"))
 MAX_LINK_SECONDS = 7 * 24 * 3600  # the longest a Signature Version 4 link may last
 
 
@@ -366,6 +371,7 @@ class LakeClient:
                         if not exact and not path.is_junction():
                             pending.append((path, ""))
                     elif (path != self.mirror_root / _LOCK_NAME and not path.name.endswith(".etag")
+                          and not _is_validation_cache(path.name)
                           and entry.is_file(follow_symlinks=False)):
                         hits.append(path)
                 except OSError as e:

@@ -21,8 +21,17 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
 def _rolling_frame(
     frame: pl.DataFrame, kernel: Callable, d: int, *args: int | float | bool, other: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    if d < 1:
+    if isinstance(d, bool):
         raise ValueError("rolling window must be positive")
+    if isinstance(d, (int, np.integer)):
+        d_int = int(d)
+    elif isinstance(d, (float, np.floating)) and np.isfinite(d) and float(d).is_integer():
+        d_int = int(d)
+    else:
+        raise ValueError("rolling window must be positive")
+    if d_int < 1:
+        raise ValueError("rolling window must be positive")
+    d = d_int
     date_col, *columns = frame.columns
     if not columns:
         return frame.select(date_col)
@@ -345,25 +354,83 @@ def ts_decay_linear(x: pl.DataFrame, d: int, dense: bool = False) -> pl.DataFram
     if not dense:
         return _rolling_frame(x, kernels.decay_columns, d)
 
+    if d < 1:
+        raise ValueError("rolling window must be positive")
+
     date_col, *cols = x.columns
+    if not cols:
+        return x.select(date_col)
+
     schema = x.schema
     floats = [name for name in cols if schema[name] in (pl.Float32, pl.Float64)]
-    computed = {}
+    non_floats = [name for name in cols if schema[name] not in (pl.Float32, pl.Float64)]
+
+    float_df: pl.DataFrame | None = None
     if floats:
-        values = _rolling_frame(x.select(date_col, *floats), kernels.dense_decay_columns, d)
-        valid = x.select(pl.col(floats).is_not_null().cast(pl.UInt32).rolling_sum(d) == d)
-        null = pl.Series([None])
-        for series, mask in zip(values.get_columns()[1:], valid.get_columns(), strict=True):
-            computed[series.name] = series.cast(schema[series.name]).zip_with(mask, null)
+        if x.height == 0 or d > x.height:
+            float_df = pl.DataFrame(
+                [pl.Series(c, [None] * x.height, dtype=schema[c]) for c in floats]
+            )
+        else:
+            float_input = x.select(floats)
+            values = np.ascontiguousarray(
+                float_input.to_numpy(order="fortran").astype(np.float64, copy=False).T
+            )
+            has_nulls = any(float_input[c].null_count() > 0 for c in floats)
+            if has_nulls:
+                null_mask = np.ascontiguousarray(
+                    float_input.select(pl.all().is_null()).to_numpy(order="fortran").T,
+                    dtype=np.bool_,
+                )
+            else:
+                null_mask = np.empty((0, 0), dtype=np.bool_)
+
+            result, valid = kernels.dense_decay_columns(values, null_mask, d)
+            float_df = pl.DataFrame(result.T, schema=floats, orient="row")
+            f32_cols = [c for c in floats if schema[c] == pl.Float32]
+
+            if has_nulls:
+                mask_prefix = "__valid_"
+                while any(c.startswith(mask_prefix) for c in floats):
+                    mask_prefix += "_"
+                mask_names = [f"{mask_prefix}{i}" for i in range(len(floats))]
+                valid_df = pl.DataFrame(valid.T, schema=mask_names, orient="row")
+                float_df = pl.concat([float_df, valid_df], how="horizontal").select(
+                    (
+                        pl.when(pl.col(m)).then(pl.col(c)).cast(pl.Float32)
+                        if schema[c] == pl.Float32
+                        else pl.when(pl.col(m)).then(pl.col(c))
+                    ).alias(c)
+                    for c, m in zip(floats, mask_names, strict=True)
+                )
+            else:
+                if d > 1:
+                    float_df = float_df.select(
+                        pl.when(pl.int_range(pl.len()) >= d - 1).then(pl.all())
+                    )
+                if f32_cols:
+                    float_df = float_df.with_columns(pl.col(f32_cols).cast(pl.Float32))
+
+    if not non_floats:
+        assert float_df is not None
+        return float_df.insert_column(0, x[date_col])
 
     def weighted_avg(s: pl.Series) -> float:
         # Keep integer and decimal arithmetic in the input type until the final division.
         return float(sum(w * v for w, v in enumerate(s, start=1)) / (d * (d + 1) // 2))
 
-    return x.select(pl.col(date_col), *(
-        pl.lit(computed[c]).alias(c) if c in computed else pl.col(c).rolling_map(weighted_avg, window_size=d)
-        for c in cols
-    ))
+    non_float_df = x.select(
+        pl.col(c).rolling_map(weighted_avg, window_size=d) for c in non_floats
+    )
+
+    col_map: dict[str, pl.Series] = {}
+    if float_df is not None:
+        for s in float_df.get_columns():
+            col_map[s.name] = s
+    for s in non_float_df.get_columns():
+        col_map[s.name] = s
+
+    return pl.DataFrame([x[date_col], *(col_map[c] for c in cols)])
 
 
 def ts_rank(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
@@ -434,6 +501,18 @@ def ts_regression(
         8 or "stderr_beta": std error of beta
         9 or "stderr_alpha": std error of alpha
     """
+    if isinstance(lag, bool):
+        raise ValueError("lag must be an integer")
+    if isinstance(lag, (int, np.integer)):
+        lag_int = int(lag)
+    elif isinstance(lag, (float, np.floating)) and np.isfinite(lag) and float(lag).is_integer():
+        lag_int = int(lag)
+    else:
+        raise ValueError("lag must be an integer")
+    if lag_int < 0:
+        raise ValueError("lag must be non-negative")
+    lag = min(lag_int, y.height)
+
     # Map string rettype to int
     rettype_map = {
         "resid": 0, "residual": 0,

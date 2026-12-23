@@ -306,3 +306,28 @@ class TestCIKResolver:
         assert result == {"AAPL": "0000320193"}
         debug_messages = [str(call) for call in logger.debug.call_args_list]
         assert any("pre-warm failed" in msg.lower() for msg in debug_messages)
+
+    def test_get_cik_with_real_security_master_indexed_lookup(self):
+        """CIKResolver resolves CIKs via SecurityMaster hash indexes without master_tb.filter."""
+        sm = SecurityMaster.__new__(SecurityMaster)
+        sm.logger = Mock()
+        sm.master_tb = pl.DataFrame({
+            "security_id": [101, 102, 103],
+            "symbol": ["AAPL", "FOREIGN", "MIDYEAR"],
+            "company": ["Apple Inc", "Foreign Co", "MidYear IPO"],
+            "cik": ["320193", None, "987654"],
+            "start_date": [dt.date(2020, 1, 1), dt.date(2020, 1, 1), dt.date(2024, 7, 1)],
+            "end_date": [dt.date(2024, 12, 31), dt.date(2024, 12, 31), dt.date(2024, 12, 31)],
+        })
+
+        resolver = CIKResolver(security_master=sm, logger=Mock())
+
+        # Direct hit
+        assert resolver.get_cik("AAPL", "2024-06-30", year=2024) == "0000320193"
+        # Null CIK returns None immediately
+        assert resolver.get_cik("FOREIGN", "2024-06-30", year=2024) is None
+        # Mid-year IPO resolves via fallback date (2024-12-31)
+        assert resolver.get_cik("MIDYEAR", "2024-01-15", year=2024) == "0000987654"
+        # Unknown symbol returns None
+        assert resolver.get_cik("UNKNOWN", "2024-06-30", year=2024) is None
+

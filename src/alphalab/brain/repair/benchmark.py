@@ -192,7 +192,8 @@ def run_benchmark(store: FeatureStore, conventions: Conventions, capabilities: R
         for (policy, aid), evaluation in held.items():
             settings = replace(evaluation.settings, startDate=OS_START, endDate=end)
             try:
-                os_result = simulate(evaluation.expression, settings, store, conventions, include_next_session=False)
+                os_result = simulate(evaluation.expression, settings, store, conventions, include_next_session=False,
+                                     keep_weights=False)
                 m = metrics(os_result, extended=False)
                 holdout = {"metrics": asdict(m), "survived": m.sharpe > 0 and m.turnover > 0}
             except _TRIAL_ERRORS as exc:

@@ -122,16 +122,26 @@ def is_ladder(
 
 def _weight_lines(result: SimResult, cfg: dict) -> list[CheckLine]:
     w, book = cfg["weight"], result.conventions.booksize
-    wt = result.weights.sort("date")
-    arr = np.nan_to_num(wt.drop("date").to_numpy().astype(float))
-    max_w = float(np.abs(arr).max()) / book if arr.size else 0.0
-    counts = (arr != 0).sum(axis=1)
+    if result.weights.width <= 1 and result.max_abs_weight is not None:
+        max_w = float(result.max_abs_weight) / book
+        dates = result.dates
+        counts = result.long_count.fill_null(0).to_numpy() + result.short_count.fill_null(0).to_numpy()
+        if len(dates) > 1 and any(dates[i] > dates[i + 1] for i in range(len(dates) - 1)):
+            order = sorted(range(len(dates)), key=dates.__getitem__)
+            dates = [dates[i] for i in order]
+            counts = counts[order]
+    else:
+        wt = result.weights.sort("date")
+        arr = np.nan_to_num(wt.drop("date").to_numpy().astype(float))
+        max_w = float(np.abs(arr).max()) / book if arr.size else 0.0
+        counts = (arr != 0).sum(axis=1)
+        dates = wt["date"].to_list()
     held = np.flatnonzero(counts > 0)
     if len(held) == 0:
         share = 0.0
     else:
         keep = slice(int(held[0]), None)  # zero weights before the first position are ignored
-        years = np.array([d.year for d in wt["date"].to_list()])[keep]
+        years = np.array([d.year for d in dates])[keep]
         ok = counts[keep] >= w["min_instruments"]
         share = min(float(ok[years == y].mean()) for y in np.unique(years))
     return [

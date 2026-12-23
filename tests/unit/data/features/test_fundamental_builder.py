@@ -219,3 +219,140 @@ class TestFundamentalEdgeCases:
         builder = FundamentalFeatureBuilder(str(tmp_path))
         result = builder.build_raw("assets", "assets", trading_days, ["BAD"])
         assert "BAD" not in result.columns
+
+
+class TestFundamentalBuilderBatch:
+    def test_batch_matches_single_across_edge_cases(self, tmp_path):
+        """Batch and single-field paths produce identical wide tables across all edge cases."""
+        from polars.testing import assert_frame_equal
+        from alphalab.data.features.builders.fundamental import FundamentalFeatureBuilder
+
+        base = tmp_path / "data" / "raw" / "fundamental"
+
+        # SEC_END: with `end` column, string dates, weekend filing, late comparative amendment,
+        # future `end`, null `end`, non-finite values, and extra unused columns.
+        (base / "SEC_END").mkdir(parents=True)
+        pl.DataFrame({
+            "as_of_date": [
+                "2024-02-03", "2024-02-03", "2024-02-07", "2024-02-08",
+                "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+            ],
+            "end": [
+                "2023-12-31", "2023-09-30", "2023-09-30", "2023-12-31",
+                None, "2024-12-31", "2024-02-07", "2024-02-08",
+            ],
+            "concept": [
+                "income", "income", "income", "income",
+                "assets", "assets", "assets", "assets",
+            ],
+            "value": [4.0, 2.0, 3.0, 5.0, 100.0, 999.0, float("nan"), float("inf")],
+            "accn": ["0001"] * 8,
+            "form": ["10-K"] * 8,
+            "frame": ["CY2023"] * 8,
+        }).write_parquet(base / "SEC_END" / "fundamental.parquet")
+
+        # SEC_NO_END: no `end` column, string `as_of_date`, duplicate filing dates, extra columns.
+        (base / "SEC_NO_END").mkdir(parents=True)
+        pl.DataFrame({
+            "as_of_date": ["2024-02-02", "2024-02-02", "2024-02-07", "2024-02-05"],
+            "concept": ["income", "income", "income", "sales"],
+            "value": [10.0, 11.0, 12.0, 50.0],
+            "accn": ["0002"] * 4,
+            "form": ["10-Q"] * 4,
+        }).write_parquet(base / "SEC_NO_END" / "fundamental.parquet")
+
+        # SEC_CORRUPT: corrupted parquet file.
+        (base / "SEC_CORRUPT").mkdir(parents=True)
+        (base / "SEC_CORRUPT" / "fundamental.parquet").write_text("not a parquet file")
+
+        # SEC_MISSING: intentionally no file on disk.
+        sids = ["SEC_NO_END", "SEC_END", "SEC_MISSING", "SEC_CORRUPT"]
+        sessions = [date(2024, 2, day) for day in (2, 5, 7, 8)]
+        field_concepts = [
+            ("income", "income"),
+            ("assets", "assets"),
+            ("sales", "sales"),
+            ("revenue", "sales"),  # shared concept alias
+            ("nonexistent", "nonexistent_concept"),
+        ]
+
+        builder = FundamentalFeatureBuilder(str(tmp_path))
+        batch_results = builder.build_raw_batch(field_concepts, sessions, sids)
+
+        assert set(batch_results.keys()) == {f for f, _ in field_concepts}
+        for field_name, concept in field_concepts:
+            single = builder.build_raw(field_name, concept, sessions, sids)
+            assert_frame_equal(batch_results[field_name], single)
+
+        # Spot-check weekend filing + late comparative amendment and future/non-finite filtering.
+        assert batch_results["income"]["SEC_END"].to_list() == [None, 4.0, 4.0, 5.0]
+        assert batch_results["assets"]["SEC_END"].to_list() == [None, 100.0, 100.0, 100.0]
+        assert batch_results["income"]["SEC_NO_END"].to_list() == [11.0, 11.0, 12.0, 12.0]
+        assert "SEC_MISSING" not in batch_results["income"].columns
+        assert "SEC_CORRUPT" not in batch_results["income"].columns
+
+    def test_column_projection_limits_read_columns(self, tmp_path, monkeypatch):
+        """Both build_raw and build_raw_batch read only required columns from Parquet."""
+        from alphalab.data.features.builders.fundamental import FundamentalFeatureBuilder
+
+        base = tmp_path / "data" / "raw" / "fundamental"
+        (base / "WITH_END").mkdir(parents=True)
+        pl.DataFrame({
+            "as_of_date": [date(2024, 1, 5)],
+            "end": [date(2023, 12, 31)],
+            "concept": ["assets"],
+            "value": [10.0],
+            "accn": ["0001"],
+            "form": ["10-K"],
+            "frame": ["CY2023"],
+            "unit": ["USD"],
+        }).write_parquet(base / "WITH_END" / "fundamental.parquet")
+
+        (base / "NO_END").mkdir(parents=True)
+        pl.DataFrame({
+            "as_of_date": [date(2024, 1, 5)],
+            "concept": ["assets"],
+            "value": [20.0],
+            "accn": ["0002"],
+            "form": ["10-K"],
+        }).write_parquet(base / "NO_END" / "fundamental.parquet")
+
+        recorded_columns: list[tuple[str, list[str] | None]] = []
+        orig_read_parquet = pl.read_parquet
+
+        def spy_read_parquet(source, *args, **kwargs):
+            recorded_columns.append((str(source), kwargs.get("columns")))
+            return orig_read_parquet(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", spy_read_parquet)
+
+        builder = FundamentalFeatureBuilder(str(tmp_path))
+        sessions = [date(2024, 1, 5)]
+
+        builder.build_raw_batch(
+            [("assets", "assets"), ("income", "income")], sessions, ["WITH_END", "NO_END"]
+        )
+        assert len(recorded_columns) == 2
+        cols_by_sid = {
+            ("WITH_END" if "WITH_END" in src else "NO_END"): cols
+            for src, cols in recorded_columns
+        }
+        assert cols_by_sid["WITH_END"] == ["as_of_date", "concept", "value", "end"]
+        assert cols_by_sid["NO_END"] == ["as_of_date", "concept", "value"]
+
+        recorded_columns.clear()
+        builder.build_raw("assets", "assets", sessions, ["WITH_END"])
+        assert len(recorded_columns) == 1
+        assert recorded_columns[0][1] == ["as_of_date", "concept", "value", "end"]
+
+    def test_empty_requests_reads_nothing(self, raw_data_dir, trading_days, security_ids, monkeypatch):
+        """Empty field_concepts list returns empty dict without reading Parquet files."""
+        from alphalab.data.features.builders.fundamental import FundamentalFeatureBuilder
+
+        def fail_read(*args, **kwargs):
+            raise AssertionError("pl.read_parquet should not be called")
+
+        monkeypatch.setattr(pl, "read_parquet", fail_read)
+        builder = FundamentalFeatureBuilder(str(raw_data_dir))
+        assert builder.build_raw_batch([], trading_days, security_ids) == {}
+

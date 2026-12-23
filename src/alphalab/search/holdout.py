@@ -246,7 +246,7 @@ def run_holdout(candidate: Candidate, snapshot: SearchSnapshot) -> tuple[HeldOut
     if missing := snapshot.missing(candidate.expression, "holdout"):
         return not_run("no held-out run: the holdout lacks " + "; ".join(f"{f} ({why})" for f, why in missing.items()))
     s = replace(candidate.settings, startDate=w.start.isoformat(), endDate=w.bound.isoformat())
-    result = snapshot.simulate(candidate.expression, s)
+    result = snapshot.simulate(candidate.expression, s, keep_weights=False)
     _inside(result, s, w)
     if not result.pnl.height:
         return not_run("no held-out session to score")
@@ -307,7 +307,7 @@ def _reproduces(got: Metrics, frozen: Metrics) -> bool:
 def _measure(state: RunState, entry: Shortlisted, snapshot: SearchSnapshot, pool: Pool, against: frozenset[str],
              holdout_key: str) -> HoldoutResult:
     c, screen = entry.candidate, entry.screen
-    sel = snapshot.simulate(c.expression, c.settings)
+    sel = snapshot.simulate(c.expression, c.settings, keep_weights=False)
     if not _reproduces(metrics(sel, extended=False), screen.metrics):
         raise ValueError(f"rank {entry.rank} ({c.hypothesis_id}/{c.attempt}/{c.variant}): its selection-window rerun "
                          f"does not reproduce the frozen in-sample metrics; nothing was recorded")

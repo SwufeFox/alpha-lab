@@ -37,7 +37,9 @@ def test_repair_benchmark_freezes_selection_and_uses_equal_caps(tmp_path, monkey
                               conventions, accepted=True)
     phases = []
 
-    def simulate(expr, settings, store, conv, *, universe_override=None, include_next_session=True):
+    def simulate(expr, settings, store, conv, *, universe_override=None, include_next_session=True,
+                 keep_weights=True):
+        assert keep_weights is False
         in_sample = settings.endDate == "2023-12-31"
         phases.append(in_sample)
         days = dates if in_sample else holdout
