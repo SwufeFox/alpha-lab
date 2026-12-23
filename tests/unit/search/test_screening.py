@@ -1010,3 +1010,25 @@ def test_screen_skips_weights_and_preserves_check_report(snap, monkeypatch):
     assert fast.checks_passed == wide.checks_passed
     assert fast.status == wide.status
 
+
+def test_accepts_signal_cache_checks_outer_wrapper_signature(snap):
+    from alphalab.search.run import _Simulating
+    from alphalab.search.screening import _accepts_signal_cache
+
+    class StrictWrapper:
+        def __init__(self, inner):
+            self._snapshot = inner
+
+        def simulate(self, expr, settings=None, *, universe_override=None, keep_weights=True):
+            return self._snapshot.simulate(expr, settings, universe_override=universe_override, keep_weights=keep_weights)
+
+    class LegacyFake:
+        def simulate(self, expr, settings=None, *, universe_override=None, keep_weights=True):
+            return None
+
+    assert _accepts_signal_cache(snap) is True
+    assert _accepts_signal_cache(_Simulating(snap)) is True
+    assert _accepts_signal_cache(_Simulating(LegacyFake())) is False
+    assert _accepts_signal_cache(StrictWrapper(snap)) is False
+
+

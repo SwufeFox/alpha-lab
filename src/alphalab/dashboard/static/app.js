@@ -193,8 +193,9 @@ async function request(url, method = "GET", data, signal) {
 
 function canFocus(element) {
   if (!(element instanceof HTMLElement) || !element.isConnected) return false;
-  if (element.hidden || element.closest("[hidden]")) return false;
+  if (element.hidden || element.closest("[hidden]") || element.closest("[inert]")) return false;
   if (element.matches(":disabled")) return false;
+  if (element.tabIndex < 0 && !element.hasAttribute("tabindex")) return false;
   if (element.getClientRects().length === 0) return false;
   const style = getComputedStyle(element);
   return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse";
@@ -328,7 +329,7 @@ function initialize() {
     const errors = responses.filter(result => result.status === "rejected").map(result => result.reason.message);
     if (errors.length) throw new Error(errors.join("\n"));
     return "Ready";
-  }, [ui.expression, ui.main]);
+  }, [ui.expression]);
 }
 
 function resetDraft() {
@@ -344,15 +345,19 @@ function resetDraft() {
 async function loadSavedCorrelations(alpha, latest) {
   cancelCorrelationRequest();
   const requestId = correlationRequestId;
+  const alphaId = alpha.id;
+  const versionId = latest.id;
   const controller = new AbortController();
   correlationAbortController = controller;
   correlationLoading = true;
   setCorrelationBusy(true);
-  if (!evaluatedRun) renderSavedCorrelations();
-  setLiveStatus(ui["correlation-status"], CORRELATION_LOADING_MESSAGE, true);
+  if (!evaluatedRun) {
+    renderSavedCorrelations();
+    setLiveStatus(ui["correlation-status"], CORRELATION_LOADING_MESSAGE, true);
+  }
   try {
     const rows = await request(`${alphaURL(alpha)}/correlations`, "GET", undefined, controller.signal);
-    if (requestId !== correlationRequestId || activeAlpha !== alpha || versions[0] !== latest) return;
+    if (requestId !== correlationRequestId || activeAlpha?.id !== alphaId || versions[0]?.id !== versionId) return;
     correlationLoading = false;
     setCorrelationBusy(false);
     savedCheck = rows;
@@ -361,7 +366,7 @@ async function loadSavedCorrelations(alpha, latest) {
       setLiveStatus(ui["correlation-status"], correlationSummary(rows), true);
     }
   } catch (error) {
-    if (error?.name === "AbortError" || requestId !== correlationRequestId || activeAlpha !== alpha || versions[0] !== latest) {
+    if (error?.name === "AbortError" || requestId !== correlationRequestId || activeAlpha?.id !== alphaId || versions[0]?.id !== versionId) {
       return;
     }
     correlationLoading = false;
@@ -371,6 +376,14 @@ async function loadSavedCorrelations(alpha, latest) {
     showError(error.message);
   } finally {
     if (correlationAbortController === controller) correlationAbortController = null;
+    if (requestId === correlationRequestId && correlationLoading) {
+      correlationLoading = false;
+      setCorrelationBusy(false);
+      if (!evaluatedRun) {
+        setLiveStatus(ui["correlation-status"], "", false);
+        renderSavedCorrelations();
+      }
+    }
   }
 }
 

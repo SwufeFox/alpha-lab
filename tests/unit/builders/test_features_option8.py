@@ -658,3 +658,35 @@ def test_build_features_option8_hv_aligns_missing_dates_and_masks_optionable(tmp
     assert pk_out["10"][14:].null_count() == 0
 
 
+def test_optionable_ignores_null_seen_rows_and_preserves_carry_forward():
+    dates = [D(2022, 1, 1) + dt.timedelta(days=i) for i in range(45)]
+    clean_seen = pl.DataFrame({"sec_id": [10], "date": [D(2022, 1, 5)]})
+    dirty_seen = pl.DataFrame({
+        "sec_id": [10, None, 20],
+        "date": [D(2022, 1, 5), D(2022, 1, 10), None],
+    })
+    got = optionable(dates, [10, 20], dirty_seen)
+    want = optionable(dates, [10, 20], clean_seen)
+    np.testing.assert_array_equal(got, want)
+    # Security 10 must carry forward after last valid seen date (2022-01-05) instead of turning off via NaT
+    assert got[4:, 0].all()
+
+
+def test_date_index_map_rejects_unsorted_or_duplicate_and_extract_chunk_checks_height():
+    dates = [D(2022, 1, 3), D(2022, 1, 4), D(2022, 1, 5)]
+    d64 = np.array(dates, dtype="datetime64[D]")
+
+    unsorted = pl.DataFrame({"date": [D(2022, 1, 5), D(2022, 1, 3)], "1": [1.0, 2.0]})
+    with pytest.raises(ValueError, match="strictly ascending"):
+        _date_index_map(d64, unsorted)
+
+    duplicate = pl.DataFrame({"date": [D(2022, 1, 3), D(2022, 1, 3)], "1": [1.0, 2.0]})
+    with pytest.raises(ValueError, match="strictly ascending"):
+        _date_index_map(d64, duplicate)
+
+    short = pl.DataFrame({"date": dates[:2], "1": [1.0, 2.0]})
+    with pytest.raises(ValueError, match="frame height"):
+        _extract_chunk(short, ["1"], set(short.columns), None, len(dates))
+
+
+

@@ -27,3 +27,16 @@ jobs:
 
       - name: Run unit tests
         run: uv run --locked pytest tests/unit
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: pages/package-lock.json
+
+      - name: Install pages dependencies
+        run: npm --prefix pages ci
+
+      - name: Run pages accessibility tests
+        run: npm --prefix pages test

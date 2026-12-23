@@ -1,6 +1,7 @@
 """Alpha repository for database operations."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
@@ -9,6 +10,15 @@ from pathlib import Path
 
 from alphalab.brain.journal.db import connect_db, init_db
 from alphalab.brain.journal.models import Alpha, Correlation, SubmittedPnl, Version
+
+SubmittedFingerprint = tuple[tuple[str, str, float | None, str | None, int | None], ...]
+
+
+def _pnl_digest(raw: object) -> str | None:
+    if raw is None:
+        return None
+    data = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8")
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
 class AlphaRepository:
@@ -24,6 +34,7 @@ class AlphaRepository:
         """
         self._conn = init_db(db_path) if initialize else connect_db(db_path)
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function("pnl_digest", 1, _pnl_digest, deterministic=True)
 
     def close(self):
         """Close database connection."""
@@ -230,8 +241,8 @@ class AlphaRepository:
 
     def get_submitted_fingerprint(
         self,
-    ) -> tuple[tuple[str, str, float | None, str | None, int | None], ...]:
-        """Get lightweight metadata fingerprint of submitted versions without reading pnl_data."""
+    ) -> SubmittedFingerprint:
+        """Get content-hashed fingerprint of submitted versions without JSON-deserializing pnl_data."""
         len_expr = (
             "octet_length(v.pnl_data)"
             if sqlite3.sqlite_version_info >= (3, 43, 0)
@@ -239,7 +250,7 @@ class AlphaRepository:
         )
         rows = self._conn.execute(
             f"""
-            SELECT v.id, v.alpha_id, v.sharpe, a.updated_at, {len_expr}
+            SELECT v.id, v.alpha_id, v.sharpe, pnl_digest(v.pnl_data), {len_expr}
             FROM versions v
             JOIN alphas a ON v.alpha_id = a.id
             WHERE a.status = 'submitted'
@@ -249,6 +260,23 @@ class AlphaRepository:
         ).fetchall()
 
         return tuple((row[0], row[1], row[2], row[3], row[4]) for row in rows)
+
+    def get_submitted_snapshot(
+        self,
+        cached_fingerprint: SubmittedFingerprint | None = None,
+    ) -> tuple[SubmittedFingerprint, list[SubmittedPnl] | None]:
+        """Read fingerprint and (on mismatch) submitted PnL from a single consistent SQLite snapshot."""
+        started = not self._conn.in_transaction
+        if started:
+            self._conn.execute("BEGIN DEFERRED")
+        try:
+            fingerprint = self.get_submitted_fingerprint()
+            if cached_fingerprint is not None and fingerprint == cached_fingerprint:
+                return fingerprint, None
+            return fingerprint, self.get_submitted_pnl()
+        finally:
+            if started and self._conn.in_transaction:
+                self._conn.rollback()
 
     def record_submission(self, version: Version, correlations: list[Correlation]) -> None:
         """Store the evaluated version, correlation checks and submission status in a write transaction."""

@@ -122,15 +122,21 @@ def test_list_versions_without_pnl_skips_json_loads(repo, monkeypatch):
         universe="TOP3000", start_date="2024-01-02", end_date="2024-01-05",
     ))
 
+    from types import SimpleNamespace
+
     loads_calls = 0
-    orig_loads = repo_module.json.loads
+    orig_json = repo_module.json
 
     def tracking_loads(raw, *args, **kwargs):
         nonlocal loads_calls
         loads_calls += 1
-        return orig_loads(raw, *args, **kwargs)
+        return orig_json.loads(raw, *args, **kwargs)
 
-    monkeypatch.setattr(repo_module.json, "loads", tracking_loads)
+    monkeypatch.setattr(
+        repo_module,
+        "json",
+        SimpleNamespace(loads=tracking_loads, dumps=orig_json.dumps),
+    )
 
     versions = repo.list_versions("a", include_pnl=False)
     assert loads_calls == 0
@@ -162,6 +168,7 @@ def test_get_submitted_pnl_returns_lightweight_submitted_records(repo):
 
 def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, monkeypatch):
     """get_submitted_fingerprint avoids parsing pnl_data JSON and changes on mutations."""
+    from types import SimpleNamespace
     import alphalab.brain.journal.repository as repo_module
     from alphalab.brain.journal.models import Alpha, Version
 
@@ -172,14 +179,18 @@ def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, mo
     ))
 
     loads_calls = 0
-    orig_loads = repo_module.json.loads
+    orig_json = repo_module.json
 
     def tracking_loads(raw, *args, **kwargs):
         nonlocal loads_calls
         loads_calls += 1
-        return orig_loads(raw, *args, **kwargs)
+        return orig_json.loads(raw, *args, **kwargs)
 
-    monkeypatch.setattr(repo_module.json, "loads", tracking_loads)
+    monkeypatch.setattr(
+        repo_module,
+        "json",
+        SimpleNamespace(loads=tracking_loads, dumps=orig_json.dumps),
+    )
 
     fp1 = repo.get_submitted_fingerprint()
     assert loads_calls == 0
@@ -214,5 +225,24 @@ def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, mo
     fp4 = repo.get_submitted_fingerprint()
     assert loads_calls == 0
     assert fp4 != fp1
+
+    # Same-second equal-length pnl_data edit still changes the content digest
+    repo._conn.execute(
+        "UPDATE versions SET pnl_data = ? WHERE id = ?",
+        (json.dumps([{"date": "2024-01-02", "ret": 0.09}, {"date": "2024-01-03", "ret": 0.02}]), "a-v1"),
+    )
+    repo._conn.commit()
+    fp5 = repo.get_submitted_fingerprint()
+    assert loads_calls == 0
+    assert fp5[0][4] == fp4[0][4]
+    assert fp5 != fp4
+
+    # Updating alpha metadata (name/tags) does not spuriously invalidate the PnL fingerprint
+    repo.update_metadata("a", {"name": "Renamed A", "tags": ["momentum"]})
+    before_fp6 = loads_calls
+    fp6 = repo.get_submitted_fingerprint()
+    assert loads_calls == before_fp6
+    assert fp6 == fp5
+
 
 

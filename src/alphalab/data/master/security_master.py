@@ -40,11 +40,13 @@ def _normalize_ticker(ticker: str) -> str:
 
 
 def _parse_date(day: str) -> dt.date:
-    """Parse YYYY-MM-DD date string using fast C fromisoformat with strptime fallback."""
-    try:
-        return dt.date.fromisoformat(day)
-    except ValueError:
-        return dt.datetime.strptime(day, '%Y-%m-%d').date()
+    """Parse strict YYYY-MM-DD date string using fast C fromisoformat with strptime fallback."""
+    if len(day) == 10 and day[4] == '-' and day[7] == '-':
+        try:
+            return dt.date.fromisoformat(day)
+        except ValueError:
+            pass
+    return dt.datetime.strptime(day, '%Y-%m-%d').date()
 
 
 # Fallback locks for lazy lock initialization on SecurityMaster.__new__ instances
@@ -377,20 +379,38 @@ class SecurityMaster:
             self.logger.debug(f"Loaded {len(df)} tickers from SEC (with exchange)")
             return df
 
-    def _lookup_sec_cik(self, crsp_symbol: str) -> Optional[str]:
-        """Look up a CIK by normalized CRSP ticker from the cached SEC exchange mapping."""
+    def lookup_sec_cik(self, crsp_symbol: str) -> Optional[str]:
+        """Look up a CIK by normalized CRSP ticker from the cached SEC exchange mapping (thread-safe)."""
         sec_df = self._fetch_sec_exchange_mapping()
         cache = getattr(self, "_sec_ticker_to_cik_cache", None)
         if cache is not None and cache[0] is sec_df:
             return cache[1].get(crsp_symbol)
 
-        ticker_to_cik: Dict[str, str] = {}
-        if not sec_df.is_empty():
-            for ticker, cik in zip(sec_df["ticker"].to_list(), sec_df["cik"].to_list()):
-                if ticker is not None and ticker not in ticker_to_cik:
-                    ticker_to_cik[ticker] = cik
-        self._sec_ticker_to_cik_cache = (sec_df, ticker_to_cik)
-        return ticker_to_cik.get(crsp_symbol)
+        lock = getattr(self, "_sec_exchange_lock", None)
+        if lock is None:
+            with _SEC_EXCHANGE_INIT_LOCK:
+                lock = getattr(self, "_sec_exchange_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._sec_exchange_lock = lock
+
+        with lock:
+            # Re-read under lock so a stale mapping cannot overwrite a newer refresh.
+            sec_df = self._sec_exchange_mapping if self._sec_exchange_mapping is not None else sec_df
+            cache = getattr(self, "_sec_ticker_to_cik_cache", None)
+            if cache is not None and cache[0] is sec_df:
+                return cache[1].get(crsp_symbol)
+
+            ticker_to_cik: Dict[str, str] = {}
+            if not sec_df.is_empty():
+                for ticker, cik in zip(sec_df["ticker"].to_list(), sec_df["cik"].to_list()):
+                    if ticker is not None and ticker not in ticker_to_cik:
+                        ticker_to_cik[ticker] = cik
+            self._sec_ticker_to_cik_cache = (sec_df, ticker_to_cik)
+            return ticker_to_cik.get(crsp_symbol)
+
+    def _lookup_sec_cik(self, crsp_symbol: str) -> Optional[str]:
+        return self.lookup_sec_cik(crsp_symbol)
 
     def _fetch_yfinance_metadata(self, tickers: List[str]) -> Dict[str, Dict[str, str]]:
         """
@@ -570,7 +590,7 @@ class SecurityMaster:
             self._index_cache = cache
             return cache
 
-    def _lookup_sid_info(self, sid: int, day: str, info: str) -> Tuple[bool, object]:
+    def lookup_sid_info(self, sid: int, day: str, info: str) -> Tuple[bool, object]:
         """Look up a single field for a security_id on a given date using the hash index.
 
         Returns (True, value) if a matching row exists (value may be None), or
@@ -587,6 +607,10 @@ class SecurityMaster:
                 if sd is not None and ed is not None and sd <= date_obj <= ed:
                     return True, df.item(row_idx, info)
         return False, None
+
+    def _lookup_sid_info(self, sid: int, day: str, info: str) -> Tuple[bool, object]:
+        """Backward-compatible alias for :meth:`lookup_sid_info`."""
+        return self.lookup_sid_info(sid, day, info)
 
     def auto_resolve(self, symbol: str, day: str) -> int:
         """
@@ -638,10 +662,14 @@ class SecurityMaster:
         else:
             # Multiple candidates -- pick the one whose symbol usage is closest to query date
             def distance_to_date(sec: dict) -> int:
-                if date_check < sec['symbol_start']:
-                    return (sec['symbol_start'] - date_check).days
-                if date_check > sec['symbol_end']:
-                    return (date_check - sec['symbol_end']).days
+                sym_start = sec['symbol_start']
+                sym_end = sec['symbol_end']
+                if sym_start is not None and date_check < sym_start:
+                    return (sym_start - date_check).days
+                if sym_end is not None and date_check > sym_end:
+                    return (date_check - sym_end).days
+                if sym_start is None and sym_end is None:
+                    return (dt.date.max - dt.date.min).days
                 return 0
 
             best_match = min(active_securities, key=distance_to_date)
@@ -684,7 +712,7 @@ class SecurityMaster:
             return self.auto_resolve(symbol, day)
         raise ValueError(f"Symbol {symbol} not found in day {day}")
 
-    def get_symbol_history(self, sid: int) -> List[Tuple[str, str, str]]:
+    def get_symbol_history(self, sid: int) -> List[Tuple[Optional[str], Optional[str], Optional[str]]]:
         """
         Return all (symbol, start_iso, end_iso) tuples for a given security_id.
 
@@ -708,13 +736,17 @@ class SecurityMaster:
                 bounds[sym] = (cur_min, cur_max)
 
         return [
-            (sym, start.isoformat(), end.isoformat())  # type: ignore[misc, union-attr]
+            (
+                sym,
+                start.isoformat() if start is not None else None,
+                end.isoformat() if end is not None else None,
+            )
             for sym, (start, end) in bounds.items()
         ]
 
     def sid_to_info(self, sid: int, day: str, info: str) -> object:
         """Look up a single field for a security_id on a given date."""
-        found, value = self._lookup_sid_info(sid, day, info)
+        found, value = self.lookup_sid_info(sid, day, info)
         if not found:
             raise ValueError(f"No record found for security_id={sid} on {day}")
         return value

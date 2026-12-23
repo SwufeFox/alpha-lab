@@ -39,22 +39,31 @@ from alphalab.sim.settings import Conventions
 
 
 class SubmittedCorrelationCache:
-    """Thread-safe cache for SubmittedCorrelationIndex validated by a lightweight SQLite fingerprint."""
+    """Thread-safe cache for SubmittedCorrelationIndex validated by a consistent SQLite snapshot."""
 
     def __init__(self) -> None:
         self._lock = Lock()
         self._fingerprint: tuple[tuple[str, str, float | None, str | None, int | None], ...] | None = None
         self._index: SubmittedCorrelationIndex | None = None
+        self._gen = 0
 
     def get(self, repo: AlphaRepository) -> SubmittedCorrelationIndex:
         with self._lock:
-            fingerprint = repo.get_submitted_fingerprint()
-            if self._index is not None and self._fingerprint == fingerprint:
-                return self._index
-            index = SubmittedCorrelationIndex.from_versions(repo.get_submitted_pnl())
-            self._fingerprint = fingerprint
-            self._index = index
-            return index
+            cached_fp = self._fingerprint
+            cached_index = self._index
+            start_gen = self._gen
+        fingerprint, pnls = repo.get_submitted_snapshot(
+            cached_fp if cached_index is not None else None
+        )
+        if pnls is None and cached_index is not None:
+            return cached_index
+        index = SubmittedCorrelationIndex.from_versions(pnls or [])
+        with self._lock:
+            if self._gen == start_gen:
+                self._fingerprint = fingerprint
+                self._index = index
+                self._gen += 1
+        return index
 
 
 def _correlations_for_series(

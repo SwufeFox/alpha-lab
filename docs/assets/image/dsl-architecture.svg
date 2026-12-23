@@ -22,6 +22,9 @@
     </marker>
   </defs>
 
+  <!-- Canvas background for dark-mode viewers (e.g. GitHub README) -->
+  <rect x="0" y="0" width="900" height="600" fill="#ffffff"/>
+
   <!-- Title -->
   <text x="450" y="25" text-anchor="middle" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#333">AlphaLab API Architecture</text>
 

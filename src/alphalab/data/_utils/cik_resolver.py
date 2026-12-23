@@ -11,6 +11,10 @@ from typing import Optional, Dict, List, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import polars as pl
 
+def _is_security_master(obj: object) -> bool:
+    from alphalab.data.master.security_master import SecurityMaster
+    return isinstance(obj, SecurityMaster)
+
 
 class CIKResolver:
     """
@@ -52,14 +56,15 @@ class CIKResolver:
         :return: CIK string (zero-padded to 10 digits) or None if not found
         """
         # Convert SEC format to CRSP format (BRK-B -> BRKB)
-        crsp_symbol = symbol.replace('.', '').replace('-', '')
+        crsp_symbol = symbol.replace('.', '').replace('-', '').upper()
         date_year = int(date[:4])
+        is_master = _is_security_master(self.security_master)
 
         # For 2025+, prefer SEC official mapping (current snapshot)
         if (year is not None and year >= 2025) or date_year >= 2025:
             try:
-                if callable(getattr(type(self.security_master), "_lookup_sec_cik", None)):
-                    sec_cik = self.security_master._lookup_sec_cik(crsp_symbol)
+                if is_master:
+                    sec_cik = self.security_master.lookup_sec_cik(crsp_symbol)
                     if sec_cik is not None:
                         return sec_cik
                 else:
@@ -96,8 +101,8 @@ class CIKResolver:
                     continue
 
                 # Query master table for CIK at this date
-                if callable(getattr(type(self.security_master), "_lookup_sid_info", None)):
-                    found, cik_value = self.security_master._lookup_sid_info(
+                if is_master:
+                    found, cik_value = self.security_master.lookup_sid_info(
                         security_id, try_date, "cik"
                     )
                     if not found:

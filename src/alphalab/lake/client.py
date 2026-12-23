@@ -66,13 +66,21 @@ MULTIPART_THRESHOLD = 8 * 1024 * 1024  # match boto3 TransferConfig default (8 M
 _PENDING_ETAG = b"mirror publication in progress"
 _PENDING_COPY = _PENDING_ETAG + b"\nS3-backed"
 _LOCK_NAME = ".mirror.lock"
-_VALIDATION_CACHE_NAME = ".validation_cache.json"
+VALIDATION_CACHE_NAME = ".validation_cache.json"
+VALIDATION_CACHE_LOCK_NAME = ".validation_cache.lock"
+_VALIDATION_CACHE_NAME = VALIDATION_CACHE_NAME
 _PUBLISH_LOCK_INIT = threading.Lock()
-
-
-def _is_validation_cache(name: str) -> bool:
-    return name == _VALIDATION_CACHE_NAME or (name.startswith(".validation_cache.") and name.endswith(".tmp"))
 MAX_LINK_SECONDS = 7 * 24 * 3600  # the longest a Signature Version 4 link may last
+
+
+def is_validation_cache_file(name: str) -> bool:
+    return (
+        name in (VALIDATION_CACHE_NAME, VALIDATION_CACHE_LOCK_NAME)
+        or (name.startswith(".validation_cache.") and name.endswith(".tmp"))
+    )
+
+
+_is_validation_cache = is_validation_cache_file
 
 
 def _sidecar(path: Path) -> Path:

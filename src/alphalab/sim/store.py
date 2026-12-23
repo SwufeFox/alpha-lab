@@ -36,8 +36,16 @@ from weakref import WeakSet
 
 import numpy as np
 import polars as pl
+from filelock import FileLock
 
-from alphalab.lake.client import InputChanged, LakeMirrorIncomplete, mirror_version
+from alphalab.lake.client import (
+    VALIDATION_CACHE_LOCK_NAME,
+    VALIDATION_CACHE_NAME,
+    InputChanged,
+    LakeMirrorIncomplete,
+    mirror_version,
+)
+from alphalab.utils.private import refuse_inside_git
 
 # back-adjusted classes: per-share amounts (÷ adjfactor_t × adjfactor_anchor) and share counts
 # (× _cumfacshr_t / _cumfacshr_anchor); every other field (cap, returns, groups, factors) is never adjusted
@@ -51,7 +59,7 @@ _DERIVED_CACHE = 12
 _FRAME_CACHE_BYTES = 512 * 2**20
 _MASK_CACHE_BYTES = 64 * 2**20
 _PREPARED_INPUT_BYTES = 256 * 2**20
-_VALIDATION_CACHE_NAME = ".validation_cache.json"
+_VALIDATION_CACHE_NAME = VALIDATION_CACHE_NAME
 _VALIDATION_SCHEMA_VERSION = 1
 
 log = logging.getLogger(__name__)
@@ -211,12 +219,17 @@ def _validate_matrix_schema(schema: dict[str, pl.DataType]) -> None:
     cols = list(schema.keys())
     if not cols or cols[0] != "date":
         raise ValueError("missing leading 'date' column")
+    if schema["date"] != pl.Date:
+        raise ValueError(f"'date' column has non-Date dtype ({schema['date']})")
     nested = [c for c, t in schema.items() if c != "date" and isinstance(t, (pl.List, pl.Array))]
     if nested:
         raise ValueError(f"{len(nested)} list column(s), e.g. {nested[0]!r}: a VECTOR file, not a matrix")
     if len(cols) > 1:
         np.array(cols[1:], dtype=np.int64)
-        non_numeric = [c for c in cols[1:] if not schema[c].is_numeric()]
+        non_numeric = [
+            c for c in cols[1:]
+            if not (schema[c].is_numeric() or schema[c] in (pl.Boolean, pl.Null))
+        ]
         if non_numeric:
             c0 = non_numeric[0]
             raise ValueError(f"{len(non_numeric)} non-numeric column(s), e.g. {c0!r} ({schema[c0]})")
@@ -936,29 +949,32 @@ class FeatureStore:
         if not updates:
             return
         cache_path = self._validation_cache_path()
+        lock_path = self.root / VALIDATION_CACHE_LOCK_NAME
+        refuse_inside_git([cache_path, lock_path], "the validation cache")
         part: Path | None = None
         try:
-            entries = self._load_validation_cache()
-            entries.update(updates)
-            payload = {
-                "version": _VALIDATION_SCHEMA_VERSION,
-                "entries": {
-                    rel: {"fingerprint": fp, "version": _VALIDATION_SCHEMA_VERSION}
-                    for rel, fp in sorted(entries.items())
-                },
-            }
-            data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             self.root.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(
-                dir=self.root,
-                prefix=".validation_cache.",
-                suffix=".tmp",
-                delete=False,
-            ) as out:
-                part = Path(out.name)
-                out.write(data)
-            os.replace(part, cache_path)
-            part = None
+            with FileLock(str(lock_path)):
+                entries = self._load_validation_cache()
+                entries.update(updates)
+                payload = {
+                    "version": _VALIDATION_SCHEMA_VERSION,
+                    "entries": {
+                        rel: {"fingerprint": fp, "version": _VALIDATION_SCHEMA_VERSION}
+                        for rel, fp in sorted(entries.items())
+                    },
+                }
+                data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                with NamedTemporaryFile(
+                    dir=self.root,
+                    prefix=".validation_cache.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as out:
+                    part = Path(out.name)
+                    out.write(data)
+                os.replace(part, cache_path)
+                part = None
         except OSError as exc:
             log.debug("could not write validation cache %s: %s", cache_path, exc)
         finally:
@@ -985,6 +1001,7 @@ class FeatureStore:
                 if not path.exists():
                     continue
                 rel = f"features/{field}/{name}"
+                pinned = rel in self._sources.pins
                 fp = self._sources.pins.get(rel)
                 if fp is None:
                     try:
@@ -998,6 +1015,12 @@ class FeatureStore:
                     continue
                 _read(rel, lambda: _validate_matrix_schema(schema))
                 self._read_parquet(path, columns=["date"])
+                if not pinned:
+                    try:
+                        if _fingerprint(path) != fp:
+                            continue
+                    except FileNotFoundError:
+                        continue
                 cache[rel] = fp
                 updates[rel] = fp
         finally:

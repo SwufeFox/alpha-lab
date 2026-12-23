@@ -122,7 +122,9 @@ def is_ladder(
 
 def _weight_lines(result: SimResult, cfg: dict) -> list[CheckLine]:
     w, book = cfg["weight"], result.conventions.booksize
-    if result.weights.width <= 1 and result.max_abs_weight is not None:
+    if result.weights.width <= 1:
+        if result.max_abs_weight is None:
+            raise ValueError("SimResult has narrow weights without precomputed max_abs_weight")
         max_w = float(result.max_abs_weight) / book
         dates = result.dates
         counts = result.long_count.fill_null(0).to_numpy() + result.short_count.fill_null(0).to_numpy()
