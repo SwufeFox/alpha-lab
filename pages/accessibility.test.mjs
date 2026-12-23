@@ -31,6 +31,9 @@ function makeElement(attrs = {}, dataset = {}) {
     getAttribute(name) {
       return attributes.get(name) ?? null;
     },
+    removeAttribute(name) {
+      attributes.delete(name);
+    },
     addEventListener(type, handler) {
       listeners.set(type, handler);
     },
@@ -280,8 +283,8 @@ describe('pages accessibility build and labels', () => {
       const html = readFileSync(file, 'utf8');
       assert.match(
         html,
-        /<button type="button" class="open-search" aria-label="Search docs" aria-keyshortcuts="Control\+k Meta\+k" aria-haspopup="dialog">[\s\S]*?<kbd>Ctrl\+K<\/kbd><\/button>/,
-        `Expected modifier-only search shortcut button in ${path.relative(distDir, file)}`,
+        /<button type="button" class="open-search" aria-keyshortcuts="Control\+k Meta\+k" aria-haspopup="dialog">[\s\S]*?<span>Search docs…<\/span><kbd aria-hidden="true">Ctrl\+K<\/kbd><\/button>/,
+        `Expected modifier-only search shortcut button with aria-hidden shortcut hint in ${path.relative(distDir, file)}`,
       );
       assert.doesNotMatch(
         html,
@@ -296,7 +299,8 @@ describe('pages accessibility build and labels', () => {
 
     function mountApp({ platform = 'Linux x86_64', userAgentDataPlatform } = {}) {
       const docListeners = new Map();
-      const kbd = { textContent: 'Ctrl+K' };
+      const kbd = makeElement({ 'aria-hidden': 'true' });
+      kbd.textContent = 'Ctrl+K';
       const openSearchBtn = makeElement();
       openSearchBtn.querySelector = sel => (sel === 'kbd' ? kbd : null);
 
@@ -393,6 +397,7 @@ describe('pages accessibility build and labels', () => {
 
     const linux = mountApp({ platform: 'Linux x86_64' });
     assert.equal(linux.kbd.textContent, 'Ctrl+K');
+    assert.equal(linux.kbd.getAttribute('aria-hidden'), 'true');
 
     // Unmodified slash must not open search or preventDefault
     const slashEvent = linux.dispatchKeydown({ key: '/' });
@@ -418,8 +423,9 @@ describe('pages accessibility build and labels', () => {
     linux.openSearchBtn.click();
     assert.equal(linux.dialog.open, true);
 
-    // Apple platforms display Cmd+K
+    // Apple platforms display Cmd+K while preserving aria-hidden="true"
     const mac = mountApp({ platform: 'MacIntel', userAgentDataPlatform: 'macOS' });
     assert.equal(mac.kbd.textContent, 'Cmd+K');
+    assert.equal(mac.kbd.getAttribute('aria-hidden'), 'true');
   });
 });
