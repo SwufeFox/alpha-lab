@@ -21,8 +21,17 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
 def _rolling_frame(
     frame: pl.DataFrame, kernel: Callable, d: int, *args: int | float | bool, other: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    if d < 1:
+    if isinstance(d, bool):
         raise ValueError("rolling window must be positive")
+    if isinstance(d, (int, np.integer)):
+        d_int = int(d)
+    elif isinstance(d, (float, np.floating)) and np.isfinite(d) and float(d).is_integer():
+        d_int = int(d)
+    else:
+        raise ValueError("rolling window must be positive")
+    if d_int < 1:
+        raise ValueError("rolling window must be positive")
+    d = d_int
     date_col, *columns = frame.columns
     if not columns:
         return frame.select(date_col)
@@ -434,6 +443,18 @@ def ts_regression(
         8 or "stderr_beta": std error of beta
         9 or "stderr_alpha": std error of alpha
     """
+    if isinstance(lag, bool):
+        raise ValueError("lag must be an integer")
+    if isinstance(lag, (int, np.integer)):
+        lag_int = int(lag)
+    elif isinstance(lag, (float, np.floating)) and np.isfinite(lag) and float(lag).is_integer():
+        lag_int = int(lag)
+    else:
+        raise ValueError("lag must be an integer")
+    if lag_int < 0:
+        raise ValueError("lag must be non-negative")
+    lag = min(lag_int, y.height)
+
     # Map string rettype to int
     rettype_map = {
         "resid": 0, "residual": 0,
