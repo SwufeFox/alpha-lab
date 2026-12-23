@@ -207,13 +207,50 @@ def _vwap_pnl(
     return np.einsum("ij,ij->i", incoming, ret) + np.einsum("ij,ij->i", target - incoming, trade_ret)
 
 
-@njit(parallel=True, cache=True)
+@njit(cache=True, inline="always")
+def _resync_decay_col(a: np.ndarray, t: int, n: int, j: int) -> tuple[float, float, float, float, float]:  # pragma: no cover
+    """Recompute exact linear-decay window sums at (t, j) with Neumaier compensation."""
+    start = t - n + 1
+    if start < 0:
+        start = 0
+    rn, rn_c = 0.0, 0.0
+    wv, wv_c = 0.0, 0.0
+    rd = 0.0
+    wo = 0.0
+    max_abs = 0.0
+    for s in range(start, t + 1):
+        val = a[s, j]
+        if not np.isnan(val):
+            w = float(n - (t - s))
+            av = abs(val)
+            if av > max_abs:
+                max_abs = av
+            wval = w * val
+            upd = rn + wval
+            if abs(rn) >= abs(wval):
+                rn_c += (rn - upd) + wval
+            else:
+                rn_c += (wval - upd) + rn
+            rn = upd
+            supd = wv + val
+            if abs(wv) >= abs(val):
+                wv_c += (wv - supd) + val
+            else:
+                wv_c += (val - supd) + wv
+            wv = supd
+            rd += w
+            wo += 1.0
+    return rn + rn_c, rd, wv + wv_c, wo, max_abs
+
+
+@njit(parallel=True, cache=True, nogil=True)
 def _decay_kernel(a: np.ndarray, n: int) -> np.ndarray:  # pragma: no cover
     t_len, n_cols = a.shape
     out = np.empty((t_len, n_cols), dtype=np.float64)
     tile = 64
     n_tiles = (n_cols + tile - 1) // tile
     fn = float(n)
+    resync_interval = max(n * 4, 64)
     for ti in prange(n_tiles):
         c0 = ti * tile
         c1 = c0 + tile
@@ -224,6 +261,10 @@ def _decay_kernel(a: np.ndarray, n: int) -> np.ndarray:  # pragma: no cover
         run_den = np.zeros(width, dtype=np.float64)
         win_v = np.zeros(width, dtype=np.float64)
         win_ok = np.zeros(width, dtype=np.float64)
+        inf_cnt = np.zeros(width, dtype=np.int64)
+        had_inf = np.zeros(width, dtype=np.bool_)
+        max_abs = np.zeros(width, dtype=np.float64)
+        steps = np.zeros(width, dtype=np.int64)
         for t in range(t_len):
             has_old = t >= n
             old_t = t - n
@@ -233,38 +274,93 @@ def _decay_kernel(a: np.ndarray, n: int) -> np.ndarray:  # pragma: no cover
                 rd = run_den[k] - win_ok[k]
                 wv = win_v[k]
                 wo = win_ok[k]
+                ic = inf_cnt[k]
+                hi = had_inf[k]
+                ma = max_abs[k]
+                st = steps[k] + 1
+                need_resync = False
                 if has_old:
                     old = a[old_t, j]
-                    if not np.isnan(old):
+                    if np.isinf(old):
+                        ic -= 1
+                        wo -= 1.0
+                    elif not np.isnan(old):
                         wv -= old
                         wo -= 1.0
+                        if abs(old) > 0.0 and abs(wv) * 1e4 < ma:
+                            need_resync = True
                 if wo == 0.0:
                     rn = 0.0
                     rd = 0.0
                     wv = 0.0
+                    ic = 0
+                    hi = False
+                    ma = 0.0
+                    st = 0
                 val = a[t, j]
-                if not np.isnan(val):
+                if np.isinf(val):
+                    ic += 1
+                    hi = True
+                    wo += 1.0
+                    rd += fn
+                elif not np.isnan(val):
+                    av = abs(val)
+                    if av > ma:
+                        ma = av
                     rn += fn * val
                     rd += fn
                     wv += val
                     wo += 1.0
+                if ic > 0:
+                    if np.isnan(val):
+                        out[t, j] = np.nan
+                    else:
+                        start = t - n + 1
+                        if start < 0:
+                            start = 0
+                        num_direct = 0.0
+                        den_direct = 0.0
+                        for s in range(start, t + 1):
+                            sv = a[s, j]
+                            if not np.isnan(sv):
+                                w = float(n - (t - s))
+                                num_direct += w * sv
+                                den_direct += w
+                        out[t, j] = num_direct / den_direct
+                elif not np.isnan(val):
+                    if hi or need_resync or st >= resync_interval:
+                        rn, rd, wv, wo, ma = _resync_decay_col(a, t, n, j)
+                        hi = False
+                        st = 0
                     out[t, j] = rn / rd
                 else:
+                    if hi or need_resync or st >= resync_interval:
+                        rn, rd, wv, wo, ma = _resync_decay_col(a, t, n, j)
+                        hi = False
+                        st = 0
                     out[t, j] = np.nan
                 run_num[k] = rn
                 run_den[k] = rd
                 win_v[k] = wv
                 win_ok[k] = wo
+                inf_cnt[k] = ic
+                had_inf[k] = hi
+                max_abs[k] = ma
+                steps[k] = st
     return out
 
 
 def _decay(a: np.ndarray, n: int) -> np.ndarray:
     if n <= 0:
         return a
+    if n > (1 << 62):
+        raise ValueError("decay window is too large")
     arr = np.ascontiguousarray(a, dtype=np.float64)
     if arr.shape[0] == 0 or arr.shape[1] == 0:
         return np.empty_like(arr)
-    return _decay_kernel(arr, n)
+    if n == 1:
+        return np.array(arr, dtype=np.float64, order="C", copy=True)
+    return _decay_kernel(arr, int(n))
 
 
 def _group_codes(
@@ -531,13 +627,47 @@ def simulate(
 
     sim = _simulate(settings, store, conv, include_next_session, weights, read_until=read_until)
     days = pl.Series("date", sim.dates)
-    kept = sim.targets[sim.keep]
-    long_count = (kept > 0).sum(axis=1)
-    short_count = (kept < 0).sum(axis=1)
-    max_abs_weight = max(abs(float(kept.min())), abs(float(kept.max()))) if kept.size else 0.0
-    if keep_weights:
+    idx = np.flatnonzero(sim.keep)
+    if idx.size == 0 or sim.targets.shape[1] == 0:
+        long_count = np.zeros(idx.size, dtype=np.int64)
+        short_count = np.zeros(idx.size, dtype=np.int64)
+        max_abs_weight = 0.0
+        result_weights = (
+            pl.DataFrame(
+                np.empty((idx.size, sim.targets.shape[1]), dtype=np.float64),
+                schema=sim.cols,
+                orient="row",
+            ).insert_column(0, days)
+            if keep_weights
+            else pl.DataFrame([days])
+        )
+    elif idx[-1] - idx[0] + 1 == idx.size:
+        kept_view = sim.targets[int(idx[0]) : int(idx[-1]) + 1]
+        long_count = (kept_view > 0).sum(axis=1)
+        short_count = (kept_view < 0).sum(axis=1)
+        max_abs_weight = max(abs(float(kept_view.min())), abs(float(kept_view.max())))
+        result_weights = (
+            pl.DataFrame(kept_view, schema=sim.cols, orient="row").insert_column(0, days)
+            if keep_weights
+            else pl.DataFrame([days])
+        )
+    elif keep_weights:
+        kept = sim.targets[sim.keep]
+        long_count = (kept > 0).sum(axis=1)
+        short_count = (kept < 0).sum(axis=1)
+        max_abs_weight = max(abs(float(kept.min())), abs(float(kept.max())))
         result_weights = pl.DataFrame(kept, schema=sim.cols, orient="row").insert_column(0, days)
     else:
+        long_count = np.empty(idx.size, dtype=np.int64)
+        short_count = np.empty(idx.size, dtype=np.int64)
+        max_abs_weight = 0.0
+        for pos, row_idx in enumerate(idx):
+            row = sim.targets[int(row_idx)]
+            long_count[pos] = int((row > 0).sum())
+            short_count[pos] = int((row < 0).sum())
+            row_max = max(abs(float(row.min())), abs(float(row.max())))
+            if row_max > max_abs_weight:
+                max_abs_weight = row_max
         result_weights = pl.DataFrame([days])
     return SimResult(
         dates=sim.dates.tolist(),

@@ -21,6 +21,7 @@ from alphalab.dsl.operators._numba_kernels import (
     scale_asymmetric_rows,
     scale_down_rows,
     scale_symmetric_rows,
+    transpose_c_to_f_float64,
     vector_neut_rows,
     winsorize_rows,
     zscore_rows,
@@ -49,8 +50,14 @@ def _rebuild_dataframe(
     """Rebuild DataFrame from a 2D float64 result array."""
     if not value_cols:
         return x.select(date_col)
+    if result.flags.f_contiguous:
+        f_result = result
+    elif result.dtype == np.float64 and result.ndim == 2 and result.flags.c_contiguous:
+        f_result = transpose_c_to_f_float64(result).T
+    else:
+        f_result = np.asfortranarray(result)
     return pl.DataFrame(
-        np.asfortranarray(result), schema=value_cols, orient="row",
+        f_result, schema=value_cols, orient="row",
     ).insert_column(0, x[date_col])
 
 

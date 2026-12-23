@@ -247,3 +247,44 @@ class TestGroupEdgeCases:
         # Non-NaN entries remain untouched
         np.testing.assert_array_equal(got[0], values[0])
         np.testing.assert_array_equal(got[1, 1:], values[1, 1:])
+
+    def test_group_zscore_and_backfill_large_offset_no_cancellation(self) -> None:
+        """Two-pass centered variance avoids catastrophic cancellation on large-offset near-constant groups."""
+        values = np.ascontiguousarray([[1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0]], dtype=np.float64)
+        groups = np.ascontiguousarray([[0, 0, 0]], dtype=np.int32)
+        gz = group_zscore_rows(values, groups)
+        expected = np.array([-1.224744871391589, 0.0, 1.224744871391589])
+        np.testing.assert_allclose(gz[0], expected, rtol=1e-10, atol=1e-10)
+
+        bf_vals = np.ascontiguousarray(
+            [
+                [1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 100.0],
+                [np.nan, 1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0],
+            ],
+            dtype=np.float64,
+        )
+        bf_groups = np.ascontiguousarray(np.zeros((2, 4), dtype=np.int32))
+        bf_got = group_backfill_kernel(bf_vals, bf_groups, 2, 1.0)
+        hist = np.array([1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 100.0, 1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0])
+        mean = hist.mean()
+        sigma = hist.std(ddof=0)
+        expected_fill = np.clip(hist, mean - sigma, mean + sigma).mean()
+        np.testing.assert_allclose(bf_got[1, 0], expected_fill, rtol=1e-12, atol=1e-6)
+
+    def test_group_operators_reject_mismatched_heights(self) -> None:
+        """Group operators must reject mismatched row counts before calling Numba kernels."""
+        x5 = pl.DataFrame({"Date": [date(2024, 1, d) for d in range(1, 6)], "A": [1.0, 2.0, 3.0, 4.0, 5.0]})
+        g2 = pl.DataFrame({"Date": [date(2024, 1, d) for d in range(1, 3)], "A": [1, 1]})
+        g5 = pl.DataFrame({"Date": [date(2024, 1, d) for d in range(1, 6)], "A": [1, 1, 1, 1, 1]})
+        w2 = pl.DataFrame({"Date": [date(2024, 1, d) for d in range(1, 3)], "A": [1.0, 1.0]})
+
+        for call in (
+            lambda: group_neutralize(x5, g2),
+            lambda: group_zscore(x5, g2),
+            lambda: group_mean(x5, 1.0, g2),
+            lambda: group_mean(x5, w2, g5),
+            lambda: group_backfill(x5, g2, 2),
+        ):
+            with pytest.raises(ValueError, match="same number of rows"):
+                call()
+

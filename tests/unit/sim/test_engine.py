@@ -816,3 +816,35 @@ def test_decay_property_matches_reference(rows, cols, n, seed):
     valid = ~np.isnan(want)
     if valid.any():
         assert np.allclose(got[valid], want[valid], rtol=1e-11, atol=1e-11)
+
+
+def test_decay_continuous_spike_and_inf_recovery():
+    """_decay must not drift linearly after a large spike without NaN gaps or poison on inf."""
+    a = np.ones((200, 2), dtype=np.float64)
+    a[5, 0] = 1e16
+    a[5, 1] = -1e16
+    got = _decay(a, 10)
+    np.testing.assert_allclose(got[15:], 1.0, rtol=1e-12, atol=1e-12)
+
+    with_inf = np.array([[1.0], [np.inf], [1.0], [2.0], [3.0], [4.0]], dtype=np.float64)
+    got_inf = _decay(with_inf, 2)
+    want_inf = _decay_reference(with_inf, 2)
+    assert np.isinf(got_inf[1, 0]) and np.isinf(got_inf[2, 0])
+    np.testing.assert_allclose(got_inf[3:], want_inf[3:], rtol=1e-12, atol=1e-12)
+
+    with pytest.raises(ValueError, match="too large"):
+        _decay(a[:4], 10**20)
+
+
+def test_simulate_keep_weights_false_matches_true_with_excluded_window(make):
+    """Non-contiguous keep mask (excluded_windows) must preserve exact counts and max_abs_weight when keep_weights=False."""
+    store = make({"sig": ALT, "returns": ALT_RET})
+    conv = replace(CONV, excluded_windows=((D[2], D[3]),))
+    full = simulate("sig", S(), store, conv, include_next_session=False, keep_weights=True)
+    slim = simulate("sig", S(), store, conv, include_next_session=False, keep_weights=False)
+    assert slim.weights.columns == ["date"]
+    assert slim.dates == full.dates
+    assert slim.long_count.to_list() == full.long_count.to_list()
+    assert slim.short_count.to_list() == full.short_count.to_list()
+    assert slim.max_abs_weight == pytest.approx(full.max_abs_weight)
+

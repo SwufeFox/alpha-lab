@@ -23,6 +23,7 @@ from alphalab.dsl.operators._numba_kernels import (
     group_zscore_rows,
     transpose_c_to_f_float64,
 )
+from alphalab.dsl.validation import validate_int_param, validate_same_height
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
@@ -56,8 +57,12 @@ def _dense_codes(group: pl.DataFrame) -> np.ndarray:
     return factorize_float64_bits(flat.view(np.uint64)).reshape(raw.shape, order="C")
 
 
-def _aligned_codes(group: pl.DataFrame, value_cols: list[str]) -> np.ndarray:
+def _aligned_codes(group: pl.DataFrame, value_cols: list[str], *, expected_height: int | None = None) -> np.ndarray:
     """Encode group labels after aligning to the requested security columns."""
+    if expected_height is not None and group.height != expected_height:
+        raise ValueError(
+            f"group inputs must have the same number of rows ({expected_height} vs {group.height})"
+        )
     key, *group_cols = group.columns
     if group_cols == value_cols:
         aligned = group.drop(key)
@@ -72,8 +77,9 @@ def _aligned_codes(group: pl.DataFrame, value_cols: list[str]) -> np.ndarray:
 def _align_and_extract(
     x: pl.DataFrame, group: pl.DataFrame,
 ) -> tuple[np.ndarray, np.ndarray, str, list[str]]:
+    validate_same_height(x, group, "group inputs")
     date_col, *value_cols = x.columns
-    return finite_values(x, value_cols, order="c"), _aligned_codes(group, value_cols), date_col, value_cols
+    return finite_values(x, value_cols, order="c"), _aligned_codes(group, value_cols, expected_height=x.height), date_col, value_cols
 
 
 def _rebuild_dataframe(
@@ -208,6 +214,9 @@ def group_mean(
     Returns:
         Wide DataFrame with weighted group means (broadcast to all members)
     """
+    validate_same_height(x, group, "group inputs")
+    if isinstance(weight, pl.DataFrame):
+        validate_same_height(x, weight, "group_mean weight")
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
 
@@ -218,7 +227,7 @@ def group_mean(
     else:
         weights = finite_values(weight, value_cols, order="c")
 
-    groups = _aligned_codes(group, value_cols)
+    groups = _aligned_codes(group, value_cols, expected_height=x.height)
 
     result = group_mean_rows(values, weights, groups)
     return _rebuild_dataframe(result, x, date_col, value_cols)
@@ -245,19 +254,11 @@ def group_backfill(
     Returns:
         Wide DataFrame with NaN values filled
     """
-    if isinstance(d, bool):
-        raise ValueError("rolling window must be positive")
-    if isinstance(d, (int, np.integer)):
-        d_int = int(d)
-    elif isinstance(d, (float, np.floating)) and np.isfinite(d) and float(d).is_integer():
-        d_int = int(d)
-    else:
-        raise ValueError("rolling window must be positive")
-    if d_int < 1:
-        raise ValueError("rolling window must be positive")
+    d_int = validate_int_param(d, min_value=1, type_error="rolling window must be positive")
+    validate_same_height(x, group, "group inputs")
     d = min(d_int, max(x.height, 1))
     date_col, *value_cols = x.columns
     values = finite_values(x, value_cols, order="c")
-    groups = _aligned_codes(group, value_cols)
+    groups = _aligned_codes(group, value_cols, expected_height=x.height)
     result = group_backfill_kernel(values, groups, d, std)
     return _rebuild_dataframe(result, x, date_col, value_cols, nan_to_null=True)

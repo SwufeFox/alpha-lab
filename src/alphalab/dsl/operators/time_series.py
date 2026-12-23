@@ -11,6 +11,7 @@ import numpy as np
 import polars as pl
 
 from alphalab.dsl.operators import _numba_kernels as kernels
+from alphalab.dsl.validation import validate_int_param
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
@@ -21,17 +22,10 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
 def _rolling_frame(
     frame: pl.DataFrame, kernel: Callable, d: int, *args: int | float | bool, other: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    if isinstance(d, bool):
-        raise ValueError("rolling window must be positive")
-    if isinstance(d, (int, np.integer)):
-        d_int = int(d)
-    elif isinstance(d, (float, np.floating)) and np.isfinite(d) and float(d).is_integer():
-        d_int = int(d)
-    else:
-        raise ValueError("rolling window must be positive")
-    if d_int < 1:
-        raise ValueError("rolling window must be positive")
-    d = d_int
+    d_int = validate_int_param(d, min_value=1, type_error="rolling window must be positive")
+    # Clamping to height + 1 preserves both full-window (> height -> all NaN) and partial-window semantics
+    # while keeping d within int64 range for Numba kernels.
+    d = min(d_int, frame.height + 1)
     date_col, *columns = frame.columns
     if not columns:
         return frame.select(date_col)
@@ -354,8 +348,7 @@ def ts_decay_linear(x: pl.DataFrame, d: int, dense: bool = False) -> pl.DataFram
     if not dense:
         return _rolling_frame(x, kernels.decay_columns, d)
 
-    if d < 1:
-        raise ValueError("rolling window must be positive")
+    d = validate_int_param(d, min_value=1, type_error="rolling window must be positive")
 
     date_col, *cols = x.columns
     if not cols:
@@ -415,13 +408,18 @@ def ts_decay_linear(x: pl.DataFrame, d: int, dense: bool = False) -> pl.DataFram
         assert float_df is not None
         return float_df.insert_column(0, x[date_col])
 
-    def weighted_avg(s: pl.Series) -> float:
-        # Keep integer and decimal arithmetic in the input type until the final division.
-        return float(sum(w * v for w, v in enumerate(s, start=1)) / (d * (d + 1) // 2))
+    if x.height == 0 or d > x.height:
+        non_float_df = pl.DataFrame(
+            [pl.Series(c, [None] * x.height, dtype=schema[c]) for c in non_floats]
+        )
+    else:
+        def weighted_avg(s: pl.Series) -> float:
+            # Keep integer and decimal arithmetic in the input type until the final division.
+            return float(sum(w * v for w, v in enumerate(s, start=1)) / (d * (d + 1) // 2))
 
-    non_float_df = x.select(
-        pl.col(c).rolling_map(weighted_avg, window_size=d) for c in non_floats
-    )
+        non_float_df = x.select(
+            pl.col(c).rolling_map(weighted_avg, window_size=d) for c in non_floats
+        )
 
     col_map: dict[str, pl.Series] = {}
     if float_df is not None:
@@ -446,8 +444,9 @@ def ts_rank(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
     Returns:
         Wide DataFrame with rolling rank values in [constant, 1+constant]
     """
-    kernel = kernels.indexed_rank_columns if min(x.height, d) >= 256 else kernels.rank_columns
-    return _rolling_frame(x, kernel, d, float(constant), kernels.RANK)
+    d_int = validate_int_param(d, min_value=1, type_error="rolling window must be positive")
+    kernel = kernels.indexed_rank_columns if min(x.height, d_int) >= 256 else kernels.rank_columns
+    return _rolling_frame(x, kernel, d_int, float(constant), kernels.RANK)
 
 
 def ts_corr(x: pl.DataFrame, y: pl.DataFrame, d: int) -> pl.DataFrame:
@@ -473,9 +472,15 @@ def ts_quantile(x: pl.DataFrame, d: int, driver: str = "gaussian") -> pl.DataFra
     Returns:
         Wide DataFrame with quantile-transformed values
     """
-    kernel = kernels.indexed_rank_columns if min(x.height, d) >= 256 else kernels.rank_columns
-    kind = kernels.GAUSSIAN_QUANTILE if driver == "gaussian" else kernels.UNIFORM_QUANTILE
-    return _rolling_frame(x, kernel, d, 0.0, kind)
+    d_int = validate_int_param(d, min_value=1, type_error="rolling window must be positive")
+    if driver == "gaussian":
+        kind = kernels.GAUSSIAN_QUANTILE
+    elif driver == "uniform":
+        kind = kernels.UNIFORM_QUANTILE
+    else:
+        raise ValueError(f"Unknown driver: {driver!r}. Expected 'gaussian' or 'uniform'.")
+    kernel = kernels.indexed_rank_columns if min(x.height, d_int) >= 256 else kernels.rank_columns
+    return _rolling_frame(x, kernel, d_int, 0.0, kind)
 
 
 def ts_regression(
@@ -501,16 +506,12 @@ def ts_regression(
         8 or "stderr_beta": std error of beta
         9 or "stderr_alpha": std error of alpha
     """
-    if isinstance(lag, bool):
-        raise ValueError("lag must be an integer")
-    if isinstance(lag, (int, np.integer)):
-        lag_int = int(lag)
-    elif isinstance(lag, (float, np.floating)) and np.isfinite(lag) and float(lag).is_integer():
-        lag_int = int(lag)
-    else:
-        raise ValueError("lag must be an integer")
-    if lag_int < 0:
-        raise ValueError("lag must be non-negative")
+    lag_int = validate_int_param(
+        lag,
+        min_value=0,
+        type_error="lag must be an integer",
+        range_error="lag must be non-negative",
+    )
     lag = min(lag_int, y.height)
 
     # Map string rettype to int
@@ -529,4 +530,4 @@ def ts_regression(
     if isinstance(rettype, str):
         rettype = rettype_map.get(rettype.lower(), 0)
 
-    return _rolling_frame(y, kernels.regression_columns, d, 0 if lag == 0 else lag, rettype, other=x)
+    return _rolling_frame(y, kernels.regression_columns, d, lag, rettype, other=x)

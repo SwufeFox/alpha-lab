@@ -42,28 +42,6 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
     return df.columns[1:]
 
 
-def _ensure_df(
-    x: pl.DataFrame | float | int,
-    template: pl.DataFrame,
-) -> pl.DataFrame:
-    """Broadcast scalar to DataFrame matching template structure."""
-    if isinstance(x, pl.DataFrame):
-        return x
-    date_col = template.columns[0]
-    value_cols = _get_value_cols(template)
-    return template.select(
-        pl.col(date_col),
-        *[pl.lit(x).alias(c) for c in value_cols],
-    )
-
-
-def _truth(e: pl.Expr, dtype: pl.DataType) -> pl.Expr:
-    """Boolean view of a value column: Boolean as is; numeric true where != 0; null and NaN -> null."""
-    if dtype == pl.Boolean:
-        return e
-    return (e.fill_nan(None) if dtype.is_float() else e) != 0
-
-
 def _logical(fn: Callable[..., pl.Expr], inputs: list[pl.DataFrame]) -> pl.DataFrame:
     """``fn`` of the inputs' truth values per column; null where any input is null or NaN.
 
@@ -84,16 +62,7 @@ def _logical(fn: Callable[..., pl.Expr], inputs: list[pl.DataFrame]) -> pl.DataF
         return binary_logical(inputs[0], inputs[1], is_and=(fn is operator.and_), as_float=numeric)
     if len(inputs) == 1 and fn is operator.invert:
         return unary_not(inputs[0], as_float=numeric)
-
-    schemas = [df.schema for df in inputs]
-
-    def one(c: str) -> pl.Expr:
-        vals = [_truth(pl.col(c) if i == 0 else pl.lit(df[c]), sch[c])
-                for i, (df, sch) in enumerate(zip(inputs, schemas, strict=True))]
-        out = pl.when(pl.any_horizontal(*[v.is_null() for v in vals])).then(None).otherwise(fn(*vals))
-        return (out.cast(pl.Float64) if numeric else out).alias(c)
-
-    return template.select(pl.col(template.columns[0]), *[one(c) for c in cols])
+    raise ValueError(f"Unsupported logical operator: {fn!r}")
 
 
 def and_(x: pl.DataFrame, y: pl.DataFrame) -> pl.DataFrame:
