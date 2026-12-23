@@ -404,25 +404,155 @@ def rolling_decay_linear_online(x: np.ndarray, result: np.ndarray, d: int) -> No
             result[i] = wsum / weight_sum
 
 
+@njit(cache=True, inline="always")
+def _resync_decay_sums(x: np.ndarray, start: int, d: int) -> tuple[float, float]:
+    """Recompute weighted and unweighted sums with Neumaier compensation."""
+    wsum, wcorr = 0.0, 0.0
+    sx, scorr = 0.0, 0.0
+    for j in range(d):
+        val = x[start + j]
+        wval = (j + 1) * val
+        wupd = wsum + wval
+        if abs(wsum) >= abs(wval):
+            wcorr += (wsum - wupd) + wval
+        else:
+            wcorr += (wval - wupd) + wsum
+        wsum = wupd
+
+        supd = sx + val
+        if abs(sx) >= abs(val):
+            scorr += (sx - supd) + val
+        else:
+            scorr += (val - supd) + sx
+        sx = supd
+    return wsum + wcorr, sx + scorr
+
+
 @njit(cache=True)
-def rolling_decay_linear_dense(x: np.ndarray, result: np.ndarray, d: int) -> None:
-    """Weighted mean with the compensated float summation used by Python's sum."""
+def rolling_decay_linear_dense(
+    x: np.ndarray,
+    is_null: np.ndarray,
+    result: np.ndarray,
+    valid: np.ndarray,
+    d: int,
+) -> None:
+    """O(n) rolling linear decay distinguishing Polars null, IEEE NaN, and inf."""
+    n = len(x)
+    if n < d:
+        result[:] = np.nan
+        valid[:] = False
+        return
+
     result[:d - 1] = np.nan
-    denominator = d * (d + 1) / 2
-    for i in range(d - 1, len(x)):
-        start = i - d + 1
-        total, correction = 0.0, 0.0
+    valid[:d - 1] = False
+
+    weight_sum = d * (d + 1) / 2.0
+    has_nulls = len(is_null) > 0
+    resync_interval = max(d * 8, 512)
+
+    wsum = 0.0
+    sx = 0.0
+    null_count = 0
+    nan_count = 0
+    inf_count = 0
+
+    for j in range(d):
+        val = x[j]
+        if has_nulls and is_null[j]:
+            null_count += 1
+        elif np.isnan(val):
+            nan_count += 1
+        elif np.isinf(val):
+            inf_count += 1
+        else:
+            wsum += (j + 1) * val
+            sx += val
+
+    had_nonfinite = False
+    steps_since_resync = 0
+    if null_count > 0:
+        valid[d - 1] = False
+        result[d - 1] = np.nan
+        had_nonfinite = True
+    elif nan_count > 0:
+        valid[d - 1] = True
+        result[d - 1] = np.nan
+        had_nonfinite = True
+    elif inf_count > 0:
+        valid[d - 1] = True
+        total = 0.0
         for j in range(d):
-            value = (j + 1) * x[start + j]
-            updated = total + value
-            if abs(total) >= abs(value):
-                correction += (total - updated) + value
-            else:
-                correction += (value - updated) + total
-            total = updated
-        if correction != 0 and np.isfinite(correction):
-            total += correction
-        result[i] = total / denominator
+            total += (j + 1) * x[j]
+        result[d - 1] = total / weight_sum
+        had_nonfinite = True
+    else:
+        wsum, sx = _resync_decay_sums(x, 0, d)
+        valid[d - 1] = True
+        result[d - 1] = wsum / weight_sum
+
+    for i in range(d, n):
+        old_idx = i - d
+        old_x = x[old_idx]
+        new_x = x[i]
+
+        old_is_null = has_nulls and is_null[old_idx]
+        old_is_nan = (not old_is_null) and np.isnan(old_x)
+        old_is_inf = (not old_is_null) and np.isinf(old_x)
+        old_is_finite = not (old_is_null or old_is_nan or old_is_inf)
+
+        new_is_null = has_nulls and is_null[i]
+        new_is_nan = (not new_is_null) and np.isnan(new_x)
+        new_is_inf = (not new_is_null) and np.isinf(new_x)
+        new_is_finite = not (new_is_null or new_is_nan or new_is_inf)
+
+        if old_is_null:
+            null_count -= 1
+        elif old_is_nan:
+            nan_count -= 1
+        elif old_is_inf:
+            inf_count -= 1
+
+        if new_is_null:
+            null_count += 1
+        elif new_is_nan:
+            nan_count += 1
+        elif new_is_inf:
+            inf_count += 1
+
+        if new_is_finite:
+            wsum = wsum - sx + d * new_x
+        else:
+            wsum = wsum - sx
+
+        if old_is_finite:
+            sx -= old_x
+        if new_is_finite:
+            sx += new_x
+
+        if null_count > 0:
+            valid[i] = False
+            result[i] = np.nan
+            had_nonfinite = True
+        elif nan_count > 0:
+            valid[i] = True
+            result[i] = np.nan
+            had_nonfinite = True
+        elif inf_count > 0:
+            valid[i] = True
+            total = 0.0
+            start = i - d + 1
+            for j in range(d):
+                total += (j + 1) * x[start + j]
+            result[i] = total / weight_sum
+            had_nonfinite = True
+        else:
+            steps_since_resync += 1
+            if had_nonfinite or steps_since_resync >= resync_interval:
+                wsum, sx = _resync_decay_sums(x, i - d + 1, d)
+                had_nonfinite = False
+                steps_since_resync = 0
+            valid[i] = True
+            result[i] = wsum / weight_sum
 
 
 @njit(cache=True)
@@ -699,8 +829,22 @@ def decay_columns(values, d):
 
 
 @njit(cache=True, parallel=True, nogil=True)
-def dense_decay_columns(values, d):
-    return _rolling_columns(values, rolling_decay_linear_dense, (d,))
+def dense_decay_columns(
+    values: np.ndarray,
+    null_mask: np.ndarray,
+    d: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    n_cols, n_rows = values.shape
+    result = np.empty((n_cols, n_rows), dtype=np.float64)
+    valid = np.empty((n_cols, n_rows), dtype=np.bool_)
+    has_nulls = null_mask.shape[0] > 0
+    empty_mask = np.empty(0, dtype=np.bool_)
+
+    for c in prange(n_cols):
+        col_null = null_mask[c] if has_nulls else empty_mask
+        rolling_decay_linear_dense(values[c], col_null, result[c], valid[c], d)
+
+    return result, valid
 
 
 @njit(cache=True, parallel=True, nogil=True)
