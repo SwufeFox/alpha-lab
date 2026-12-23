@@ -8,7 +8,7 @@ const names = [
   "preview-empty", "preview", "preview-select", "preview-date", "preview-rows", "stale-results",
   "pnl-summary", "pnl-total", "pnl-chart", "chart-empty", "pnl-point", "point-controls",
   "point-date", "point-cumulative", "point-daily", "metrics-empty", "metrics", "overview-metrics",
-  "yearly-rows", "correlation-context", "correlation-empty", "correlations", "correlation-rows",
+  "yearly-rows", "correlation-context", "correlation-status", "correlation-empty", "correlations", "correlation-rows",
 ];
 const ui = Object.fromEntries(names.map(id => [id, document.getElementById(id)]));
 
@@ -43,13 +43,35 @@ let runCheck = null;
 let savedCheck = null;
 let correlationRequestId = 0;
 let correlationAbortController = null;
+let correlationLoading = false;
+
+const CORRELATION_LOADING_MESSAGE = "Checking correlations for latest saved version…";
+
+function setCorrelationBusy(isBusy) {
+  const section = ui["correlation-status"]?.closest("section");
+  if (!section) return;
+  if (isBusy) section.setAttribute("aria-busy", "true");
+  else section.removeAttribute("aria-busy");
+}
+
+function correlationSummary(rows) {
+  if (!rows.length) return "Correlations loaded: none available";
+  const blockingCount = rows.filter(row => row.blocking).length;
+  if (blockingCount) return `Correlations loaded: ${blockingCount} blocking submission`;
+  return `Correlations loaded: ${rows.length} checked, none blocking`;
+}
 
 function cancelCorrelationRequest() {
+  const wasLoading = correlationLoading;
   correlationRequestId += 1;
   if (correlationAbortController) {
     correlationAbortController.abort();
     correlationAbortController = null;
   }
+  correlationLoading = false;
+  setCorrelationBusy(false);
+  setLiveStatus(ui["correlation-status"], "", false);
+  if (wasLoading && !evaluatedRun) renderSavedCorrelations();
 }
 
 function readRun() {
@@ -313,15 +335,28 @@ async function loadSavedCorrelations(alpha, latest) {
   const requestId = correlationRequestId;
   const controller = new AbortController();
   correlationAbortController = controller;
+  correlationLoading = true;
+  setCorrelationBusy(true);
+  if (!evaluatedRun) renderSavedCorrelations();
+  setLiveStatus(ui["correlation-status"], CORRELATION_LOADING_MESSAGE, true);
   try {
     const rows = await request(`${alphaURL(alpha)}/correlations`, "GET", undefined, controller.signal);
     if (requestId !== correlationRequestId || activeAlpha !== alpha || versions[0] !== latest) return;
+    correlationLoading = false;
+    setCorrelationBusy(false);
     savedCheck = rows;
-    if (!evaluatedRun) renderSavedCorrelations();
+    if (!evaluatedRun) {
+      renderSavedCorrelations();
+      setLiveStatus(ui["correlation-status"], correlationSummary(rows), true);
+    }
   } catch (error) {
     if (error?.name === "AbortError" || requestId !== correlationRequestId || activeAlpha !== alpha || versions[0] !== latest) {
       return;
     }
+    correlationLoading = false;
+    setCorrelationBusy(false);
+    setLiveStatus(ui["correlation-status"], "", false);
+    if (!evaluatedRun) renderSavedCorrelations();
     showError(error.message);
   } finally {
     if (correlationAbortController === controller) correlationAbortController = null;
@@ -564,8 +599,9 @@ function renderPreview() {
 function renderCorrelations(rows, context) {
   ui["correlation-context"].hidden = !context;
   ui["correlation-context"].textContent = context;
-  ui["correlation-empty"].hidden = Boolean(rows?.length);
-  ui["correlation-empty"].textContent = rows ? "No correlations available for this check." :
+  ui["correlation-empty"].hidden = Boolean(rows?.length) || correlationLoading;
+  ui["correlation-empty"].textContent = correlationLoading ? CORRELATION_LOADING_MESSAGE :
+    rows ? "No correlations available for this check." :
     "Run an expression to check correlation with saved alphas.";
   ui.correlations.hidden = !rows?.length;
   ui["correlation-rows"].replaceChildren(...(rows ?? []).map(({id, name, correlation, blocking}) => {

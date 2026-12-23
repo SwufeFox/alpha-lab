@@ -349,8 +349,8 @@ tbody tr:last-child > * { border-bottom: 0; }
   textarea.code::placeholder { color: CanvasText; }
   textarea.code::selection { color: HighlightText; background: Highlight; }
 }
-.submission-status, .correlation-context { color: var(--muted); font-size: .86rem; }
-.correlation-context { margin-block-end: 6px; }
+.submission-status, .correlation-context, .correlation-status { color: var(--muted); font-size: .86rem; }
+.correlation-context, .correlation-status { margin-block-end: 6px; }
 
 [aria-invalid="true"] {
   border-color: var(--danger);
