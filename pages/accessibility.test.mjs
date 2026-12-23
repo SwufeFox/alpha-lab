@@ -422,4 +422,93 @@ describe('pages accessibility build and labels', () => {
     const mac = mountApp({ platform: 'MacIntel', userAgentDataPlatform: 'macOS' });
     assert.equal(mac.kbd.textContent, 'Cmd+K');
   });
+
+  it('renders non-empty, unique, section-qualified <title> values across every built HTML route', () => {
+    const htmlFiles = [];
+    const walk = dir => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith('.html')) htmlFiles.push(full);
+      }
+    };
+    walk(distDir);
+    assert.ok(htmlFiles.length >= 21, `Expected at least 21 built HTML files, found ${htmlFiles.length}`);
+
+    const titlesByRoute = new Map();
+    const seenTitles = new Map();
+    for (const file of htmlFiles) {
+      const rel = path.relative(distDir, file).replaceAll(path.sep, '/');
+      const html = readFileSync(file, 'utf8');
+      const match = html.match(/<title>([^<]*)<\/title>/);
+      assert.ok(match, `Expected <title> in ${rel}`);
+      const title = match[1].trim();
+      assert.ok(title.length > 0, `Expected non-empty <title> in ${rel}`);
+      assert.equal(
+        seenTitles.has(title),
+        false,
+        `Duplicate <title> "${title}" in ${rel} (already used by ${seenTitles.get(title)})`,
+      );
+      seenTitles.set(title, rel);
+      titlesByRoute.set(rel, title);
+    }
+
+    assert.equal(titlesByRoute.get('docs/api/dsl/index.html'), 'Standalone DSL | API Reference | AlphaLab');
+    assert.equal(
+      titlesByRoute.get('docs/tutorials/04_standalone_dsl/index.html'),
+      'Standalone DSL | Tutorials | AlphaLab',
+    );
+    assert.equal(titlesByRoute.get('docs/api/index.html'), 'API Reference | AlphaLab');
+  });
+
+  it('applies non-color left border and bold weight cues to active .chapters and #mobile-nav links', () => {
+    const css = readFileSync(path.join(distDir, 'styles.css'), 'utf8');
+
+    const mobileLinkRule = css.match(/#mobile-nav a\s*\{([^}]*)\}/);
+    assert.ok(mobileLinkRule, 'Expected #mobile-nav a rule in styles.css');
+    assert.match(mobileLinkRule[1], /border-left:\s*2px solid transparent/);
+    assert.match(mobileLinkRule[1], /padding-left:\s*\d+px/);
+
+    const mobileActiveRule = css.match(/#mobile-nav a\[aria-current\]\s*\{([^}]*)\}/);
+    assert.ok(mobileActiveRule, 'Expected #mobile-nav a[aria-current] rule in styles.css');
+    assert.match(mobileActiveRule[1], /border-left-color:\s*var\(--accent\)/);
+    assert.match(mobileActiveRule[1], /font-weight:\s*700/);
+
+    const sharedNavRule = css.match(/\.chapters a,\s*\.toc a,\s*#mobile-nav section a\s*\{([^}]*)\}/);
+    assert.ok(sharedNavRule, 'Expected shared .chapters a, .toc a, #mobile-nav section a rule in styles.css');
+    assert.match(sharedNavRule[1], /padding-block:\s*6px/);
+    assert.doesNotMatch(sharedNavRule[1], /(?:^|;)\s*padding:\s*6px 0/);
+
+    const chaptersLinkRule = css.match(/(?:^|\n)\.chapters a\s*\{([^}]*)\}/);
+    assert.ok(chaptersLinkRule, 'Expected .chapters a rule in styles.css');
+    assert.match(chaptersLinkRule[1], /border-left:\s*2px solid transparent/);
+    assert.match(chaptersLinkRule[1], /padding-left:\s*\d+px/);
+
+    const chaptersActiveRule = css.match(/(?:^|\n)\.chapters a\[aria-current\]\s*\{([^}]*)\}/);
+    assert.ok(chaptersActiveRule, 'Expected .chapters a[aria-current] rule in styles.css');
+    assert.match(chaptersActiveRule[1], /border-left-color:\s*var\(--accent\)/);
+    assert.match(chaptersActiveRule[1], /font-weight:\s*700/);
+
+    const dslHtml = readFileSync(path.join(distDir, 'docs/api/dsl/index.html'), 'utf8');
+    const chaptersMatch = dslHtml.match(/<nav class="chapters"[\s\S]*?<\/nav>/);
+    assert.ok(chaptersMatch, 'Expected .chapters nav in /docs/api/dsl/');
+    assert.match(
+      chaptersMatch[0],
+      /<a href="\/docs\/api\/dsl\/" aria-current="page">Standalone DSL<\/a>/,
+      'Expected active chapter link to carry aria-current="page"',
+    );
+
+    const mobileNavMatch = dslHtml.match(/<nav aria-label="Mobile navigation" id="mobile-nav"[\s\S]*?<\/nav>/);
+    assert.ok(mobileNavMatch, 'Expected #mobile-nav in /docs/api/dsl/');
+    assert.match(
+      mobileNavMatch[0],
+      /<a href="\/docs\/getting-started\/installation\/" aria-current="location">Documentation<\/a>/,
+      'Expected top-level Documentation link in #mobile-nav to carry aria-current="location"',
+    );
+    assert.match(
+      mobileNavMatch[0],
+      /<a href="\/docs\/api\/dsl\/" aria-current="page">Standalone DSL<\/a>/,
+      'Expected active chapter link in #mobile-nav to carry aria-current="page"',
+    );
+  });
 });

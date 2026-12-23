@@ -113,8 +113,8 @@ kbd { font: var(--text-xs)/1.5 var(--mono); margin-left: auto; border: 1px solid
 .menu, .i-moon, [data-theme='light'] .i-sun, .menu[aria-expanded='true'] .i-menu, .menu[aria-expanded='false'] .i-close { display: none; }
 [data-theme='light'] .i-moon { display: inline-block; }
 #mobile-nav { padding: 14px var(--pad) 36px; position: absolute; inset: 100% 0 auto; max-height: calc(100dvh - var(--nav)); overflow: auto; overscroll-behavior: contain; background: var(--bg); border-block: 1px solid var(--border); }
-#mobile-nav a { display: block; padding-block: 9px; }
-#mobile-nav a[aria-current] { color: var(--accent); }
+#mobile-nav a { display: block; padding-block: 9px; padding-left: 12px; border-left: 2px solid transparent; }
+#mobile-nav a[aria-current] { color: var(--accent); border-left-color: var(--accent); font-weight: 700; }
 
 /* The chart extends beyond the text column, without a card or a viewport-sized bitmap. */
 .hero { overflow: clip; }
@@ -195,8 +195,10 @@ footer nav a:hover { color: var(--text); }
 .chapters { border-right: 1px solid var(--border); padding-right: 16px; }
 .chapters section + section, #mobile-nav section { margin-top: 24px; }
 .nav-group-title, .toc h2 { font-size: var(--text-sm); font-weight: 750; line-height: 1.17; text-wrap: balance; margin-bottom: 10px; }
-.chapters a, .toc a, #mobile-nav section a { display: block; color: var(--muted); padding: 6px 0; line-height: 1.48; font-size: var(--text-sm); overflow-wrap: anywhere; }
+.chapters a, .toc a, #mobile-nav section a { display: block; color: var(--muted); padding-block: 6px; line-height: 1.48; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .chapters a:hover, .toc a:hover, .chapters a[aria-current], .toc a[aria-current], #mobile-nav a:hover { color: var(--accent); }
+.chapters a { border-left: 2px solid transparent; padding-left: 12px; }
+.chapters a[aria-current] { border-left-color: var(--accent); font-weight: 700; }
 .toc a { border-left: 1px solid var(--border); padding-left: 15px; }
 .toc a[aria-current] { border-color: var(--accent); }
 article { min-width: 0; padding-block: 48px 84px; color: var(--body); line-height: 1.8; overflow-wrap: anywhere; }
