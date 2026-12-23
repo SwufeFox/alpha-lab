@@ -1,7 +1,7 @@
 "use strict";
 
 const names = [
-  "alpha-select", "new-alpha", "status", "save-version", "run", "shortcut", "error", "retry",
+  "main", "alpha-select", "new-alpha", "status", "save-version", "run", "shortcut", "error", "retry",
   "active-alpha", "editor-state", "highlight", "expression", "run-settings", "universe",
   "start-date", "end-date", "alpha-name", "category", "tags", "metadata", "save-details",
   "delete-alpha", "version-select", "version-date", "submit-alpha", "submission-status",
@@ -169,7 +169,16 @@ async function request(url, method = "GET", data, signal) {
   return payload;
 }
 
-async function perform(progress, operation) {
+function canFocus(element) {
+  if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+  if (element.hidden || element.closest("[hidden]")) return false;
+  if (element.matches(":disabled")) return false;
+  if (element.getClientRects().length === 0) return false;
+  const style = getComputedStyle(element);
+  return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse";
+}
+
+async function perform(progress, operation, fallbackFocus = []) {
   if (busy) return;
   const focused = document.activeElement;
   busy = true;
@@ -185,8 +194,10 @@ async function perform(progress, operation) {
   } finally {
     busy = false;
     syncControls();
-    if (document.activeElement === document.body && focused instanceof HTMLElement && !focused.matches(":disabled")) {
-      focused.focus({preventScroll: true});
+    if (document.activeElement === document.body && focused instanceof HTMLElement && focused !== document.body) {
+      const fallbacks = Array.isArray(fallbackFocus) ? fallbackFocus : fallbackFocus ? [fallbackFocus] : [];
+      const target = [focused, ...fallbacks, ui.main].find(canFocus);
+      target?.focus({preventScroll: true});
     }
   }
 }
@@ -295,7 +306,7 @@ function initialize() {
     const errors = responses.filter(result => result.status === "rejected").map(result => result.reason.message);
     if (errors.length) throw new Error(errors.join("\n"));
     return "Ready";
-  });
+  }, [ui.expression, ui.main]);
 }
 
 function resetDraft() {
@@ -434,7 +445,7 @@ async function saveDetails() {
     updateAlpha(saved);
     useDetails(saved);
     return "Details saved";
-  });
+  }, [ui["alpha-name"], ui["alpha-select"]]);
 }
 
 async function saveVersion() {
@@ -465,7 +476,7 @@ function deleteAlpha() {
     alphas = alphas.filter(alpha => alpha !== activeAlpha);
     resetDraft();
     return "Alpha deleted";
-  });
+  }, [ui.expression, ui["new-alpha"]]);
 }
 
 function submitAlpha() {
