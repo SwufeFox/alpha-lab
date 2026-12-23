@@ -381,3 +381,79 @@ def test_dashboard_requests_skip_redundant_init_db_after_startup(storage, monkey
         assert browser.delete(path).status_code == 204
 
     assert init_calls == 1
+
+
+def test_warm_correlations_for_series_skips_submitted_pnl_json_loads(client, storage, monkeypatch):
+    import polars as pl
+    import alphalab.brain.journal.repository as repo_module
+    from alphalab.dashboard.app import SubmittedCorrelationCache, _correlations_for_series
+
+    alpha = make_alpha(client, "Submitted")
+    path = f"/api/alphas/{alpha['id']}"
+    assert client.post(f"{path}/versions", json=QUERY).status_code == 201
+    assert client.post(f"{path}/submit").status_code == 200
+
+    # First evaluate warms the app-level correlation cache
+    first_eval = client.post("/api/evaluate", json=QUERY)
+    assert first_eval.status_code == 200
+    expected = first_eval.json()["correlations"]
+    assert len(expected) == 1
+
+    pnl_loads_calls = 0
+    orig_loads = repo_module.json.loads
+
+    def tracking_loads(raw, *args, **kwargs):
+        nonlocal pnl_loads_calls
+        if isinstance(raw, str) and '"ret"' in raw:
+            pnl_loads_calls += 1
+        return orig_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(repo_module.json, "loads", tracking_loads)
+
+    # Warm HTTP /api/evaluate call does not parse submitted pnl_data JSON
+    second_eval = client.post("/api/evaluate", json=QUERY)
+    assert second_eval.status_code == 200
+    assert second_eval.json()["correlations"] == expected
+    assert pnl_loads_calls == 0
+
+    # Direct warm calls to _correlations_for_series with a cache do not parse submitted pnl_data JSON
+    cache = SubmittedCorrelationCache()
+    series = pl.Series("pnl", [0.0, 0.0, -2.0, 8 / 3, 2 / 3, 16 / 3], dtype=pl.Float64)
+    with closing(AlphaRepository(storage / "alphas" / "alphas.db", initialize=False)) as repo:
+        _, cold_resp = _correlations_for_series(repo, series, 1.5, DAYS, cache=cache)
+        assert pnl_loads_calls == 1
+        _, warm_resp = _correlations_for_series(repo, series, 1.5, DAYS, cache=cache)
+        assert pnl_loads_calls == 1
+        assert warm_resp == cold_resp
+
+
+def test_dashboard_correlation_cache_invalidates_on_submit_delete_and_external_write(client, storage):
+    # Warm cache when no alphas are submitted yet
+    assert client.post("/api/evaluate", json=QUERY).json()["correlations"] == []
+
+    # 1. Submitting via dashboard invalidates cache
+    first = make_alpha(client, "First")
+    first_path = f"/api/alphas/{first['id']}"
+    first_ver = client.post(f"{first_path}/versions", json=QUERY).json()
+    assert client.post(f"{first_path}/submit").status_code == 200
+
+    after_submit = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert [item["id"] for item in after_submit] == [first_ver["id"]]
+
+    # 2. External SQLite write (e.g. separate CLI process) invalidates cache on next request
+    pnl = client.post("/api/evaluate", json=QUERY).json()["pnl"]
+    ext_pnl = [{"date": pt["date"], "ret": -pt["pnl"]} for pt in pnl]
+    with closing(AlphaRepository(storage / "alphas" / "alphas.db")) as external_repo:
+        external_repo.create_alpha(Alpha(id="ext", name="External", status="submitted"))
+        external_repo.create_version(Version(
+            id="ext-v1", alpha_id="ext", version_num=1, expression="-close", sharpe=2.0, pnl_data=ext_pnl,
+        ))
+
+    after_external = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert {item["id"] for item in after_external} == {first_ver["id"], "ext-v1"}
+
+    # 3. Deleting a submitted alpha via dashboard invalidates cache
+    assert client.delete(first_path).status_code == 204
+    after_delete = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert [item["id"] for item in after_delete] == ["ext-v1"]
+

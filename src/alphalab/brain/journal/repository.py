@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from alphalab.brain.journal.db import connect_db, init_db
-from alphalab.brain.journal.models import Alpha, Correlation, Version
+from alphalab.brain.journal.models import Alpha, Correlation, SubmittedPnl, Version
 
 
 class AlphaRepository:
@@ -204,6 +204,51 @@ class AlphaRepository:
         ).fetchall()
 
         return [self._version_from_row(row) for row in rows]
+
+    def get_submitted_pnl(self) -> list[SubmittedPnl]:
+        """Get lightweight submitted version projections for correlation indexing."""
+        rows = self._conn.execute(
+            """
+            SELECT v.id, v.alpha_id, v.sharpe, v.pnl_data
+            FROM versions v
+            JOIN alphas a ON v.alpha_id = a.id
+            WHERE a.status = 'submitted'
+              AND (a.submitted_version_id IS NULL OR v.id = a.submitted_version_id)
+            ORDER BY v.created_at DESC
+            """
+        ).fetchall()
+
+        return [
+            SubmittedPnl(
+                id=row["id"],
+                alpha_id=row["alpha_id"],
+                sharpe=row["sharpe"],
+                pnl_data=json.loads(row["pnl_data"]) if row["pnl_data"] else None,
+            )
+            for row in rows
+        ]
+
+    def get_submitted_fingerprint(
+        self,
+    ) -> tuple[tuple[str, str, float | None, str | None, int | None], ...]:
+        """Get lightweight metadata fingerprint of submitted versions without reading pnl_data."""
+        len_expr = (
+            "octet_length(v.pnl_data)"
+            if sqlite3.sqlite_version_info >= (3, 43, 0)
+            else "length(v.pnl_data)"
+        )
+        rows = self._conn.execute(
+            f"""
+            SELECT v.id, v.alpha_id, v.sharpe, a.updated_at, {len_expr}
+            FROM versions v
+            JOIN alphas a ON v.alpha_id = a.id
+            WHERE a.status = 'submitted'
+              AND (a.submitted_version_id IS NULL OR v.id = a.submitted_version_id)
+            ORDER BY v.id
+            """
+        ).fetchall()
+
+        return tuple((row[0], row[1], row[2], row[3], row[4]) for row in rows)
 
     def record_submission(self, version: Version, correlations: list[Correlation]) -> None:
         """Store the evaluated version, correlation checks and submission status in a write transaction."""
