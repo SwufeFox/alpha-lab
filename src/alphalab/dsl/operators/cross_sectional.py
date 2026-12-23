@@ -14,6 +14,17 @@ import numpy as np
 import polars as pl
 from numba import njit
 
+from alphalab.dsl.operators._numba_kernels import (
+    bucket_rows,
+    normalize_rows,
+    quantile_transform_2d,
+    scale_asymmetric_rows,
+    scale_down_rows,
+    scale_symmetric_rows,
+    vector_neut_rows,
+    winsorize_rows,
+    zscore_rows,
+)
 from alphalab.dsl.validation import _validate_alignment
 
 
@@ -22,11 +33,25 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
     return df.columns[1:]
 
 
-def finite_values(df: pl.DataFrame, cols: list[str], *, order: Literal["fortran", "c"] = "fortran") -> np.ndarray:
+def finite_values(df: pl.DataFrame, cols: list[str], *, order: Literal["fortran", "c"] = "c") -> np.ndarray:
     """Writable float64 matrix with null and +-inf treated as NaN."""
     values = df.select(pl.col(cols)).to_numpy(order=order, writable=True).astype(np.float64, copy=False)
     values[np.isinf(values)] = np.nan
     return values
+
+
+def _rebuild_dataframe(
+    result: np.ndarray,
+    x: pl.DataFrame,
+    date_col: str,
+    value_cols: list[str],
+) -> pl.DataFrame:
+    """Rebuild DataFrame from a 2D float64 result array."""
+    if not value_cols:
+        return x.select(date_col)
+    return pl.DataFrame(
+        np.asfortranarray(result), schema=value_cols, orient="row",
+    ).insert_column(0, x[date_col])
 
 
 _RANK_MAX_WORKERS = 8
@@ -98,7 +123,7 @@ def zscore(x: pl.DataFrame) -> pl.DataFrame:
     """Cross-sectional z-score within each row (date).
 
     Computes (x - mean) / std across symbols for each date.
-    Uses numpy for fast row-wise operations.
+    Uses a parallel Numba kernel for fast row-wise operations.
 
     Args:
         x: Wide DataFrame with date + symbol columns
@@ -108,21 +133,12 @@ def zscore(x: pl.DataFrame) -> pl.DataFrame:
     """
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
 
-    # Use numpy for fast row-wise operations
     values = finite_values(x, value_cols)
-
-    row_mean = np.nanmean(values, axis=1, keepdims=True)
-    row_std = np.nanstd(values, axis=1, keepdims=True)
-    # Avoid division by zero
-    row_std = np.where(row_std == 0, np.nan, row_std)
-
-    result = (values - row_mean) / row_std
-
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: result[:, j] for j, col in enumerate(value_cols)}
-    })
+    result = zscore_rows(values)
+    return _rebuild_dataframe(result, x, date_col, value_cols)
 
 
 def scale(
@@ -140,7 +156,7 @@ def scale(
     to scale positive and negative positions independently.
 
     This operator may help reduce outliers.
-    Uses numpy for fast row-wise operations.
+    Uses parallel Numba kernels for fast row-wise operations.
 
     Args:
         x: Wide DataFrame with date + symbol columns
@@ -162,41 +178,16 @@ def scale(
     """
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
 
-    # Use numpy for fast row-wise operations
     values = finite_values(x, value_cols)
-
-    # Check if using long/short scaling
-    use_asymmetric = longscale > 0 or shortscale > 0
-
-    if use_asymmetric:
-        # Sum of positive values per row
-        pos_mask = values > 0
-        long_sum = np.nansum(np.where(pos_mask, values, 0), axis=1, keepdims=True)
-
-        # Sum of absolute negative values per row
-        neg_mask = values < 0
-        short_sum = np.nansum(np.where(neg_mask, -values, 0), axis=1, keepdims=True)
-
-        # Scale factors (avoid division by zero)
-        long_factor = np.where(long_sum > 0, longscale / long_sum, 0.0)
-        short_factor = np.where(short_sum > 0, shortscale / short_sum, 0.0)
-
-        # Apply scaling
-        result = np.where(pos_mask, values * long_factor,
-                         np.where(neg_mask, values * short_factor, 0.0))
-        result[np.isnan(values)] = np.nan  # missing stays missing, as in the symmetric case
+    if longscale > 0 or shortscale > 0:
+        result = scale_asymmetric_rows(values, float(longscale), float(shortscale))
     else:
-        # Standard scaling: sum of absolute values equals scale_factor
-        abs_sum = np.nansum(np.abs(values), axis=1, keepdims=True)
-        # Avoid division by zero
-        abs_sum = np.where(abs_sum == 0, np.nan, abs_sum)
-        result = values * scale_factor / abs_sum
+        result = scale_symmetric_rows(values, float(scale_factor))
 
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: result[:, j] for j, col in enumerate(value_cols)}
-    })
+    return _rebuild_dataframe(result, x, date_col, value_cols)
 
 
 def normalize(
@@ -223,28 +214,12 @@ def normalize(
     """
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
 
-    # Use numpy for fast row-wise operations
     values = finite_values(x, value_cols)
-
-    # Row mean (ignoring NaN)
-    row_mean = np.nanmean(values, axis=1, keepdims=True)
-    result = values - row_mean
-
-    if useStd:
-        row_std = np.nanstd(values, axis=1, keepdims=True)
-        # Avoid division by zero
-        row_std = np.where(row_std == 0, np.nan, row_std)
-        result = result / row_std
-
-    if limit > 0:
-        result = np.clip(result, -limit, limit)
-
-    # Rebuild DataFrame
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: result[:, j] for j, col in enumerate(value_cols)}
-    })
+    result = normalize_rows(values, bool(useStd), float(limit))
+    return _rebuild_dataframe(result, x, date_col, value_cols)
 
 
 def quantile(
@@ -270,35 +245,26 @@ def quantile(
     Returns:
         Wide DataFrame with quantile-transformed values
     """
-    from alphalab.dsl.operators._numba_kernels import quantile_transform_2d
-
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-
-    # Extract values as numpy array (rows × symbols)
-    values = finite_values(x, value_cols)
-
-    # Map driver to int for numba
     driver_map = {"gaussian": 0, "uniform": 1, "cauchy": 2}
     if driver not in driver_map:
         raise ValueError(f"Unknown driver: {driver}")
     driver_int = driver_map[driver]
 
-    # Use numba kernel for fast transformation
-    result = quantile_transform_2d(values, driver_int, sigma)
+    date_col = x.columns[0]
+    value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
 
-    # Rebuild DataFrame
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: result[:, j] for j, col in enumerate(value_cols)}
-    })
+    values = finite_values(x, value_cols)
+    result = quantile_transform_2d(values, driver_int, float(sigma))
+    return _rebuild_dataframe(result, x, date_col, value_cols)
 
 
 def winsorize(x: pl.DataFrame, std: float = 4.0) -> pl.DataFrame:
     """Cross-sectional winsorization within each row (date).
 
     Clips values to [mean - std*SD, mean + std*SD].
-    Uses numpy for fast row-wise operations.
+    Uses a parallel Numba kernel for fast row-wise operations.
 
     Args:
         x: Wide DataFrame with date + symbol columns
@@ -313,39 +279,23 @@ def winsorize(x: pl.DataFrame, std: float = 4.0) -> pl.DataFrame:
     """
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
 
-    # Use numpy for fast row-wise operations
     values = finite_values(x, value_cols)
-
-    row_mean = np.nanmean(values, axis=1, keepdims=True)
-    row_std = np.nanstd(values, axis=1, keepdims=True)
-
-    lower = row_mean - std * row_std
-    upper = row_mean + std * row_std
-
-    result = np.clip(values, lower, upper)
-
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: result[:, j] for j, col in enumerate(value_cols)}
-    })
+    result = winsorize_rows(values, float(std))
+    return _rebuild_dataframe(result, x, date_col, value_cols)
 
 
 def scale_down(x: pl.DataFrame, constant: float = 0.0) -> pl.DataFrame:
     """Map each row's range to [0, 1], then subtract ``constant``."""
+    date_col = x.columns[0]
     cols = _get_value_cols(x)
     if not cols:
-        return x
+        return x.select(date_col)
     values = finite_values(x, cols)
-    valid = ~np.isnan(values)
-    low = np.min(values, where=valid, initial=np.inf, axis=1, keepdims=True)
-    high = np.max(values, where=valid, initial=-np.inf, axis=1, keepdims=True)
-    spread = high - low
-    spread[spread <= 0] = np.nan
-    values -= low
-    values /= spread
-    values -= constant
-    return pl.DataFrame(values, schema=cols, orient="row").insert_column(0, x.to_series(0))
+    result = scale_down_rows(values, float(constant))
+    return _rebuild_dataframe(result, x, date_col, cols)
 
 
 def vector_neut(x: pl.DataFrame, y: pl.DataFrame) -> pl.DataFrame:
@@ -353,19 +303,13 @@ def vector_neut(x: pl.DataFrame, y: pl.DataFrame) -> pl.DataFrame:
     _validate_alignment(x, y)
     if not x.to_series(0).equals(y.to_series(0)):
         raise ValueError("vector_neut requires matching dates")
+    date_col = x.columns[0]
     cols = _get_value_cols(x)
     if not cols:
-        return x
+        return x.select(date_col)
     values, direction = finite_values(x, cols), finite_values(y, cols)
-    valid = ~np.isnan(values) & ~np.isnan(direction)
-    direction[~valid] = 0.0
-    values[~valid] = 0.0
-    denominator = np.einsum("ij,ij->i", direction, direction)
-    projection = np.einsum("ij,ij->i", values, direction)
-    np.divide(projection, denominator, out=projection, where=denominator > 0)
-    values -= projection[:, None] * direction
-    values[~valid] = np.nan
-    return pl.DataFrame(values, schema=cols, orient="row").insert_column(0, x.to_series(0))
+    result = vector_neut_rows(values, direction)
+    return _rebuild_dataframe(result, x, date_col, cols)
 
 
 def bucket(x: pl.DataFrame, range_spec: str) -> pl.DataFrame:
@@ -400,15 +344,9 @@ def bucket(x: pl.DataFrame, range_spec: str) -> pl.DataFrame:
 
     date_col = x.columns[0]
     value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
 
-    # Use numpy for fast vectorized bucketing
     values = finite_values(x, value_cols)
-
-    # floor((value - start) / step) * step + start, clipped to [start, end - step]
-    result = np.floor((values - start) / step) * step + start
-    result = np.clip(result, start, end - step)
-
-    return pl.DataFrame({
-        date_col: x[date_col],
-        **{col: result[:, j] for j, col in enumerate(value_cols)}
-    })
+    result = bucket_rows(values, start, end, step)
+    return _rebuild_dataframe(result, x, date_col, value_cols)

@@ -1525,7 +1525,7 @@ def group_backfill_kernel(
 # ============================================================================
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, nogil=True)
 def quantile_transform_2d(
     values: np.ndarray,
     driver: int,
@@ -1593,5 +1593,344 @@ def quantile_transform_2d(
                 transformed = np.tan(np.pi * (shifted - 0.5)) * sigma
 
             out[valid_idx[k]] = transformed
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def zscore_rows(values: np.ndarray) -> np.ndarray:
+    """Row-wise z-score using two-pass centered variance (ddof=0)."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        total = 0.0
+        count = 0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                total += val
+                count += 1
+
+        if count == 0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        mean = total / count
+        sq = 0.0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                diff = val - mean
+                sq += diff * diff
+
+        std = np.sqrt(sq / count)
+        if std == 0.0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                out[j] = (val - mean) / std
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def scale_symmetric_rows(values: np.ndarray, scale_factor: float) -> np.ndarray:
+    """Row-wise symmetric scaling so sum(abs(x)) equals scale_factor."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        abs_sum = 0.0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                abs_sum += abs(val)
+
+        if abs_sum == 0.0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                out[j] = val * scale_factor / abs_sum
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def scale_asymmetric_rows(
+    values: np.ndarray,
+    longscale: float,
+    shortscale: float,
+) -> np.ndarray:
+    """Row-wise asymmetric scaling of positive and negative entries."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        long_sum = 0.0
+        short_sum = 0.0
+        for j in range(n_cols):
+            val = row[j]
+            if val > 0.0:
+                long_sum += val
+            elif val < 0.0:
+                short_sum -= val
+
+        long_factor = longscale / long_sum if long_sum > 0.0 else 0.0
+        short_factor = shortscale / short_sum if short_sum > 0.0 else 0.0
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            elif val > 0.0:
+                out[j] = val * long_factor
+            elif val < 0.0:
+                out[j] = val * short_factor
+            else:
+                out[j] = 0.0
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def normalize_rows(
+    values: np.ndarray,
+    use_std: bool,
+    limit: float,
+) -> np.ndarray:
+    """Row-wise mean subtraction with optional two-pass std division and clipping."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    apply_limit = limit > 0.0
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        total = 0.0
+        count = 0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                total += val
+                count += 1
+
+        if count == 0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        mean = total / count
+        if use_std:
+            sq = 0.0
+            for j in range(n_cols):
+                val = row[j]
+                if not np.isnan(val):
+                    diff = val - mean
+                    sq += diff * diff
+
+            std = np.sqrt(sq / count)
+            if std == 0.0:
+                for j in range(n_cols):
+                    out[j] = np.nan
+                continue
+
+            for j in range(n_cols):
+                val = row[j]
+                if np.isnan(val):
+                    out[j] = np.nan
+                else:
+                    v = (val - mean) / std
+                    if apply_limit:
+                        if v < -limit:
+                            v = -limit
+                        elif v > limit:
+                            v = limit
+                    out[j] = v
+        else:
+            for j in range(n_cols):
+                val = row[j]
+                if np.isnan(val):
+                    out[j] = np.nan
+                else:
+                    v = val - mean
+                    if apply_limit:
+                        if v < -limit:
+                            v = -limit
+                        elif v > limit:
+                            v = limit
+                    out[j] = v
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def winsorize_rows(values: np.ndarray, std_mult: float) -> np.ndarray:
+    """Row-wise winsorization to [mean - std_mult * sd, mean + std_mult * sd]."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        total = 0.0
+        count = 0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                total += val
+                count += 1
+
+        if count == 0:
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        mean = total / count
+        sq = 0.0
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                diff = val - mean
+                sq += diff * diff
+
+        sd = np.sqrt(sq / count)
+        lower = mean - std_mult * sd
+        upper = mean + std_mult * sd
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                if val < lower:
+                    val = lower
+                if val > upper:
+                    val = upper
+                out[j] = val
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def scale_down_rows(values: np.ndarray, constant: float) -> np.ndarray:
+    """Row-wise min-max scaling to [0, 1] followed by subtracting constant."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        low = np.inf
+        high = -np.inf
+        for j in range(n_cols):
+            val = row[j]
+            if not np.isnan(val):
+                if val < low:
+                    low = val
+                if val > high:
+                    high = val
+
+        spread = high - low
+        if not (spread > 0.0):
+            for j in range(n_cols):
+                out[j] = np.nan
+            continue
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                out[j] = (val - low) / spread - constant
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def vector_neut_rows(values: np.ndarray, direction: np.ndarray) -> np.ndarray:
+    """Remove row-wise projection of values onto direction over jointly finite entries."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        v_row = values[i]
+        d_row = direction[i]
+        out = result[i]
+
+        denom = 0.0
+        dot = 0.0
+        for j in range(n_cols):
+            v = v_row[j]
+            d = d_row[j]
+            if not np.isnan(v) and not np.isnan(d):
+                denom += d * d
+                dot += v * d
+
+        proj = dot / denom if denom > 0.0 else 0.0
+
+        for j in range(n_cols):
+            v = v_row[j]
+            d = d_row[j]
+            if np.isnan(v) or np.isnan(d):
+                out[j] = np.nan
+            else:
+                out[j] = v - proj * d
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def bucket_rows(
+    values: np.ndarray,
+    start: float,
+    end: float,
+    step: float,
+) -> np.ndarray:
+    """Assign finite values to discrete bucket lower bounds clipped to [start, end - step]."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    upper = end - step
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isnan(val):
+                out[j] = np.nan
+            else:
+                b = np.floor((val - start) / step) * step + start
+                if b < start:
+                    b = start
+                if b > upper:
+                    b = upper
+                out[j] = b
 
     return result
