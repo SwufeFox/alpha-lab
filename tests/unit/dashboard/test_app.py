@@ -860,3 +860,22 @@ def test_dashboard_correlation_cache_invalidates_on_submit_delete_and_external_w
     after_delete = client.post("/api/evaluate", json=QUERY).json()["correlations"]
     assert [item["id"] for item in after_delete] == ["ext-v1"]
 
+
+@pytest.mark.parametrize("expression", [
+    "ts_regression(close, volume, 5, lag=-10000000)",
+    "ts_regression(close, volume, 5, lag=-1)",
+    "group_backfill(close, sector, -10000000)",
+    "group_backfill(close, sector, 0)",
+])
+def test_invalid_numba_lag_and_window_bounds_return_422(storage, expression):
+    lake = storage / "lake" / "alphalab"
+    put_matrix(lake, "close", DAYS, [[2.0, None]] + [[2.0, -1.0]] * (len(DAYS) - 1), sec_ids=(1, 2))
+    put_matrix(lake, "volume", DAYS, [[100.0, 200.0]] * len(DAYS), sec_ids=(1, 2))
+    put_matrix(lake, "sector", DAYS, [[1.0, 1.0]] * len(DAYS), sec_ids=(1, 2))
+
+    with TestClient(create_app(storage, conventions=CONVENTIONS), base_url=ORIGIN) as browser:
+        response = browser.post("/api/evaluate", json={**QUERY, "expression": expression})
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"]
+
+

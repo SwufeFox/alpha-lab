@@ -2771,3 +2771,130 @@ class TestQuantileDriversCoverage:
         # Null values become NaN in polars
         assert result["B"][0] is None or math.isnan(result["B"][0])
         assert result["C"][0] is None or math.isnan(result["C"][0])
+
+
+class TestLagAndWindowBounds:
+    """Regression and property tests for lag and rolling window bounds validation."""
+
+    def test_ts_regression_rejects_negative_and_invalid_lag(self, wide_df: pl.DataFrame) -> None:
+        """ts_regression rejects negative, boolean, and non-integer lag values."""
+        for bad_lag in (-1, -10_000_000, True, False, 1.5):
+            with pytest.raises(ValueError, match="lag"):
+                ts_regression(wide_df, wide_df, 5, lag=bad_lag)  # type: ignore[arg-type]
+
+        for bad_d in (0, -1, True, False, 2.5):
+            with pytest.raises(ValueError, match="rolling window must be positive"):
+                ts_regression(wide_df, wide_df, bad_d)  # type: ignore[arg-type]
+
+    def test_ts_regression_handles_large_positive_lag(self, wide_df: pl.DataFrame) -> None:
+        """Very large positive lag does not overflow int64 and returns all NaN."""
+        for huge_lag in (len(wide_df), 2**63 - 1, 10**20):
+            result = ts_regression(wide_df, wide_df, 5, lag=huge_lag)
+            assert result.shape == wide_df.shape
+            assert all(is_missing(v) for v in result["AAPL"].to_list())
+
+    def test_group_backfill_rejects_non_positive_and_invalid_d(self) -> None:
+        """group_backfill rejects d <= 0, boolean, and non-integer d values."""
+        x = pl.DataFrame({
+            "Date": pl.date_range(date(2024, 1, 1), date(2024, 1, 3), eager=True),
+            "A": [10.0, None, 30.0],
+            "B": [20.0, 25.0, 35.0],
+        })
+        group = pl.DataFrame({
+            "Date": pl.date_range(date(2024, 1, 1), date(2024, 1, 3), eager=True),
+            "A": ["tech", "tech", "tech"],
+            "B": ["tech", "tech", "tech"],
+        })
+        for bad_d in (0, -1, -10_000_000, True, False, 1.5):
+            with pytest.raises(ValueError, match="rolling window must be positive"):
+                group_backfill(x, group, d=bad_d)  # type: ignore[arg-type]
+
+        result = group_backfill(x, group, d=10**20)
+        assert result.shape == x.shape
+        assert result["A"][1] is not None
+
+    def test_numba_kernels_reject_invalid_bounds_and_handle_int64_max(self) -> None:
+        """Direct Numba kernel callers are protected against invalid bounds and int64 overflow."""
+        import numpy as np
+
+        from alphalab.dsl.operators._numba_kernels import (
+            group_backfill_kernel,
+            regression_columns,
+            rolling_regression_online_with_lag,
+        )
+
+        y = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+        x = np.array([2.0, 4.0, 6.0, 8.0, 10.0], dtype=np.float64)
+        out = np.empty_like(y)
+
+        with pytest.raises(ValueError, match="lag must be non-negative"):
+            rolling_regression_online_with_lag(y, x, out, 3, -1, 0)
+        with pytest.raises(ValueError, match="rolling window must be positive"):
+            rolling_regression_online_with_lag(y, x, out, 0, 0, 0)
+
+        # Overflow check: d - 1 + lag would overflow signed int64 without the guard
+        max_i64 = np.iinfo(np.int64).max
+        rolling_regression_online_with_lag(y, x, out, 5, int(max_i64), 0)
+        assert np.all(np.isnan(out))
+
+        y2d = y.reshape(1, -1)
+        x2d = x.reshape(1, -1)
+        with pytest.raises(ValueError, match="lag must be non-negative"):
+            regression_columns(y2d, x2d, 3, -1, 0)
+        with pytest.raises(ValueError, match="rolling window must be positive"):
+            regression_columns(y2d, x2d, 0, 0, 0)
+
+        values = np.array([[10.0, 20.0], [np.nan, 25.0], [30.0, 35.0]], dtype=np.float64)
+        groups = np.array([[0, 0], [0, 0], [0, 0]], dtype=np.int32)
+        with pytest.raises(ValueError, match="rolling window must be positive"):
+            group_backfill_kernel(values, groups, 0, 4.0)
+        with pytest.raises(ValueError, match="rolling window must be positive"):
+            group_backfill_kernel(values, groups, -10_000_000, 4.0)
+
+        filled = group_backfill_kernel(values, groups, int(max_i64), 4.0)
+        assert np.isfinite(filled[1, 0])
+
+    def test_property_bounds_validation(self) -> None:
+        """Property test: invalid lag/d always raise ValueError; valid bounds always succeed."""
+        from hypothesis import given, settings, strategies as st
+
+        df = pl.DataFrame({
+            "Date": pl.date_range(date(2024, 1, 1), date(2024, 1, 6), eager=True),
+            "A": [1.0, None, 3.0, 4.0, 5.0, 6.0],
+            "B": [2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        })
+        grp = pl.DataFrame({
+            "Date": pl.date_range(date(2024, 1, 1), date(2024, 1, 6), eager=True),
+            "A": ["g1"] * 6,
+            "B": ["g1"] * 6,
+        })
+
+        @given(lag=st.integers(max_value=-1))
+        @settings(max_examples=40, deadline=None)
+        def check_negative_lag(lag: int) -> None:
+            with pytest.raises(ValueError, match="lag must be non-negative"):
+                ts_regression(df, df, 3, lag=lag)
+
+        @given(lag=st.integers(min_value=0, max_value=2**63 - 1))
+        @settings(max_examples=40, deadline=None)
+        def check_valid_lag(lag: int) -> None:
+            out = ts_regression(df, df, 3, lag=lag)
+            assert out.shape == df.shape
+
+        @given(d=st.integers(max_value=0))
+        @settings(max_examples=40, deadline=None)
+        def check_non_positive_d(d: int) -> None:
+            with pytest.raises(ValueError, match="rolling window must be positive"):
+                group_backfill(df, grp, d=d)
+
+        @given(d=st.integers(min_value=1, max_value=2**63 - 1))
+        @settings(max_examples=40, deadline=None)
+        def check_valid_d(d: int) -> None:
+            out = group_backfill(df, grp, d=d)
+            assert out.shape == df.shape
+
+        check_negative_lag()
+        check_valid_lag()
+        check_non_positive_d()
+        check_valid_d()
+

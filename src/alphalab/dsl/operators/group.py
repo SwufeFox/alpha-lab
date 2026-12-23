@@ -245,6 +245,17 @@ def group_backfill(
     Returns:
         Wide DataFrame with NaN values filled
     """
+    if isinstance(d, bool):
+        raise ValueError("rolling window must be positive")
+    if isinstance(d, (int, np.integer)):
+        d_int = int(d)
+    elif isinstance(d, (float, np.floating)) and np.isfinite(d) and float(d).is_integer():
+        d_int = int(d)
+    else:
+        raise ValueError("rolling window must be positive")
+    if d_int < 1:
+        raise ValueError("rolling window must be positive")
+    d = min(d_int, max(x.height, 1))
     date_col, *value_cols = x.columns
     values = finite_values(x, value_cols, order="c")
     groups = _aligned_codes(group, value_cols)

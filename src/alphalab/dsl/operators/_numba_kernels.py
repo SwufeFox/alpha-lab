@@ -252,15 +252,20 @@ def rolling_regression_online_with_lag(
              6=tstat_beta, 7=tstat_alpha, 8=stderr_beta, 9=stderr_alpha
     lag: shift x backward by lag positions (x[i] uses x[i-lag])
     """
+    if d < 1:
+        raise ValueError("rolling window must be positive")
+    if lag < 0:
+        raise ValueError("lag must be non-negative")
+
     n = len(y)
 
-    # Need at least d + lag observations
-    min_idx = d - 1 + lag
-    result[:min_idx] = np.nan
-
-    if n <= min_idx:
+    # Need at least d + lag observations (checked without risking int64 overflow)
+    if d > n or lag >= n - (d - 1):
         result[:] = np.nan
         return
+
+    min_idx = d - 1 + lag
+    result[:min_idx] = np.nan
 
     # Running sums
     sx = 0.0
@@ -869,6 +874,10 @@ def covariance_columns(x, y, d):
 
 @njit(cache=True, parallel=True, nogil=True)
 def regression_columns(y, x, d, lag, rettype):
+    if d < 1:
+        raise ValueError("rolling window must be positive")
+    if lag < 0:
+        raise ValueError("lag must be non-negative")
     return _rolling_pairs(y, x, rolling_regression_online_with_lag, (d, lag, rettype))
 
 
@@ -1755,6 +1764,8 @@ def group_backfill_kernel(
     std: float,
 ) -> np.ndarray:
     """Fill missing values using each group's time-ordered history."""
+    if d < 1:
+        raise ValueError("rolling window must be positive")
     n_rows, n_cols = values.shape
     result = values.copy()
 
@@ -1800,7 +1811,14 @@ def group_backfill_kernel(
 
     # Process rows in parallel
     for i in prange(n_rows):
-        start_row = max(0, i - d + 1)
+        if d > i + 1:
+            start_row = 0
+        else:
+            start_row = i - d + 1
+            if start_row < 0:
+                start_row = 0
+            elif start_row > n_rows:
+                start_row = n_rows
 
         # Identify groups with NaNs in this row
         groups_with_nan = np.zeros(n_groups, dtype=np.int32)
