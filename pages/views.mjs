@@ -157,8 +157,11 @@ export function homePage(repo) {
 export function documentPage(site, index, { html, toc }) {
   const current = site.docs[index];
   const neighbour = (doc, label) => doc ? `<a href="${doc.href}"><span>${label}</span>${escape(doc.title)}</a>` : '<span></span>';
+  const title = current.section && current.section !== current.title
+    ? `${current.title} | ${current.section} | AlphaLab`
+    : `${current.title} | AlphaLab`;
   return {
-    href: current.href, title: `${current.title} | AlphaLab`,
+    href: current.href, title,
     body: `<div class="wrap docs">
       <nav class="chapters" aria-label="Documentation chapters">${chapterNav(site, current.href, 'chapters')}</nav>
       <main id="main" tabindex="-1">
