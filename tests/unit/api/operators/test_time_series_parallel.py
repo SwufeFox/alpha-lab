@@ -1215,3 +1215,152 @@ def test_last_diff_value_multiple_columns():
         assert result[col][2] == pytest.approx(2.0, rel=1e-9)
         # Index 4: current=5, prev=4 != 5 -> 4.0
         assert result[col][4] == pytest.approx(4.0, rel=1e-9)
+
+
+def _reference_dense_decay(values: list[float | None], d: int) -> list[float | None]:
+    """Reference dense linear decay using compensated summation."""
+    n = len(values)
+    denom = d * (d + 1) / 2.0
+    out: list[float | None] = [None] * n
+    for i in range(d - 1, n):
+        window = values[i - d + 1 : i + 1]
+        if any(v is None for v in window):
+            out[i] = None
+        elif any(math.isnan(v) for v in window):
+            out[i] = float("nan")
+        elif any(math.isinf(v) for v in window):
+            out[i] = sum((j + 1) * v for j, v in enumerate(window)) / denom
+        else:
+            out[i] = math.fsum((j + 1) * v for j, v in enumerate(window)) / denom
+    return out
+
+
+def _assert_dense_series_matches(
+    actual: list[float | None],
+    expected: list[float | None],
+    *,
+    rel: float = 1e-11,
+    abs_tol: float = 1e-12,
+) -> None:
+    assert len(actual) == len(expected)
+    for idx, (a, e) in enumerate(zip(actual, expected, strict=True)):
+        if e is None:
+            assert a is None, f"row {idx}: expected None, got {a!r}"
+        elif math.isnan(e):
+            assert a is not None and math.isnan(a), f"row {idx}: expected NaN, got {a!r}"
+        elif math.isinf(e):
+            assert a == e, f"row {idx}: expected {e}, got {a!r}"
+        else:
+            assert a is not None and not math.isnan(a), f"row {idx}: expected {e}, got {a!r}"
+            assert a == pytest.approx(e, rel=rel, abs=abs_tol), f"row {idx}: {a} != {e}"
+
+
+def test_dense_decay_matches_reference_mixed_dtypes_nulls_nan_inf():
+    """Verify dense=True matches compensated reference across dtypes, nulls, NaN, and inf."""
+    from alphalab.dsl.operators.time_series import ts_decay_linear
+
+    f64_vals = [
+        1.5, -2.0, 3.25, None, 4.0, 5.0, float("nan"), 6.0, 7.0, 8.0,
+        float("inf"), 1.0, float("-inf"), 2.0, 3.0, 4.0, 5.0,
+    ]
+    f32_vals = [
+        1.0, 2.0, 3.0, 4.0, None, float("nan"), 7.0, 8.0, 9.0, 10.0,
+        11.0, float("inf"), 13.0, 14.0, 15.0, 16.0, 17.0,
+    ]
+    f64_clean = [float(i * 0.5 - 3.0) for i in range(len(f64_vals))]
+    int_vals = [i if i != 3 else None for i in range(len(f64_vals))]
+
+    df = pl.DataFrame({
+        "Date": list(range(len(f64_vals))),
+        "I1": pl.Series("I1", int_vals, dtype=pl.Int64),
+        "F32": pl.Series("F32", f32_vals, dtype=pl.Float32),
+        "F64": pl.Series("F64", f64_vals, dtype=pl.Float64),
+        "F64_clean": pl.Series("F64_clean", f64_clean, dtype=pl.Float64),
+        "__valid_0": pl.Series("__valid_0", f64_vals, dtype=pl.Float64),
+    })
+
+    for d in (1, 3, 4):
+        result = ts_decay_linear(df, d, dense=True)
+        assert result.columns == df.columns
+        assert result.schema == df.schema
+
+        _assert_dense_series_matches(result["F64"].to_list(), _reference_dense_decay(f64_vals, d))
+        _assert_dense_series_matches(result["__valid_0"].to_list(), _reference_dense_decay(f64_vals, d))
+        _assert_dense_series_matches(result["F64_clean"].to_list(), _reference_dense_decay(f64_clean, d))
+        _assert_dense_series_matches(
+            result["F32"].to_list(),
+            _reference_dense_decay(f32_vals, d),
+            rel=1e-6,
+            abs_tol=1e-6,
+        )
+
+
+def test_dense_decay_long_series_drift_control():
+    """Verify O(n) dense kernel resyncs to prevent drift over long series."""
+    import numpy as np
+    from alphalab.dsl.operators.time_series import ts_decay_linear
+
+    rng = np.random.default_rng(123)
+    n = 1500
+    a_vals = rng.standard_normal(n).tolist()
+    b_vals: list[float | None] = rng.standard_normal(n).tolist()
+    for idx in (10, 200, 700, 1200):
+        b_vals[idx] = None
+    for idx in (50, 400, 900):
+        b_vals[idx] = float("nan")
+    b_vals[600] = float("inf")
+    b_vals[602] = float("-inf")
+
+    df = pl.DataFrame({
+        "Date": list(range(n)),
+        "A": pl.Series("A", a_vals, dtype=pl.Float64),
+        "B": pl.Series("B", b_vals, dtype=pl.Float64),
+    })
+
+    for d in (20, 60):
+        result = ts_decay_linear(df, d, dense=True)
+        _assert_dense_series_matches(result["A"].to_list(), _reference_dense_decay(a_vals, d))
+        _assert_dense_series_matches(result["B"].to_list(), _reference_dense_decay(b_vals, d))
+
+
+def test_dense_decay_edge_cases():
+    """Verify d<1, d=1, empty frames, d > height, and date-only frames."""
+    from alphalab.dsl.operators.time_series import ts_decay_linear
+
+    df = pl.DataFrame({
+        "Date": [0, 1, 2],
+        "F32": pl.Series("F32", [1.0, 2.0, 3.0], dtype=pl.Float32),
+        "F64": pl.Series("F64", [1.0, float("nan"), 3.0], dtype=pl.Float64),
+        "I": pl.Series("I", [1, 2, 3], dtype=pl.Int64),
+    })
+
+    # d < 1 raises ValueError
+    with pytest.raises(ValueError, match="positive"):
+        ts_decay_linear(df, 0, dense=True)
+    with pytest.raises(ValueError, match="positive"):
+        ts_decay_linear(df, -2, dense=True)
+
+    # d = 1 returns values directly (no nulls in this frame)
+    res_d1 = ts_decay_linear(df, 1, dense=True)
+    assert res_d1.schema == df.schema
+    assert res_d1["F32"].to_list() == [1.0, 2.0, 3.0]
+    assert res_d1["F64"][0] == 1.0 and math.isnan(res_d1["F64"][1]) and res_d1["F64"][2] == 3.0
+    assert res_d1["I"].to_list() == [1, 2, 3]
+
+    # d > height returns all-null columns with preserved schema
+    res_large = ts_decay_linear(df, 10, dense=True)
+    assert res_large.schema == df.schema
+    assert res_large["F32"].to_list() == [None, None, None]
+    assert res_large["F64"].to_list() == [None, None, None]
+    assert res_large["I"].to_list() == [None, None, None]
+
+    # Empty frame returns empty frame with preserved schema
+    empty_df = df.head(0)
+    res_empty = ts_decay_linear(empty_df, 3, dense=True)
+    assert res_empty.height == 0
+    assert res_empty.schema == empty_df.schema
+
+    # Date-only frame
+    date_only = pl.DataFrame({"Date": [0, 1, 2]})
+    res_date = ts_decay_linear(date_only, 3, dense=True)
+    assert res_date.equals(date_only)
