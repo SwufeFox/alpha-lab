@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from pathlib import Path
@@ -10,6 +11,8 @@ from pathlib import Path
 import polars as pl
 
 from alphalab.data.features.registry import _DERIVED_FORMULAS
+
+_BASE_COLUMNS = ("as_of_date", "concept", "value")
 
 
 class FundamentalFeatureBuilder:
@@ -19,45 +22,135 @@ class FundamentalFeatureBuilder:
         self._data_path = Path(data_path)
         self._logger = logger or logging.getLogger(__name__)
 
-    def _read_concept(
-        self, security_id: str, concept: str
-    ) -> tuple[str, pl.DataFrame | None]:
-        """Read a single concept for one security, returning (as_of_date, value)."""
+    @staticmethod
+    def _read_parquet_projected(path: Path) -> pl.DataFrame:
+        """Read only the columns required for fundamental feature building."""
+        schema = pl.read_parquet_schema(str(path))
+        cols = list(_BASE_COLUMNS)
+        if "end" in schema:
+            cols.append("end")
+        return pl.read_parquet(str(path), columns=cols)
+
+    @staticmethod
+    def _deduplicate_concept(df: pl.DataFrame, security_id: str) -> pl.DataFrame:
+        """Apply point-in-time deduplication and monotonic end-date rules for one concept."""
+        if "end" in df.columns:
+            # An amendment to an older period must not supersede a newer period.
+            deduped = (
+                df.sort("as_of_date", "end", maintain_order=True)
+                .unique("as_of_date", keep="last", maintain_order=True)
+                .filter(pl.col("end").to_physical() == pl.col("end").to_physical().cum_max())
+            )
+        else:
+            deduped = df.unique("as_of_date", keep="last").sort("as_of_date")
+        return deduped.select(
+            pl.col("as_of_date").alias("Date").set_sorted(),
+            pl.col("value").cast(pl.Float64).alias(security_id),
+        )
+
+    def _read_concepts(
+        self, security_id: str, concepts: Collection[str]
+    ) -> tuple[str, dict[str, pl.DataFrame]]:
+        """Read multiple concepts for one security in a single projected Parquet pass."""
         path = (
             self._data_path / "data" / "raw" / "fundamental" / security_id / "fundamental.parquet"
         )
         if not path.exists():
-            return security_id, None
+            return security_id, {}
         try:
-            df = pl.read_parquet(str(path))
-            if df.schema["as_of_date"] == pl.String:
-                df = df.with_columns(pl.col("as_of_date").str.to_date())
-            filtered = df.filter(pl.col("concept") == concept)
+            df = self._read_parquet_projected(path)
+            filtered = df.filter(pl.col("concept").is_in(concepts))
             if len(filtered) == 0:
-                return security_id, None
+                return security_id, {}
+            if filtered.schema["as_of_date"] == pl.String:
+                filtered = filtered.with_columns(pl.col("as_of_date").str.to_date())
             filtered = filtered.filter(pl.col("value").cast(pl.Float64).is_finite())
+            if len(filtered) == 0:
+                return security_id, {}
             if "end" in filtered.columns:
                 end = pl.col("end")
-                end = end.str.to_date() if filtered.schema["end"] == pl.String else end.cast(pl.Date)
+                end = (
+                    end.str.to_date()
+                    if filtered.schema["end"] == pl.String
+                    else end.cast(pl.Date)
+                )
                 filtered = filtered.with_columns(
                     end.fill_null(pl.col("as_of_date")).alias("end")
                 ).filter(pl.col("end") <= pl.col("as_of_date"))
-                # An amendment to an older period must not supersede a newer period.
-                filtered = (
-                    filtered.sort("as_of_date", "end", maintain_order=True)
-                    .unique("as_of_date", keep="last", maintain_order=True)
-                    .filter(pl.col("end").to_physical() == pl.col("end").to_physical().cum_max())
-                )
-            else:
-                filtered = filtered.unique("as_of_date", keep="last").sort("as_of_date")
-            result = filtered.select(
-                pl.col("as_of_date").alias("Date").set_sorted(),
-                pl.col("value").cast(pl.Float64).alias(security_id),
-            )
-            return security_id, result
+                if len(filtered) == 0:
+                    return security_id, {}
+
+            concept_dfs: dict[str, pl.DataFrame] = {}
+            for (concept_name,), group in filtered.partition_by(
+                "concept", as_dict=True, maintain_order=True
+            ).items():
+                result = self._deduplicate_concept(group, security_id)
+                if len(result) > 0:
+                    concept_dfs[concept_name] = result
+            return security_id, concept_dfs
         except Exception as exc:
-            self._logger.debug(f"Failed reading {path} for {concept}: {exc}")
-            return security_id, None
+            self._logger.debug(f"Failed reading {path}: {exc}")
+            return security_id, {}
+
+    def _read_concept(
+        self, security_id: str, concept: str
+    ) -> tuple[str, pl.DataFrame | None]:
+        """Read a single concept for one security, returning (as_of_date, value)."""
+        sid, concept_dfs = self._read_concepts(security_id, (concept,))
+        return sid, concept_dfs.get(concept)
+
+    def _read_and_join_concepts(
+        self,
+        security_id: str,
+        concepts: Collection[str],
+        calendar: pl.DataFrame,
+    ) -> tuple[str, dict[str, pl.Series]]:
+        """Read concepts for one security and forward-fill each onto the trading calendar."""
+        sid, concept_dfs = self._read_concepts(security_id, concepts)
+        joined = {
+            concept: calendar.join_asof(df, on="Date", strategy="backward").get_column(sid)
+            for concept, df in concept_dfs.items()
+        }
+        return sid, joined
+
+    def build_raw_batch(
+        self,
+        field_concepts: Sequence[tuple[str, str]],
+        trading_days: list[date],
+        security_ids: list[str],
+    ) -> dict[str, pl.DataFrame]:
+        """Build wide tables for multiple raw fundamental concepts in a single Parquet pass."""
+        if not field_concepts:
+            return {}
+
+        calendar = pl.DataFrame({"Date": pl.Series(trading_days, dtype=pl.Date)}).sort("Date")
+        concept_to_fields: dict[str, list[str]] = {}
+        results_by_field: dict[str, dict[str, pl.Series]] = {}
+        for field_name, concept in field_concepts:
+            concept_to_fields.setdefault(concept, []).append(field_name)
+            results_by_field[field_name] = {}
+
+        requested_concepts = tuple(concept_to_fields)
+
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            futures = {
+                pool.submit(
+                    self._read_and_join_concepts, sid, requested_concepts, calendar
+                ): sid
+                for sid in security_ids
+            }
+            for future in as_completed(futures):
+                sid, joined = future.result()
+                for concept, series in joined.items():
+                    for field_name in concept_to_fields[concept]:
+                        results_by_field[field_name][sid] = series
+
+        return {
+            field_name: calendar.with_columns(
+                series_by_sid[sid] for sid in sorted(series_by_sid)
+            )
+            for field_name, series_by_sid in results_by_field.items()
+        }
 
     def build_raw(
         self,

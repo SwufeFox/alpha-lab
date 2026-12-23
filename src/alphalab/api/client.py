@@ -10,7 +10,12 @@ import polars as pl
 
 from alphalab.api.data.calendar_master import CalendarMaster
 from alphalab.api.data.security_master import SecurityMaster
-from alphalab.api.exceptions import ConfigurationError, DataNotFoundError, ValidationError
+from alphalab.api.exceptions import (
+    ConfigurationError,
+    DataNotFoundError,
+    StorageError,
+    ValidationError,
+)
 from alphalab.api.backend import StorageBackend
 from alphalab.api.types import SecurityInfo
 
@@ -108,30 +113,45 @@ class AlphaLabClient:
                 f"Valid fields: {sorted(VALID_FIELD_NAMES)[:10]}..."
             )
 
-        # Read feature file
+        # Scan feature file lazily and inspect schema once
         path = f"data/features/{field}.arrow"
-        df = self._storage.read_ipc(path)
+        lf = self._storage.scan_ipc(path)
+        try:
+            schema = lf.collect_schema()
+        except Exception as e:
+            raise StorageError("scan_ipc", path, e) from e
 
-        # Cast date if needed
-        if "Date" in df.columns and df.schema["Date"] == pl.String:
-            df = df.with_columns(pl.col("Date").str.to_date())
+        available_cols = set(schema.names())
+        has_date = "Date" in available_cols
 
-        # Filter date range
-        if "Date" in df.columns:
-            df = df.filter(
+        # Project requested security_id columns before collecting rows
+        rename_map: dict[str, str] | None = None
+        if sid_to_symbol is not None:
+            sid_cols = [sid for sid in sid_to_symbol if sid in available_cols]
+            if not sid_cols:
+                raise DataNotFoundError("features", f"field={field}")
+            lf = lf.select("Date", *sid_cols)
+            rename_map = {sid: sid_to_symbol[sid] for sid in sid_cols}
+
+        # Cast date if needed and push down date filter into lazy scan
+        if has_date:
+            if schema["Date"] == pl.String:
+                lf = lf.with_columns(pl.col("Date").str.to_date())
+            lf = lf.filter(
                 (pl.col("Date") >= start) & (pl.col("Date") <= end)
             )
 
-        # Map security_id columns to symbols
-        if sid_to_symbol is not None:
-            sid_cols = [sid for sid in sid_to_symbol if sid in df.columns]
-            if not sid_cols:
-                raise DataNotFoundError("features", f"field={field}")
-            df = df.select("Date", *sid_cols)
-            rename_map = {sid: sid_to_symbol[sid] for sid in sid_cols}
-            df = df.rename(rename_map)
+        if rename_map is not None:
+            lf = lf.rename(rename_map)
 
-        return df.sort("Date")
+        lf = lf.sort("Date")
+
+        try:
+            return lf.collect()
+        except pl.exceptions.ColumnNotFoundError:
+            raise
+        except Exception as e:
+            raise StorageError("scan_ipc", path, e) from e
 
     def get(
         self,

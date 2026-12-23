@@ -2,7 +2,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
 import json
+from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 
 import pytest
 from fastapi.testclient import TestClient
@@ -182,6 +185,406 @@ def test_dashboard_html_accessibility_semantics(client):
     assert 'id="submit-alpha" type="button" aria-describedby="submission-status" disabled' in html
     assert 'id="submission-status" class="submission-status live-hidden" role="status" aria-live="polite"></span>' in html
     assert 'id="stale-results" class="stale-results live-hidden" role="status" aria-live="polite"></p>' in html
+    assert 'id="correlation-status" class="correlation-status live-hidden" role="status" aria-live="polite"></p>' in html
+
+
+def test_dashboard_correlation_live_region_and_cancellation_behavior():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute dashboard frontend behavior tests")
+
+    app_js = Path(__file__).resolve().parents[3] / "src" / "alphalab" / "dashboard" / "static" / "app.js"
+    harness = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+class MockClassList {
+  constructor(initial = []) {
+    this._set = new Set(initial);
+  }
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this._set.has(name)) { this._set.delete(name); return false; }
+      this._set.add(name); return true;
+    }
+    if (force) { this._set.add(name); return true; }
+    this._set.delete(name); return false;
+  }
+  contains(name) { return this._set.has(name); }
+}
+
+class MockElement {
+  constructor(tag, id = "", classes = [], attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.classList = new MockClassList(classes);
+    this._attrs = new Map(Object.entries(attrs));
+    this._listeners = new Map();
+    this.children = [];
+    this.parentElement = null;
+    this.hidden = false;
+    this.disabled = false;
+    this.readOnly = false;
+    this.value = "";
+    this.textContent = "";
+    this.options = [];
+    this.min = "";
+    this.max = "";
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.scrollWidth = 0;
+    this.validationMessage = "";
+  }
+  get className() { return [...this.classList._set].join(" "); }
+  set className(val) { this.classList = new MockClassList(String(val).split(/\s+/).filter(Boolean)); }
+  get lastElementChild() { return this.children[this.children.length - 1] ?? null; }
+  setAttribute(name, value) { this._attrs.set(name, String(value)); }
+  getAttribute(name) { return this._attrs.has(name) ? this._attrs.get(name) : null; }
+  hasAttribute(name) { return this._attrs.has(name); }
+  removeAttribute(name) { this._attrs.delete(name); }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  dispatch(type, event = {}) {
+    const fns = this._listeners.get(type) ?? [];
+    return Promise.all(fns.map(fn => fn({target: this, preventDefault() {}, ...event})));
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node && typeof node === "object") {
+        if (node._isFragment) {
+          this.append(...node.children);
+        } else {
+          node.parentElement = this;
+          this.children.push(node);
+        }
+      }
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.options = [];
+    this.append(...nodes);
+    if (this.tagName === "SELECT") {
+      this.options = this.children.filter(c => c.tagName === "OPTION");
+    }
+  }
+  add(option) {
+    option.parentElement = this;
+    this.children.push(option);
+    this.options.push(option);
+  }
+  insertCell() {
+    const td = new MockElement("td");
+    this.append(td);
+    return td;
+  }
+  closest(selector) {
+    const target = selector.toUpperCase();
+    let cur = this;
+    while (cur) {
+      if (cur.tagName === target) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  checkValidity() { return true; }
+  focus() {}
+  matches() { return false; }
+  getBoundingClientRect() { return {width: 0, height: 0, left: 0}; }
+}
+
+class MockOption extends MockElement {
+  constructor(text = "", value = "") {
+    super("option");
+    this.textContent = text;
+    this.value = String(value);
+  }
+}
+
+const ids = [
+  "alpha-select", "new-alpha", "status", "save-version", "run", "shortcut", "error", "retry",
+  "active-alpha", "editor-state", "highlight", "expression", "run-settings", "universe",
+  "start-date", "end-date", "alpha-name", "category", "tags", "metadata", "save-details",
+  "delete-alpha", "version-select", "version-date", "submit-alpha", "submission-status",
+  "preview-empty", "preview", "preview-select", "preview-date", "preview-rows", "stale-results",
+  "pnl-summary", "pnl-total", "pnl-chart", "chart-empty", "pnl-point", "point-controls",
+  "point-date", "point-cumulative", "point-daily", "metrics-empty", "metrics", "overview-metrics",
+  "yearly-rows", "correlation-context", "correlation-status", "correlation-empty", "correlations", "correlation-rows",
+];
+
+const elements = new Map();
+const selectIds = new Set(["alpha-select", "universe", "version-select", "preview-select"]);
+for (const id of ids) {
+  const tag = selectIds.has(id) ? "select" : id === "expression" ? "textarea" : "div";
+  const classes = ["error", "submission-status", "stale-results", "correlation-status"].includes(id)
+    ? [id, "live-hidden"] : [];
+  elements.set(id, new MockElement(tag, id, classes));
+}
+
+const correlationSection = new MockElement("section", "correlation-section");
+for (const id of ["correlation-context", "correlation-status", "correlation-empty", "correlations"]) {
+  correlationSection.append(elements.get(id));
+}
+elements.get("correlation-context").hidden = true;
+elements.get("correlations").hidden = true;
+elements.get("correlation-empty").textContent = "Run an expression to check correlation with saved alphas.";
+
+const codeWrap = new MockElement("div");
+codeWrap.append(elements.get("highlight"), elements.get("expression"));
+
+const docListeners = new Map();
+const document = {
+  body: new MockElement("body"),
+  documentElement: new MockElement("html"),
+  activeElement: null,
+  fonts: {ready: Promise.resolve()},
+  getElementById(id) { return elements.get(id) ?? null; },
+  createElement(tag) { return new MockElement(tag); },
+  createDocumentFragment() { return {_isFragment: true, children: [], append(...n) { this.children.push(...n); }}; },
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+};
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return {promise, resolve, reject};
+}
+
+function jsonResponse(data, status = 200) {
+  return {ok: status >= 200 && status < 300, status, json: async () => data};
+}
+
+const configData = {startDate: "2024-01-01", endDate: "2024-01-10", universes: ["TOP3000"]};
+const alphaRows = [
+  {id: "a1", name: "Alpha One", category: "price", tags: [], status: "draft"},
+  {id: "a2", name: "Alpha Two", category: "price", tags: [], status: "draft"},
+];
+const versionByAlpha = {
+  a1: [{id: "v1", version: 1, expression: "close", universe: "TOP3000", startDate: "2024-01-01", endDate: "2024-01-10", created_at: "2024-01-10T00:00:00Z"}],
+  a2: [{id: "v2", version: 1, expression: "-close", universe: "TOP3000", startDate: "2024-01-01", endDate: "2024-01-10", created_at: "2024-01-10T00:00:00Z"}],
+};
+
+let pendingCorrelations = [];
+let nextVersionNum = 2;
+
+async function mockFetch(url, options = {}) {
+  const method = options.method || "GET";
+  if (url === "/api/config") return jsonResponse(configData);
+  if (url === "/api/alphas" && method === "GET") return jsonResponse(alphaRows);
+  const vMatch = url.match(/^\/api\/alphas\/([^/]+)\/versions$/);
+  if (vMatch && method === "GET") return jsonResponse(versionByAlpha[vMatch[1]] ?? []);
+  if (vMatch && method === "POST") {
+    const body = JSON.parse(options.body);
+    return jsonResponse({id: `v-new-${nextVersionNum}`, version: nextVersionNum++, created_at: "2024-01-11T00:00:00Z", ...body}, 201);
+  }
+  const cMatch = url.match(/^\/api\/alphas\/([^/]+)\/correlations$/);
+  if (cMatch && method === "GET") {
+    const gate = deferred();
+    const record = {alphaId: cMatch[1], signal: options.signal, aborted: false, gate};
+    if (options.signal) {
+      options.signal.addEventListener("abort", () => {
+        record.aborted = true;
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        gate.reject(err);
+      });
+    }
+    pendingCorrelations.push(record);
+    return gate.promise;
+  }
+  if (url === "/api/evaluate" && method === "POST") {
+    return jsonResponse({
+      pnl: [],
+      metrics: {sharpe: 1.5, turnover: 0.2, fitness: 1.1, returns: 0.1, drawdown: 0.05, margin_bps: 12},
+      yearly: [],
+      preview: [],
+      correlations: [{id: "s1", name: "Submitted", correlation: 0.35, blocking: false}],
+    });
+  }
+  throw new Error(`Unexpected fetch: ${method} ${url}`);
+}
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+const sandbox = {
+  window: {confirm: () => true, devicePixelRatio: 1},
+  document,
+  navigator: {platform: "Linux"},
+  HTMLElement: MockElement,
+  Option: MockOption,
+  ResizeObserver: class { observe() {} },
+  AbortController,
+  fetch: mockFetch,
+  getComputedStyle: () => ({getPropertyValue: () => "#6c7f93"}),
+  Intl,
+  console,
+  setTimeout,
+  clearTimeout,
+};
+sandbox.globalThis = sandbox;
+
+const source = fs.readFileSync(process.argv[1], "utf8");
+vm.runInNewContext(source, sandbox, {filename: "app.js"});
+
+(async () => {
+  await flush();
+  await flush();
+
+  const statusEl = elements.get("correlation-status");
+  const contextEl = elements.get("correlation-context");
+  const emptyEl = elements.get("correlation-empty");
+  const tableWrap = elements.get("correlations");
+  const errorEl = elements.get("error");
+  const alphaSelect = elements.get("alpha-select");
+
+  // 1. selectAlpha() triggers loading announcement, aria-busy, and non-stale empty text.
+  alphaSelect.value = "a1";
+  await alphaSelect.dispatch("change");
+  await flush();
+
+  assert.equal(pendingCorrelations.length, 1);
+  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assert.equal(statusEl.textContent, "Checking correlations for latest saved version…");
+  assert.equal(statusEl.classList.contains("live-hidden"), false);
+  assert.equal(emptyEl.textContent, "Checking correlations for latest saved version…");
+  assert.equal(emptyEl.hidden, true);
+
+  // 2. Blocking correlation completion clears aria-busy and announces blocking summary.
+  pendingCorrelations[0].gate.resolve(jsonResponse([
+    {id: "sub-1", name: "Submitted A", correlation: 0.91, blocking: true},
+    {id: "sub-2", name: "Submitted B", correlation: 0.25, blocking: false},
+  ]));
+  await flush();
+  await flush();
+
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.textContent, "Correlations loaded: 1 blocking submission");
+  assert.equal(statusEl.classList.contains("live-hidden"), false);
+  assert.equal(contextEl.hidden, false);
+  assert.equal(contextEl.textContent, "Latest saved version (version 1)");
+  assert.equal(tableWrap.hidden, false);
+
+  // 3. Non-blocking correlation completion announces non-blocking summary.
+  alphaSelect.value = "a2";
+  await alphaSelect.dispatch("change");
+  await flush();
+  assert.equal(pendingCorrelations.length, 2);
+  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assert.equal(statusEl.textContent, "Checking correlations for latest saved version…");
+
+  pendingCorrelations[1].gate.resolve(jsonResponse([
+    {id: "sub-1", name: "Submitted A", correlation: 0.21, blocking: false},
+    {id: "sub-2", name: "Submitted B", correlation: 0.34, blocking: false},
+  ]));
+  await flush();
+  await flush();
+
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.textContent, "Correlations loaded: 2 checked, none blocking");
+  assert.equal(statusEl.classList.contains("live-hidden"), false);
+
+  // 4. Error handling clears aria-busy, hides #correlation-status, and surfaces #error alert.
+  alphaSelect.value = "a1";
+  await alphaSelect.dispatch("change");
+  await flush();
+  assert.equal(pendingCorrelations.length, 3);
+  pendingCorrelations[2].gate.resolve(jsonResponse({detail: "Correlation backend failed"}, 500));
+  await flush();
+  await flush();
+
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.textContent, "");
+  assert.equal(statusEl.classList.contains("live-hidden"), true);
+  assert.equal(errorEl.textContent, "Correlation backend failed");
+  assert.equal(errorEl.classList.contains("live-hidden"), false);
+  assert.equal(emptyEl.hidden, false);
+  assert.equal(emptyEl.textContent, "Run an expression to check correlation with saved alphas.");
+
+  // 5. Second selectAlpha() aborts first in-flight correlation request silently.
+  alphaSelect.value = "a2";
+  await alphaSelect.dispatch("change");
+  await flush();
+  const reqA2 = pendingCorrelations[3];
+  assert.equal(reqA2.alphaId, "a2");
+  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+
+  alphaSelect.value = "a1";
+  await alphaSelect.dispatch("change");
+  await flush();
+  assert.equal(reqA2.aborted, true);
+  assert.equal(errorEl.textContent, "");
+  assert.equal(pendingCorrelations.length, 5);
+  assert.equal(pendingCorrelations[4].alphaId, "a1");
+  pendingCorrelations[4].gate.resolve(jsonResponse([]));
+  await flush();
+  await flush();
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.textContent, "Correlations loaded: none available");
+  assert.equal(emptyEl.hidden, false);
+  assert.equal(emptyEl.textContent, "No correlations available for this check.");
+
+  // 6. evaluate() aborts in-flight correlation request and clears live status.
+  alphaSelect.value = "a2";
+  await alphaSelect.dispatch("change");
+  await flush();
+  const reqBeforeEval = pendingCorrelations[5];
+  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+
+  await elements.get("run").dispatch("click");
+  await flush();
+  await flush();
+  assert.equal(reqBeforeEval.aborted, true);
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.textContent, "");
+  assert.equal(statusEl.classList.contains("live-hidden"), true);
+  assert.equal(contextEl.textContent, "Last run");
+
+  // 7. saveVersion() aborts in-flight correlation request silently.
+  alphaSelect.value = "a1";
+  await alphaSelect.dispatch("change");
+  await flush();
+  const reqBeforeSave = pendingCorrelations[6];
+  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+
+  await elements.get("save-version").dispatch("click");
+  await flush();
+  await flush();
+  assert.equal(reqBeforeSave.aborted, true);
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.textContent, "");
+  assert.equal(statusEl.classList.contains("live-hidden"), true);
+  assert.equal(errorEl.textContent, "");
+
+  // 8. resetDraft() via #new-alpha aborts in-flight correlation request silently.
+  alphaSelect.value = "a2";
+  await alphaSelect.dispatch("change");
+  await flush();
+  const reqBeforeReset = pendingCorrelations[7];
+  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+
+  await elements.get("new-alpha").dispatch("click");
+  await flush();
+  await flush();
+  assert.equal(reqBeforeReset.aborted, true);
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.textContent, "");
+  assert.equal(statusEl.classList.contains("live-hidden"), true);
+  assert.equal(errorEl.textContent, "");
+  assert.equal(emptyEl.hidden, false);
+  assert.equal(emptyEl.textContent, "Run an expression to check correlation with saved alphas.");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    result = subprocess.run([node, "-e", harness, str(app_js)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"Frontend test failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 
 def test_validation_and_missing_data(client, tmp_path):
@@ -400,4 +803,79 @@ def test_dashboard_simulation_run_skips_weights(storage, monkeypatch):
     result, _ = sim.run(req, preview=False)
     assert seen == [(False, ["date"])]
     assert result.weights.columns == ["date"]
+
+
+def test_warm_correlations_for_series_skips_submitted_pnl_json_loads(client, storage, monkeypatch):
+    import polars as pl
+    import alphalab.brain.journal.repository as repo_module
+    from alphalab.dashboard.app import SubmittedCorrelationCache, _correlations_for_series
+
+    alpha = make_alpha(client, "Submitted")
+    path = f"/api/alphas/{alpha['id']}"
+    assert client.post(f"{path}/versions", json=QUERY).status_code == 201
+    assert client.post(f"{path}/submit").status_code == 200
+
+    # First evaluate warms the app-level correlation cache
+    first_eval = client.post("/api/evaluate", json=QUERY)
+    assert first_eval.status_code == 200
+    expected = first_eval.json()["correlations"]
+    assert len(expected) == 1
+
+    pnl_loads_calls = 0
+    orig_loads = repo_module.json.loads
+
+    def tracking_loads(raw, *args, **kwargs):
+        nonlocal pnl_loads_calls
+        if isinstance(raw, str) and '"ret"' in raw:
+            pnl_loads_calls += 1
+        return orig_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(repo_module.json, "loads", tracking_loads)
+
+    # Warm HTTP /api/evaluate call does not parse submitted pnl_data JSON
+    second_eval = client.post("/api/evaluate", json=QUERY)
+    assert second_eval.status_code == 200
+    assert second_eval.json()["correlations"] == expected
+    assert pnl_loads_calls == 0
+
+    # Direct warm calls to _correlations_for_series with a cache do not parse submitted pnl_data JSON
+    cache = SubmittedCorrelationCache()
+    series = pl.Series("pnl", [0.0, 0.0, -2.0, 8 / 3, 2 / 3, 16 / 3], dtype=pl.Float64)
+    with closing(AlphaRepository(storage / "alphas" / "alphas.db", initialize=False)) as repo:
+        _, cold_resp = _correlations_for_series(repo, series, 1.5, DAYS, cache=cache)
+        assert pnl_loads_calls == 1
+        _, warm_resp = _correlations_for_series(repo, series, 1.5, DAYS, cache=cache)
+        assert pnl_loads_calls == 1
+        assert warm_resp == cold_resp
+
+
+def test_dashboard_correlation_cache_invalidates_on_submit_delete_and_external_write(client, storage):
+    # Warm cache when no alphas are submitted yet
+    assert client.post("/api/evaluate", json=QUERY).json()["correlations"] == []
+
+    # 1. Submitting via dashboard invalidates cache
+    first = make_alpha(client, "First")
+    first_path = f"/api/alphas/{first['id']}"
+    first_ver = client.post(f"{first_path}/versions", json=QUERY).json()
+    assert client.post(f"{first_path}/submit").status_code == 200
+
+    after_submit = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert [item["id"] for item in after_submit] == [first_ver["id"]]
+
+    # 2. External SQLite write (e.g. separate CLI process) invalidates cache on next request
+    pnl = client.post("/api/evaluate", json=QUERY).json()["pnl"]
+    ext_pnl = [{"date": pt["date"], "ret": -pt["pnl"]} for pt in pnl]
+    with closing(AlphaRepository(storage / "alphas" / "alphas.db")) as external_repo:
+        external_repo.create_alpha(Alpha(id="ext", name="External", status="submitted"))
+        external_repo.create_version(Version(
+            id="ext-v1", alpha_id="ext", version_num=1, expression="-close", sharpe=2.0, pnl_data=ext_pnl,
+        ))
+
+    after_external = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert {item["id"] for item in after_external} == {first_ver["id"], "ext-v1"}
+
+    # 3. Deleting a submitted alpha via dashboard invalidates cache
+    assert client.delete(first_path).status_code == 204
+    after_delete = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert [item["id"] for item in after_delete] == ["ext-v1"]
 

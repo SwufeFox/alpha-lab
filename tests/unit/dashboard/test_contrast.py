@@ -3,6 +3,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[3]
 DASHBOARD_CSS = ROOT / "src" / "alphalab" / "dashboard" / "static" / "styles.css"
+DASHBOARD_HTML = ROOT / "src" / "alphalab" / "dashboard" / "static" / "index.html"
 DASHBOARD_JS = ROOT / "src" / "alphalab" / "dashboard" / "static" / "app.js"
 DOCS_CSS = ROOT / "pages" / "public" / "styles.css"
 
@@ -62,6 +63,35 @@ def test_dashboard_chart_reads_zero_line_token_with_fallback():
     js = DASHBOARD_JS.read_text(encoding="utf-8")
     assert 'getComputedStyle(document.documentElement).getPropertyValue("--chart-zero-line").trim() || "#6c7f93"' in js
     assert '"#a1b5c8"' not in js
+
+
+def test_dashboard_form_instructions_and_placeholder_contrast():
+    css = DASHBOARD_CSS.read_text(encoding="utf-8")
+    html = DASHBOARD_HTML.read_text(encoding="utf-8")
+    tokens = parse_css_vars(css, ":root")
+
+    assert contrast_ratio(tokens["--muted"], tokens["--surface"]) >= 4.5
+    assert re.search(
+        r"input::placeholder\s*\{[^}]*color:\s*var\(--muted\);[^}]*opacity:\s*1;",
+        css,
+    )
+    assert re.search(
+        r"\.field-hint\s*\{[^}]*color:\s*var\(--muted\);[^}]*font-size:\s*var\(--text-sm\);[^}]*font-weight:\s*400;",
+        css,
+    )
+    assert re.search(r"\.field-required\s*\{[^}]*font-weight:\s*400;", css)
+
+    forced_colors = re.search(r"@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?)\n\}", css)
+    assert forced_colors, "@media (forced-colors: active) block not found"
+    assert re.search(r"input::placeholder\s*\{[^}]*color:\s*CanvasText;", forced_colors.group(1))
+
+    assert (
+        '<label class="field"><span>Name <span class="field-required" aria-hidden="true">(required)</span></span>'
+        '<input id="alpha-name" type="text" autocomplete="off" aria-required="true"></label>'
+    ) in html
+    assert '<label for="tags">Tags</label>' in html
+    assert '<input id="tags" type="text" autocomplete="off" aria-describedby="tags-hint">' in html
+    assert '<p id="tags-hint" class="field-hint">Separate tags with commas.</p>' in html
 
 
 def test_docs_interactive_boundary_and_button_tokens_and_contrast():

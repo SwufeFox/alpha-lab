@@ -330,28 +330,48 @@ def _window_rows(d64: np.ndarray, rows: np.ndarray, days: int) -> tuple[np.ndarr
     return lo, d64[0] <= d64[rows] - np.timedelta64(days, "D")
 
 
+def _optionable_from_arrays(d64: np.ndarray, names: list[int], seen_sec: np.ndarray, seen_d64: np.ndarray,
+                            last_seen: np.datetime64 | None) -> np.ndarray:
+    """Vectorized core of ``optionable`` operating on pre-extracted NumPy arrays."""
+    n_dates, n_names = len(d64), len(names)
+    if n_dates == 0 or n_names == 0:
+        return np.zeros((n_dates, n_names), dtype=bool)
+    if seen_sec.size == 0:
+        return np.zeros((n_dates, n_names), dtype=bool)
+    name_arr = np.asarray(names, dtype=np.int64)
+    order = np.argsort(name_arr)
+    sorted_names = name_arr[order]
+    pos_sec = np.searchsorted(sorted_names, seen_sec)
+    in_names = (pos_sec < n_names) & (sorted_names[np.minimum(pos_sec, n_names - 1)] == seen_sec)
+    cum = np.zeros((n_dates + 1, n_names), dtype=np.int32)
+    if in_names.any():
+        sel_d = seen_d64[in_names]
+        jj = order[pos_sec[in_names]]
+        pos_d = np.searchsorted(d64, sel_d)
+        in_dates = (pos_d < n_dates) & (d64[np.minimum(pos_d, n_dates - 1)] == sel_d)
+        if in_dates.any():
+            cum[pos_d[in_dates] + 1, jj[in_dates]] = 1
+            np.cumsum(cum, axis=0, out=cum)
+    rows = np.arange(n_dates)
+    lo, _ = _window_rows(d64, rows, OPTIONABLE_DAYS)
+    mask = (cum[rows + 1] - cum[lo]) > 0
+    if last_seen is not None:
+        after = np.where(d64 > last_seen)[0]
+        if after.size and after[0] > 0:
+            mask[after] = mask[after[0] - 1]
+    return mask
+
+
 def optionable(dates: list[dt.date], names: list[int], seen: pl.DataFrame) -> np.ndarray:
     """Boolean (sessions x names): an ``opvold`` row (``seen``: sec_id, date) within the last OPTIONABLE_DAYS
     calendar days; sessions after the last ``opvold`` date carry the state of that date."""
     d64 = np.array(dates, dtype="datetime64[D]")
-    col = {n: j for j, n in enumerate(names)}
-    hit = np.zeros((len(dates), len(names)), dtype=np.float64)
-    pos = {d: i for i, d in enumerate(dates)}
-    s = seen.filter(pl.col("sec_id").is_in(names))
-    ii = np.array([pos.get(d, -1) for d in s["date"].to_list()], dtype=np.int64)
-    jj = np.array([col[n] for n in s["sec_id"].to_list()], dtype=np.int64)
-    ok = ii >= 0
-    hit[ii[ok], jj[ok]] = 1.0
-    cum = np.vstack([np.zeros((1, len(names))), np.cumsum(hit, axis=0)])
-    rows = np.arange(len(dates))
-    lo, _ = _window_rows(d64, rows, OPTIONABLE_DAYS)
-    mask = (cum[rows + 1] - cum[lo]) > 0
-    if not seen.is_empty():
-        last = np.datetime64(max(seen["date"].to_list()), "D")
-        after = np.where(d64 > last)[0]
-        if after.size and after[0] > 0:
-            mask[after] = mask[after[0] - 1]
-    return mask
+    if seen.is_empty():
+        return np.zeros((len(d64), len(names)), dtype=bool)
+    seen_sec = seen["sec_id"].cast(pl.Int64).to_numpy()
+    seen_d64 = seen["date"].to_numpy().astype("datetime64[D]", copy=False)
+    last_seen = seen_d64.max()
+    return _optionable_from_arrays(d64, names, seen_sec, seen_d64, last_seen)
 
 
 def hv_fields(dates: list[dt.date], ret: np.ndarray, high: np.ndarray, low: np.ndarray, rows: np.ndarray,
@@ -466,6 +486,53 @@ def _wide_year(paths: dict[int, Path], years: list[int]) -> pl.DataFrame:
     return pl.concat([pl.read_parquet(paths[y]) for y in years if y in paths], how="diagonal").sort("date")
 
 
+def _date_index_map(target_d64: np.ndarray, frame: pl.DataFrame) -> np.ndarray:
+    """Map sorted ``target_d64`` dates to row indices in ``frame`` (sorted ascending by ``date``); -1 when missing."""
+    n = len(target_d64)
+    if n == 0 or frame.is_empty() or "date" not in frame.columns:
+        return np.full(n, -1, dtype=np.int64)
+    src_d64 = frame["date"].to_numpy().astype("datetime64[D]", copy=False)
+    idx = np.searchsorted(src_d64, target_d64)
+    matched = (idx < len(src_d64)) & (src_d64[np.minimum(idx, len(src_d64) - 1)] == target_d64)
+    return np.where(matched, idx, -1).astype(np.int64)
+
+
+def _extract_chunk(frame: pl.DataFrame, cols: list[str], col_set: set[str],
+                   date_map: np.ndarray | None, n_dates: int) -> np.ndarray:
+    """Extract ``cols`` from wide ``frame`` aligned to ``n_dates`` rows via ``date_map`` (or directly if ``None``)."""
+    n_cols = len(cols)
+    if n_dates == 0 or n_cols == 0:
+        return np.empty((n_dates, n_cols), dtype=np.float64)
+    present_idx = [j for j, c in enumerate(cols) if c in col_set]
+    if not present_idx:
+        return np.full((n_dates, n_cols), np.nan, dtype=np.float64)
+    if date_map is not None:
+        valid = date_map >= 0
+        if not valid.any():
+            return np.full((n_dates, n_cols), np.nan, dtype=np.float64)
+    present_cols = [cols[j] for j in present_idx]
+    sub = frame.select([pl.col(c).cast(pl.Float64).fill_null(np.nan) for c in present_cols]).to_numpy()
+    if date_map is None:
+        if len(present_idx) == n_cols:
+            return sub
+        out = np.full((n_dates, n_cols), np.nan, dtype=np.float64)
+        out[:, present_idx] = sub
+        return out
+    if len(present_idx) == n_cols:
+        if valid.all():
+            if n_dates == frame.height and np.array_equal(date_map, np.arange(n_dates)):
+                return sub
+            return sub[date_map]
+        out = np.full((n_dates, n_cols), np.nan, dtype=np.float64)
+        out[valid] = sub[date_map[valid]]
+        return out
+    out = np.full((n_dates, n_cols), np.nan, dtype=np.float64)
+    aligned = np.full((n_dates, len(present_idx)), np.nan, dtype=np.float64)
+    aligned[valid] = sub[date_map[valid]]
+    out[:, present_idx] = aligned
+    return out
+
+
 def build_features_option8(client: LakeClient, years: range = DEFAULT_YEARS, fields: set[str] | None = None,
                            workers: int = SKEW_WORKERS, skew_buckets: int = SKEW_BUCKETS,
                            skew_chunk_rows: int = SKEW_CHUNK_ROWS) -> list[str]:
@@ -556,22 +623,38 @@ def build_features_option8(client: LakeClient, years: range = DEFAULT_YEARS, fie
             ys = [y for y in (year - 1, year)]
             ret = _wide_year(price_paths["returns"], ys)
             dates = ret["date"].to_list()
+            d64 = np.array(dates, dtype="datetime64[D]")
             rows = np.array([i for i, x in enumerate(dates) if x.year == year])
             names = [c for c in ret.columns if c != "date" and ret[c][int(rows[0]):].null_count() < len(rows)]
             hi_w = _wide_year(price_paths["high"], ys)
             lo_w = _wide_year(price_paths["low"], ys)
+            ret_cols, hi_cols, lo_cols = set(ret.columns), set(hi_w.columns), set(lo_w.columns)
+            hi_map, lo_map = _date_index_map(d64, hi_w), _date_index_map(d64, lo_w)
             seen = opv.select("sec_id", "date").unique() if opv is not None else pl.DataFrame()
+            if seen.height:
+                seen_sec = seen["sec_id"].cast(pl.Int64).to_numpy()
+                seen_d64 = seen["date"].to_numpy().astype("datetime64[D]", copy=False)
+                last_seen: np.datetime64 | None = seen_d64.max()
+            else:
+                seen_sec = np.empty(0, dtype=np.int64)
+                seen_d64 = np.empty(0, dtype="datetime64[D]")
+                last_seen = None
+            n_dates = len(dates)
             parts: dict[str, list[np.ndarray]] = {f: [] for f in hv_want}
             for c0 in range(0, len(names), SEC_CHUNK):
                 cols = names[c0:c0 + SEC_CHUNK]
-
-                def arr(w: pl.DataFrame) -> np.ndarray:
-                    w = w.join(pl.DataFrame({"date": dates}), on="date", how="right").sort("date")
-                    return np.column_stack([w[c].cast(pl.Float64).fill_null(np.nan).to_numpy() if c in w.columns
-                                            else np.full(len(dates), np.nan) for c in cols])
-
-                vals = hv_fields(dates, arr(ret), arr(hi_w), arr(lo_w), rows)
-                mask = optionable(dates, [int(c) for c in cols], seen)[rows] if seen.height else np.ones((len(rows), len(cols)), bool)
+                vals = hv_fields(
+                    dates,
+                    _extract_chunk(ret, cols, ret_cols, None, n_dates),
+                    _extract_chunk(hi_w, cols, hi_cols, hi_map, n_dates),
+                    _extract_chunk(lo_w, cols, lo_cols, lo_map, n_dates),
+                    rows,
+                )
+                mask = (
+                    _optionable_from_arrays(d64, [int(c) for c in cols], seen_sec, seen_d64, last_seen)[rows]
+                    if seen.height
+                    else np.ones((len(rows), len(cols)), bool)
+                )
                 for f in hv_want:
                     parts[f].append(np.where(mask, vals[f], np.nan))
             for f in hv_want:
