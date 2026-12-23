@@ -39,8 +39,20 @@ def _normalize_ticker(ticker: str) -> str:
     return ticker.replace('.', '').replace('-', '').upper()
 
 
-# Fallback lock for lazy lock initialization on SecurityMaster.__new__ instances
+def _parse_date(day: str) -> dt.date:
+    """Parse YYYY-MM-DD date string using fast C fromisoformat with strptime fallback."""
+    try:
+        return dt.date.fromisoformat(day)
+    except ValueError:
+        return dt.datetime.strptime(day, '%Y-%m-%d').date()
+
+
+# Fallback locks for lazy lock initialization on SecurityMaster.__new__ instances
 _SEC_EXCHANGE_INIT_LOCK = threading.Lock()
+_INDEX_INIT_LOCK = threading.Lock()
+
+# Lightweight index entry: (security_id, symbol, start_date, end_date, row_idx)
+_IndexEntry = Tuple[Optional[int], Optional[str], Optional[dt.date], Optional[dt.date], int]
 
 
 # OpenFIGI rate limits (with API key: 25 req/6s, 100 jobs/req)
@@ -229,10 +241,17 @@ class SecurityMaster:
 
         # Thread-safe cache and rate limiter for SEC exchange mapping
         self._sec_exchange_mapping: Optional[pl.DataFrame] = None
+        self._sec_ticker_to_cik_cache: Optional[Tuple[pl.DataFrame, Dict[str, str]]] = None
         self._sec_exchange_lock = threading.Lock()
         self._sec_rate_limiter = (
             sec_rate_limiter if sec_rate_limiter is not None else RateLimiter(max_rate=9.5)
         )
+
+        # Thread-safe lazy hash index cache keyed by (master_tb identity)
+        self._index_lock = threading.Lock()
+        self._index_cache: Optional[
+            Tuple[pl.DataFrame, Dict[str, List[_IndexEntry]], Dict[int, List[_IndexEntry]]]
+        ] = None
 
         if local_path is None:
             local_path = LOCAL_MASTER_PATH
@@ -348,9 +367,30 @@ class SecurityMaster:
                     })
 
             df = pl.DataFrame(records)
+            ticker_to_cik: Dict[str, str] = {}
+            for rec in records:
+                t = rec['ticker']
+                if t not in ticker_to_cik:
+                    ticker_to_cik[t] = rec['cik']
+            self._sec_ticker_to_cik_cache = (df, ticker_to_cik)
             self._sec_exchange_mapping = df
             self.logger.debug(f"Loaded {len(df)} tickers from SEC (with exchange)")
             return df
+
+    def _lookup_sec_cik(self, crsp_symbol: str) -> Optional[str]:
+        """Look up a CIK by normalized CRSP ticker from the cached SEC exchange mapping."""
+        sec_df = self._fetch_sec_exchange_mapping()
+        cache = getattr(self, "_sec_ticker_to_cik_cache", None)
+        if cache is not None and cache[0] is sec_df:
+            return cache[1].get(crsp_symbol)
+
+        ticker_to_cik: Dict[str, str] = {}
+        if not sec_df.is_empty():
+            for ticker, cik in zip(sec_df["ticker"].to_list(), sec_df["cik"].to_list()):
+                if ticker is not None and ticker not in ticker_to_cik:
+                    ticker_to_cik[ticker] = cik
+        self._sec_ticker_to_cik_cache = (sec_df, ticker_to_cik)
+        return ticker_to_cik.get(crsp_symbol)
 
     def _fetch_yfinance_metadata(self, tickers: List[str]) -> Dict[str, Dict[str, str]]:
         """
@@ -474,43 +514,114 @@ class SecurityMaster:
 
         return list(result.iter_rows())
 
+    @staticmethod
+    def _build_indexes(
+        df: pl.DataFrame,
+    ) -> Tuple[Dict[str, List[_IndexEntry]], Dict[int, List[_IndexEntry]]]:
+        """Build in-memory hash indexes keyed by symbol and security_id.
+
+        Preserves original master_tb row order inside each bucket so first-match
+        semantics stay identical to Polars .head(1).
+        """
+        cols = set(df.columns)
+        n = len(df)
+        sids = df["security_id"].to_list() if "security_id" in cols else [None] * n
+        syms = df["symbol"].to_list() if "symbol" in cols else [None] * n
+        start_dates = df["start_date"].to_list() if "start_date" in cols else [None] * n
+        end_dates = df["end_date"].to_list() if "end_date" in cols else [None] * n
+
+        by_symbol: Dict[str, List[_IndexEntry]] = {}
+        by_sid: Dict[int, List[_IndexEntry]] = {}
+
+        for row_idx, (sid, sym, sd, ed) in enumerate(zip(sids, syms, start_dates, end_dates)):
+            entry: _IndexEntry = (sid, sym, sd, ed, row_idx)
+            if sym is not None:
+                by_symbol.setdefault(sym, []).append(entry)
+            if sid is not None:
+                by_sid.setdefault(sid, []).append(entry)
+
+        return by_symbol, by_sid
+
+    def _ensure_indexes(
+        self,
+    ) -> Tuple[pl.DataFrame, Dict[str, List[_IndexEntry]], Dict[int, List[_IndexEntry]]]:
+        """Return (master_tb, by_symbol, by_sid), lazily building or rebuilding on DataFrame replacement."""
+        df = self.master_tb
+        cache = getattr(self, "_index_cache", None)
+        if cache is not None and cache[0] is df:
+            return cache
+
+        lock = getattr(self, "_index_lock", None)
+        if lock is None:
+            with _INDEX_INIT_LOCK:
+                lock = getattr(self, "_index_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._index_lock = lock
+
+        with lock:
+            df = self.master_tb
+            cache = getattr(self, "_index_cache", None)
+            if cache is not None and cache[0] is df:
+                return cache
+
+            by_symbol, by_sid = self._build_indexes(df)
+            cache = (df, by_symbol, by_sid)
+            self._index_cache = cache
+            return cache
+
+    def _lookup_sid_info(self, sid: int, day: str, info: str) -> Tuple[bool, object]:
+        """Look up a single field for a security_id on a given date using the hash index.
+
+        Returns (True, value) if a matching row exists (value may be None), or
+        (False, None) if no row matches.
+        """
+        date_obj = _parse_date(day)
+        df, _, by_sid = self._ensure_indexes()
+        if info not in df.columns:
+            raise pl.exceptions.ColumnNotFoundError(info)
+
+        sid_rows = by_sid.get(sid)
+        if sid_rows:
+            for _sid, _sym, sd, ed, row_idx in sid_rows:
+                if sd is not None and ed is not None and sd <= date_obj <= ed:
+                    return True, df.item(row_idx, info)
+        return False, None
+
     def auto_resolve(self, symbol: str, day: str) -> int:
         """
         Resolve an unmatched symbol to the security active on *day* that most
         recently used (or will use) *symbol*.
         """
-        date_check = dt.datetime.strptime(day, '%Y-%m-%d').date()
+        date_check = _parse_date(day)
+        _, by_symbol, by_sid = self._ensure_indexes()
 
-        candidates = (
-            self.master_tb.filter(pl.col('symbol').eq(symbol))
-            .select('security_id')
-            .unique()
-            .filter(pl.col('security_id').is_not_null())
-        )
+        # Collect unique non-null candidate security_ids and their first symbol usage interval
+        candidate_usage: Dict[int, Tuple[Optional[dt.date], Optional[dt.date]]] = {}
+        symbol_rows = by_symbol.get(symbol)
+        if symbol_rows:
+            for sid, _sym, sd, ed, _idx in symbol_rows:
+                if sid is not None and sid not in candidate_usage:
+                    candidate_usage[sid] = (sd, ed)
 
-        if candidates.is_empty():
+        if not candidate_usage:
             self.logger.debug(f"auto_resolve failed: symbol '{symbol}' never existed in security master")
             raise ValueError(f"Symbol '{symbol}' never existed in security master")
 
         # For each candidate, check if it was active on target date (under ANY symbol)
         active_securities = []
-        for candidate_sid in candidates['security_id']:
-            was_active = self.master_tb.filter(
-                pl.col('security_id').eq(candidate_sid),
-                pl.col('start_date').le(date_check),
-                pl.col('end_date').ge(date_check),
-            )
-            if was_active.is_empty():
+        for candidate_sid, (sym_start, sym_end) in candidate_usage.items():
+            sid_rows = by_sid.get(candidate_sid)
+            if not sid_rows or not any(
+                sd is not None and ed is not None and sd <= date_check <= ed
+                for _sid, _sym, sd, ed, _idx in sid_rows
+            ):
                 continue
-            symbol_usage = self.master_tb.filter(
-                pl.col('security_id').eq(candidate_sid),
-                pl.col('symbol').eq(symbol),
-            ).select(['start_date', 'end_date']).head(1)
 
             active_securities.append({
                 'sid': candidate_sid,
-                'symbol_start': symbol_usage['start_date'][0],
-                'symbol_end': symbol_usage['end_date'][0],
+                'symbol_start': sym_start,
+                'symbol_end': sym_end,
             })
 
         if len(active_securities) == 0:
@@ -537,14 +648,15 @@ class SecurityMaster:
             sid = best_match['sid']
             self.logger.debug(f"auto_resolve: Multiple candidates found, selected security_id={sid}")
 
-        try:
-            cik = self.sid_to_info(sid, day, info='cik')
-            company = self.sid_to_info(sid, day, info='company')
-            self.logger.debug(
-                f"auto_resolve triggered for symbol='{symbol}' ({company}) on date='{day}', sid={sid}, cik={cik}"
-            )
-        except Exception as e:
-            self.logger.debug(f"auto_resolve triggered for symbol='{symbol}', sid={sid}: {e}")
+        if self.logger.isEnabledFor(logging.DEBUG):
+            try:
+                cik = self.sid_to_info(sid, day, info='cik')
+                company = self.sid_to_info(sid, day, info='company')
+                self.logger.debug(
+                    f"auto_resolve triggered for symbol='{symbol}' ({company}) on date='{day}', sid={sid}, cik={cik}"
+                )
+            except Exception as e:
+                self.logger.debug(f"auto_resolve triggered for symbol='{symbol}', sid={sid}: {e}")
 
         return sid
 
@@ -554,26 +666,23 @@ class SecurityMaster:
 
         :param auto_resolve: If no exact match, resolve to the nearest security
         """
-        date_check = dt.datetime.strptime(day, '%Y-%m-%d').date()
+        date_check = _parse_date(day)
+        _, by_symbol, _ = self._ensure_indexes()
 
-        match = self.master_tb.filter(
-            pl.col('symbol').eq(symbol),
-            pl.col('start_date').le(date_check),
-            pl.col('end_date').ge(date_check),
-        )
+        symbol_rows = by_symbol.get(symbol)
+        if symbol_rows:
+            for sid, _sym, sd, ed, _idx in symbol_rows:
+                if sd is not None and ed is not None and sd <= date_check <= ed:
+                    if sid is None:
+                        raise ValueError(
+                            f"Symbol '{symbol}' found in security master for {day}, but security_id is None. "
+                            "This indicates corrupted data in the security master table."
+                        )
+                    return sid
 
-        if match.is_empty():
-            if auto_resolve:
-                return self.auto_resolve(symbol, day)
-            raise ValueError(f"Symbol {symbol} not found in day {day}")
-
-        result = match.head(1).select('security_id').item()
-        if result is None:
-            raise ValueError(
-                f"Symbol '{symbol}' found in security master for {day}, but security_id is None. "
-                "This indicates corrupted data in the security master table."
-            )
-        return result
+        if auto_resolve:
+            return self.auto_resolve(symbol, day)
+        raise ValueError(f"Symbol {symbol} not found in day {day}")
 
     def get_symbol_history(self, sid: int) -> List[Tuple[str, str, str]]:
         """
@@ -581,26 +690,34 @@ class SecurityMaster:
 
         Example: [('META', '2022-06-09', '2024-12-31'), ('FB', '2012-05-18', '2022-06-08')]
         """
-        hist = (
-            self.master_tb
-            .filter(pl.col('security_id').eq(sid))
-            .group_by('symbol')
-            .agg(pl.col('start_date').min(), pl.col('end_date').max())
-            .select(['symbol', 'start_date', 'end_date'])
-            .rows()
-        )
-        return [(sym, start.isoformat(), end.isoformat()) for sym, start, end in hist]
+        _, _, by_sid = self._ensure_indexes()
+        sid_rows = by_sid.get(sid)
+        if not sid_rows:
+            return []
+
+        bounds: Dict[Optional[str], Tuple[Optional[dt.date], Optional[dt.date]]] = {}
+        for _sid, sym, sd, ed, _idx in sid_rows:
+            if sym not in bounds:
+                bounds[sym] = (sd, ed)
+            else:
+                cur_min, cur_max = bounds[sym]
+                if sd is not None and (cur_min is None or sd < cur_min):
+                    cur_min = sd
+                if ed is not None and (cur_max is None or ed > cur_max):
+                    cur_max = ed
+                bounds[sym] = (cur_min, cur_max)
+
+        return [
+            (sym, start.isoformat(), end.isoformat())  # type: ignore[misc, union-attr]
+            for sym, (start, end) in bounds.items()
+        ]
 
     def sid_to_info(self, sid: int, day: str, info: str) -> object:
         """Look up a single field for a security_id on a given date."""
-        date_obj = dt.datetime.strptime(day, "%Y-%m-%d").date()
-        return (
-            self.master_tb.filter(
-                pl.col('security_id').eq(sid),
-                pl.col('start_date').le(date_obj),
-                pl.col('end_date').ge(date_obj),
-            ).select(info).head(1).item()
-        )
+        found, value = self._lookup_sid_info(sid, day, info)
+        if not found:
+            raise ValueError(f"No record found for security_id={sid} on {day}")
+        return value
 
     def save_local(self, path: Optional[Path] = None) -> None:
         """

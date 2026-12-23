@@ -58,10 +58,15 @@ class CIKResolver:
         # For 2025+, prefer SEC official mapping (current snapshot)
         if (year is not None and year >= 2025) or date_year >= 2025:
             try:
-                sec_map = self.security_master._fetch_sec_exchange_mapping()
-                sec_match = sec_map.filter(pl.col('ticker') == crsp_symbol).select('cik').head(1)
-                if not sec_match.is_empty():
-                    return sec_match.item()
+                if callable(getattr(type(self.security_master), "_lookup_sec_cik", None)):
+                    sec_cik = self.security_master._lookup_sec_cik(crsp_symbol)
+                    if sec_cik is not None:
+                        return sec_cik
+                else:
+                    sec_map = self.security_master._fetch_sec_exchange_mapping()
+                    sec_match = sec_map.filter(pl.col('ticker') == crsp_symbol).select('cik').head(1)
+                    if not sec_match.is_empty():
+                        return sec_match.item()
             except Exception as e:
                 self.logger.debug(f"SEC mapping lookup failed for {symbol}: {e}")
 
@@ -91,18 +96,25 @@ class CIKResolver:
                     continue
 
                 # Query master table for CIK at this date
-                master_tb = self.security_master.master_tb
-                cik_record = master_tb.filter(
-                    pl.col('security_id') == security_id,
-                    pl.col('start_date') <= dt.datetime.strptime(try_date, '%Y-%m-%d').date(),
-                    pl.col('end_date') >= dt.datetime.strptime(try_date, '%Y-%m-%d').date()
-                ).select('cik').head(1)
+                if callable(getattr(type(self.security_master), "_lookup_sid_info", None)):
+                    found, cik_value = self.security_master._lookup_sid_info(
+                        security_id, try_date, "cik"
+                    )
+                    if not found:
+                        continue  # Try next date
+                else:
+                    master_tb = self.security_master.master_tb
+                    cik_record = master_tb.filter(
+                        pl.col('security_id') == security_id,
+                        pl.col('start_date') <= dt.datetime.strptime(try_date, '%Y-%m-%d').date(),
+                        pl.col('end_date') >= dt.datetime.strptime(try_date, '%Y-%m-%d').date()
+                    ).select('cik').head(1)
 
-                if cik_record.is_empty():
-                    continue  # Try next date
+                    if cik_record.is_empty():
+                        continue  # Try next date
 
-                # Get CIK and ensure it's a string (may be int or None)
-                cik_value = cik_record.item()
+                    # Get CIK and ensure it's a string (may be int or None)
+                    cik_value = cik_record.item()
                 if cik_value is None:
                     # NULL CIK in database - this is a non-SEC filer
                     # Don't try more dates, NULL is expected for this symbol
