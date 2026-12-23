@@ -986,3 +986,27 @@ def test_screen_generation_reuses_single_corr_index_across_candidates(snap, tmp_
     assert len(out.results) == 3
     assert init_count == 1  # built once for the generation
     assert corrs_count == 3  # one pass per candidate (no duplicate submitted pass)
+
+
+def test_screen_skips_weights_and_preserves_check_report(snap, monkeypatch):
+    orig_sim = SearchSnapshot.simulate
+    seen: list[tuple[bool, list[str]]] = []
+
+    def spy_sim(self, *args, **kwargs):
+        res = orig_sim(self, *args, **kwargs)
+        seen.append((kwargs.get("keep_weights", True), res.weights.columns))
+        return res
+
+    cand = _snap_gen(snap, limit=1).candidates[0]
+    monkeypatch.setattr(SearchSnapshot, "simulate", spy_sim)
+    fast = screen(cand, snap, cfg=CFG)
+    assert len(seen) == 1 + len(CFG["sub_universes"])
+    assert all(kw is False and cols == ["date"] for kw, cols in seen)
+
+    monkeypatch.setattr(SearchSnapshot, "simulate",
+                        lambda self, *a, **kw: orig_sim(self, *a, **{**kw, "keep_weights": True}))
+    wide = screen(cand, snap, cfg=CFG)
+    assert fast.lines == wide.lines
+    assert fast.checks_passed == wide.checks_passed
+    assert fast.status == wide.status
+

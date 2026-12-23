@@ -127,7 +127,7 @@ def evaluate_and_add(
     os_s = replace(settings, startDate=OS_START, endDate=last.isoformat())
 
     is_store = store.as_of(date.fromisoformat(IS_END))
-    is_res = simulate(expr, is_s, is_store, conv, include_next_session=False)
+    is_res = simulate(expr, is_s, is_store, conv, include_next_session=False, keep_weights=False)
     is_m = metrics(is_res, extended=False)
     sub = {u: metrics(simulate(expr, is_s, is_store, conv, universe_override=u, include_next_session=False,
                                keep_weights=False), extended=False) for u in SUB_UNIVERSES}

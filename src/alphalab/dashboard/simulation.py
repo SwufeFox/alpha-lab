@@ -131,6 +131,7 @@ class DashboardSimulation:
                 ))
                 if preview else None,
                 include_next_session=include_next_session,
+                keep_weights=False,
             )
         if not result.dates:
             raise ValueError("the chosen window contains no sessions after applying simulator conventions")

@@ -290,3 +290,73 @@ def test_ladder_january_grace_boundary_across_one_to_ten_years(mean, deciding_ru
             assert outcome.cutoff == (pass_cutoff if outcome.passed else 1.59)
             verdict = f"N={deciding_rung}" if outcome.passed else f"insufficient history ({available} whole years)"
             assert verdict in outcome.message
+
+
+def test_weight_lines_keep_weights_false_matches_true(tmp_path):
+    from alphalab.sim.engine import simulate
+    from alphalab.sim.store import FeatureStore
+    from tests.unit.sim.conftest import put_matrix, put_universe, write_calendar
+
+    days = [d for y in (2022, 2023) for d in year_days(y)[:10]]
+    sids = tuple(range(1, 13))
+    write_calendar(tmp_path, days)
+    put_universe(tmp_path, "TOP3000", [(d, sid) for d in days for sid in sids])
+    # First 2 days have NaN signal -> leading zero-weight days; remaining days have active positions.
+    close = [[float("nan")] * len(sids) if i < 2 else [float(j + 1 + (i % 3)) for j in range(len(sids))]
+             for i in range(len(days))]
+    rets = [[0.001 * ((i + j) % 5 - 2) for j in range(len(sids))] for i in range(len(days))]
+    put_matrix(tmp_path, "close", days, close, sids)
+    put_matrix(tmp_path, "returns", days, rets, sids)
+
+    store = FeatureStore(tmp_path)
+    conv = Conventions(excluded_windows=())
+    settings = SimSettings(startDate=days[0].isoformat(), endDate=days[-1].isoformat())
+    res_true = simulate("rank(close)", settings, store, conv, include_next_session=False, keep_weights=True)
+    res_false = simulate("rank(close)", settings, store, conv, include_next_session=False, keep_weights=False)
+
+    assert res_false.weights.columns == ["date"]
+    assert res_true.weights.width == len(sids) + 1
+    assert res_false.max_abs_weight is not None
+    assert res_false.max_abs_weight == pytest.approx(res_true.max_abs_weight)
+
+    chk_true = run_checks(res_true, GOOD, SUB_OK, None, CFG)
+    chk_false = run_checks(res_false, GOOD, SUB_OK, None, CFG)
+    for name in ("max_weight", "weight_count"):
+        lt, lf = line(chk_true, name), line(chk_false, name)
+        assert lf == lt
+
+
+def test_weight_lines_fast_path_sorts_unsorted_dates():
+    base = make_result()
+    # Zero out the first 100 days of 2014 (leading zeros, ignored once sorted) and 50 days of 2018 (fail).
+    zeroed = zero_on(base.weights, year_days(2014)[:100] + year_days(2018)[100:150])
+    expected = run_checks(replace(base, weights=zeroed), GOOD, SUB_OK, None, CFG)
+
+    # Reverse row order so leading zero days of 2014 appear at the end unless sorted by date.
+    rev_idx = list(range(zeroed.height - 1, -1, -1))
+    unsorted_dates = [base.dates[i] for i in rev_idx]
+    arr = zeroed.drop("date").to_numpy()
+    long_c = (arr > 0).sum(axis=1)[rev_idx]
+    short_c = (arr < 0).sum(axis=1)[rev_idx]
+    narrow = replace(
+        base,
+        dates=unsorted_dates,
+        weights=pl.DataFrame({"date": unsorted_dates}),
+        long_count=pl.Series("long_count", long_c),
+        short_count=pl.Series("short_count", short_c),
+        max_abs_weight=float(np.abs(arr).max()),
+    )
+    got = run_checks(narrow, GOOD, SUB_OK, None, CFG)
+    for name in ("max_weight", "weight_count"):
+        assert line(got, name) == line(expected, name)
+
+
+def test_weight_lines_wide_weights_override_ignores_stale_max_abs_weight():
+    base = replace(make_result(), max_abs_weight=100_000.0)
+    big_w = base.weights.with_columns(
+        pl.when(pl.col("date") == date(2020, 6, 1)).then(3_000_000.0).otherwise(pl.col("1")).alias("1")
+    )
+    r = run_checks(replace(base, weights=big_w), GOOD, SUB_OK, None, CFG)
+    ln = line(r, "max_weight")
+    assert not ln.passed and ln.value == pytest.approx(0.15)
+

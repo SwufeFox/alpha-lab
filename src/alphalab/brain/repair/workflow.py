@@ -100,11 +100,12 @@ class RepairWorkflow:
             raise CalibrationEvidenceError("Calibration changed during the repair workflow. Start a new workflow.")
 
     def _assess(self, card_id: str, attempt_id: str, expression: str, settings: SimSettings) -> RepairEvaluation:
-        result = simulate(expression, settings, self.store, self.conventions, include_next_session=False)
+        result = simulate(expression, settings, self.store, self.conventions, include_next_session=False,
+                          keep_weights=False)
         overall = metrics(result, extended=False)
         sub = {
             u: metrics(simulate(expression, settings, self.store, self.conventions, universe_override=u,
-                                include_next_session=False), extended=False)
+                                include_next_session=False, keep_weights=False), extended=False)
             for u in self._config["sub_universes"]
         }
         cc = self._config["correlation"]
