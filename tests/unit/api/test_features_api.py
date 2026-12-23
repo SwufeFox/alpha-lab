@@ -99,6 +99,109 @@ class TestFeaturesAPI:
         assert "AAPL" in result.columns
         assert "100" not in result.columns
 
+    def test_features_string_date_cast_and_filter(self, features_dir, client):
+        """Date stored as pl.String is cast to pl.Date and filtered lazily."""
+        feat_dir = features_dir / "data" / "features"
+        df = pl.DataFrame({
+            "Date": ["2024-01-04", "2024-01-02", "2024-01-03"],
+            "100": [152.0, 150.0, 151.0],
+            "200": [302.0, 300.0, 301.0],
+        })
+        df.write_ipc(str(feat_dir / "open.arrow"))
+
+        result = client.get(
+            "open",
+            symbols=["AAPL"],
+            start="2024-01-02",
+            end="2024-01-03",
+        )
+        assert result.schema["Date"] == pl.Date
+        assert result.columns == ["Date", "AAPL"]
+        assert result["Date"].to_list() == [date(2024, 1, 2), date(2024, 1, 3)]
+        assert result["AAPL"].to_list() == [150.0, 151.0]
+
+    def test_features_all_columns_when_symbols_none(self, client):
+        """sid_to_symbol=None returns all columns while still filtering by Date."""
+        result = client.get(
+            "close",
+            symbols=None,
+            start="2024-01-03",
+            end="2024-01-04",
+        )
+        assert result.columns == ["Date", "100", "200"]
+        assert result["Date"].to_list() == [date(2024, 1, 3), date(2024, 1, 4)]
+        assert result["100"].to_list() == [151.0, 152.0]
+        assert result["200"].to_list() == [301.0, 302.0]
+
+    def test_features_missing_ipc_file_raises_storage_error(self, client):
+        """Missing .arrow file raises StorageError with underlying cause."""
+        from alphalab.api.exceptions import StorageError
+
+        with pytest.raises(StorageError, match="data/features/volume.arrow") as exc_info:
+            client.get("volume", symbols=["AAPL"])
+        assert exc_info.value.cause is not None
+
+    def test_features_corrupt_ipc_file_raises_storage_error(self, features_dir, client):
+        """Corrupt .arrow file raises StorageError."""
+        from alphalab.api.exceptions import StorageError
+
+        corrupt_path = features_dir / "data" / "features" / "high.arrow"
+        corrupt_path.write_bytes(b"not a valid arrow ipc file")
+
+        with pytest.raises(StorageError, match="data/features/high.arrow") as exc_info:
+            client.get("high", symbols=["AAPL"])
+        assert exc_info.value.cause is not None
+
+    def test_features_uses_scan_ipc_not_read_ipc(self, client):
+        """_get_field uses lazy scan_ipc instead of eager unprojected read_ipc."""
+        with (
+            patch.object(
+                client._storage, "scan_ipc", wraps=client._storage.scan_ipc
+            ) as scan_spy,
+            patch.object(
+                client._storage, "read_ipc", side_effect=AssertionError("read_ipc should not be called")
+            ),
+        ):
+            result = client.get(
+                "close",
+                symbols=["AAPL"],
+                start="2024-01-02",
+                end="2024-01-03",
+            )
+
+        assert scan_spy.call_count == 1
+        scan_spy.assert_called_once_with("data/features/close.arrow")
+        assert result.columns == ["Date", "AAPL"]
+        assert result["Date"].to_list() == [date(2024, 1, 2), date(2024, 1, 3)]
+
+    def test_features_no_matching_sids_does_not_collect(self, client):
+        """Zero matching security IDs raises DataNotFoundError before materializing rows."""
+        from alphalab.api.exceptions import DataNotFoundError
+
+        real_lf = client._storage.scan_ipc("data/features/close.arrow")
+        mock_lf = Mock(wraps=real_lf)
+        mock_lf.collect.side_effect = AssertionError("collect() should not be called")
+
+        with patch.object(client._storage, "scan_ipc", return_value=mock_lf):
+            with pytest.raises(DataNotFoundError):
+                client._get_field(
+                    "close",
+                    start=date(2024, 1, 2),
+                    end=date(2024, 1, 4),
+                    sid_to_symbol={"999": "ZZZZ"},
+                )
+
+        assert mock_lf.collect_schema.call_count == 1
+        assert mock_lf.collect.call_count == 0
+
+    def test_features_missing_date_column_raises_column_not_found(self, features_dir, client):
+        """Preserves ColumnNotFoundError when Date column is absent."""
+        feat_dir = features_dir / "data" / "features"
+        pl.DataFrame({"100": [1.0, 2.0]}).write_ipc(str(feat_dir / "low.arrow"))
+
+        with pytest.raises(pl.exceptions.ColumnNotFoundError):
+            client.get("low", symbols=None)
+
 
 class TestQueryAPI:
     @pytest.fixture
