@@ -38,6 +38,16 @@ class Version:
     end_date: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SubmittedPnl:
+    """Lightweight projection of a submitted version for correlation checks."""
+
+    id: str
+    alpha_id: str
+    sharpe: float | None
+    pnl_data: list[dict] | None
+
+
 @dataclass
 class Correlation:
     """Correlation check result between two alpha versions."""
