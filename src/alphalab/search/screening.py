@@ -418,8 +418,8 @@ def screen(candidate: Candidate, snapshot: SearchSnapshot, pool: Pool | None = N
                          f"{end}: screening reads only the selection window ({SELECTION_START} -> {SELECTION_END})")
     cfg = load_config() if cfg is None else cfg
     cache_kw = {"signal_cache": signal_cache} if signal_cache is not None and _accepts_signal_cache(snapshot) else {}
-    result = snapshot.simulate(candidate.expression, s, **cache_kw)
-    # the sub-universe runs are read for their PnL, turnover and counts only: no weights frame is built for them
+    # weight checks read precomputed NumPy stats, so neither main nor sub-universe runs build a wide weights frame
+    result = snapshot.simulate(candidate.expression, s, keep_weights=False, **cache_kw)
     sub = {u: snapshot.simulate(candidate.expression, s, universe_override=u, keep_weights=False, **cache_kw)
            for u in cfg["sub_universes"]}
     return evaluate(result, sub, pool=pool, view=view, cfg=cfg, pool_inputs=pool_inputs, _corr_index=_corr_index)

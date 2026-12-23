@@ -38,7 +38,9 @@ def test_revision_learns_only_from_the_check_vector_and_robustness(tmp_path, mon
     _receipt(tmp_path, conventions)
     broken = False
 
-    def simulate(expr, settings, store, conv, *, universe_override=None, include_next_session=True):
+    def simulate(expr, settings, store, conv, *, universe_override=None, include_next_session=True,
+                 keep_weights=True):
+        assert keep_weights is False
         if broken:
             raise RuntimeError("simulator interrupted")
         weights = pl.DataFrame({"date": dates, **{str(i): [200_000.0] * len(dates) for i in range(100)}})

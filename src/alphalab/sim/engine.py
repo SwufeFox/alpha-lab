@@ -117,6 +117,7 @@ class SimResult:
     short_count: pl.Series
     settings: SimSettings
     conventions: Conventions
+    max_abs_weight: float | None = None  # max(|w|) in dollars across kept days and instruments
 
 
 @dataclass(frozen=True, eq=False)
@@ -448,8 +449,8 @@ def simulate(
     ``inspect_output`` can sample aligned DSL assignments and the final output before portfolio processing.
     Set ``include_next_session`` to false when the local returns end with the requested window.
     Set ``read_until`` to cap preview and back-adjustment reads at that date. EndDate must be on or before it.
-    With ``keep_weights=False`` the result keeps just dates in ``weights``. PnL, turnover and position
-    counts remain available for sub-universe checks.
+    With ``keep_weights=False`` the result keeps just dates in ``weights``. PnL, turnover, position
+    counts, and ``max_abs_weight`` remain available for checks.
     When ``signal_cache`` is supplied (and ``inspect_output`` is ``None``), evaluated signals are cached
     read-only and reused across variants that share expression, universe, window, and signal-affecting settings.
     """
@@ -481,15 +482,14 @@ def simulate(
 
     sim = _simulate(settings, store, conv, include_next_session, weights, read_until=read_until)
     days = pl.Series("date", sim.dates)
+    kept = sim.targets[sim.keep]
+    long_count = (kept > 0).sum(axis=1)
+    short_count = (kept < 0).sum(axis=1)
+    max_abs_weight = max(abs(float(kept.min())), abs(float(kept.max()))) if kept.size else 0.0
     if keep_weights:
-        kept = sim.targets[sim.keep]
         result_weights = pl.DataFrame(kept, schema=sim.cols, orient="row").insert_column(0, days)
-        long_count = (kept > 0).sum(axis=1)
-        short_count = (kept < 0).sum(axis=1)
     else:
         result_weights = pl.DataFrame([days])
-        long_count = (sim.targets > 0).sum(axis=1)[sim.keep]
-        short_count = (sim.targets < 0).sum(axis=1)[sim.keep]
     return SimResult(
         dates=sim.dates.tolist(),
         weights=result_weights,
@@ -500,6 +500,7 @@ def simulate(
         short_count=pl.Series("short_count", short_count),
         settings=settings,
         conventions=conv,
+        max_abs_weight=max_abs_weight,
     )
 
 

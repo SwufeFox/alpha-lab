@@ -381,3 +381,23 @@ def test_dashboard_requests_skip_redundant_init_db_after_startup(storage, monkey
         assert browser.delete(path).status_code == 204
 
     assert init_calls == 1
+
+
+def test_dashboard_simulation_run_skips_weights(storage, monkeypatch):
+    import alphalab.dashboard.simulation as sim_module
+
+    orig_sim = sim_module.simulate
+    seen: list[tuple[bool, list[str]]] = []
+
+    def spy_sim(*args, **kwargs):
+        res = orig_sim(*args, **kwargs)
+        seen.append((kwargs.get("keep_weights", True), res.weights.columns))
+        return res
+
+    monkeypatch.setattr(sim_module, "simulate", spy_sim)
+    sim = sim_module.DashboardSimulation(storage, CONVENTIONS)
+    req = sim_module.EvaluationRequest(**QUERY)
+    result, _ = sim.run(req, preview=False)
+    assert seen == [(False, ["date"])]
+    assert result.weights.columns == ["date"]
+
