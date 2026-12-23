@@ -333,6 +333,13 @@ def power(x: pl.DataFrame | float | int, y: pl.DataFrame | float | int) -> pl.Da
 
     # Case 3: both are DataFrames
     value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
+    from alphalab.dsl.operators._elementwise import binary_power
+
+    fast = binary_power(x, y)
+    if fast is not None:
+        return fast
     return x.select(
         pl.col(date_col),
         *[(pl.col(c).pow(y[c])).alias(c) for c in value_cols],

@@ -12,6 +12,30 @@ from collections.abc import Callable
 
 import polars as pl
 
+from alphalab.dsl.operators._elementwise import (
+    binary_compare,
+    binary_logical,
+    ternary_if_else,
+    unary_not,
+)
+from alphalab.dsl.operators._numba_kernels import (
+    OP_EQ,
+    OP_GE,
+    OP_GT,
+    OP_LE,
+    OP_LT,
+    OP_NE,
+)
+
+_COMPARE_OP: dict[Callable[[pl.Expr, pl.Expr], pl.Expr], int] = {
+    operator.lt: OP_LT,
+    operator.le: OP_LE,
+    operator.gt: OP_GT,
+    operator.ge: OP_GE,
+    operator.eq: OP_EQ,
+    operator.ne: OP_NE,
+}
+
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
@@ -47,8 +71,21 @@ def _logical(fn: Callable[..., pl.Expr], inputs: list[pl.DataFrame]) -> pl.DataF
     """
     template = inputs[0]
     cols = _get_value_cols(template)
-    schemas = [df.schema for df in inputs]  # built once: per-column lookups would rebuild it for every column
-    numeric = any(sch[c] != pl.Boolean for sch in schemas for c in cols)
+    if not cols:
+        return template.select(template.columns[0])
+    numeric = False
+    for df in inputs:
+        dts = df.dtypes[1:] if df.columns[1:] == cols else [df.schema[c] for c in cols]
+        if any(dt != pl.Boolean for dt in dts):
+            numeric = True
+            break
+
+    if len(inputs) == 2 and fn in (operator.and_, operator.or_):
+        return binary_logical(inputs[0], inputs[1], is_and=(fn is operator.and_), as_float=numeric)
+    if len(inputs) == 1 and fn is operator.invert:
+        return unary_not(inputs[0], as_float=numeric)
+
+    schemas = [df.schema for df in inputs]
 
     def one(c: str) -> pl.Expr:
         vals = [_truth(pl.col(c) if i == 0 else pl.lit(df[c]), sch[c])
@@ -98,12 +135,23 @@ def if_else(
         Wide DataFrame with selected values
     """
     date_col, *value_cols = cond.columns
-    schema = cond.schema
-    if isinstance(then_, (int, float)) and isinstance(else_, (int, float)) and value_cols and all(
-        schema[c].is_float() for c in value_cols
+    if not value_cols:
+        return cond.select(date_col)
+    if (
+        isinstance(then_, (int, float))
+        and not isinstance(then_, bool)
+        and isinstance(else_, (int, float))
+        and not isinstance(else_, bool)
+        and all(dt.is_float() for dt in cond.dtypes[1:])
     ):
         condition = pl.exclude(date_col).fill_nan(None) != 0
         return cond.select(pl.first(), pl.when(condition).then(then_).otherwise(else_).name.keep())
+
+    fast = ternary_if_else(cond, then_, else_)
+    if fast is not None:
+        return fast
+
+    schema = cond.schema
     return cond.select(
         pl.col(date_col),
         *[
@@ -158,7 +206,9 @@ def _compare(
         )
 
     cols = _get_value_cols(x)
-    return x.select(pl.col(date_col), *[op(num(pl.col(c)), num(pl.lit(y[c]))).alias(c) for c in cols])
+    if not cols:
+        return x.select(date_col)
+    return binary_compare(x, y, op_code=_COMPARE_OP[op], as_float=False)
 
 
 def lt(
