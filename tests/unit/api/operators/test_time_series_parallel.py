@@ -1364,3 +1364,58 @@ def test_dense_decay_edge_cases():
     date_only = pl.DataFrame({"Date": [0, 1, 2]})
     res_date = ts_decay_linear(date_only, 3, dense=True)
     assert res_date.equals(date_only)
+
+    # Reject bool, non-integral float, and inf in dense=True; handle huge d without overflow
+    for bad_d in (True, False, 2.5, float("inf"), float("nan"), "3"):
+        with pytest.raises(ValueError, match="positive"):
+            ts_decay_linear(df, bad_d, dense=True)  # type: ignore[arg-type]
+    res_huge = ts_decay_linear(df, 10**20, dense=True)
+    assert res_huge.schema == df.schema
+    assert res_huge["F64"].to_list() == [None, None, None]
+    assert res_huge["I"].to_list() == [None, None, None]
+
+
+def test_decay_linear_spike_and_inf_recovery():
+    """Both online and dense linear decay must resync after spikes and inf without unbounded drift."""
+    import numpy as np
+    from alphalab.dsl.operators.time_series import ts_decay_linear
+
+    vals = [1.0] * 200
+    vals[5] = 1e16
+    df = pl.DataFrame({"Date": list(range(200)), "A": pl.Series("A", vals, dtype=pl.Float64)})
+
+    for dense in (False, True):
+        got = ts_decay_linear(df, 10, dense=dense)["A"].to_numpy()
+        np.testing.assert_allclose(got[15:], 1.0, rtol=1e-12, atol=1e-12)
+
+    inf_vals = [1.0, float("inf"), 1.0, 2.0, 3.0, 4.0, 5.0]
+    df_inf = pl.DataFrame({"Date": list(range(len(inf_vals))), "A": inf_vals})
+    for dense in (False, True):
+        got_inf = ts_decay_linear(df_inf, 2, dense=dense)["A"].to_list()
+        assert math.isinf(got_inf[1]) and math.isinf(got_inf[2])
+        assert got_inf[3] == pytest.approx((1.0 + 2 * 2.0) / 3.0)
+        assert got_inf[6] == pytest.approx((4.0 + 2 * 5.0) / 3.0)
+
+
+def test_rolling_frame_huge_d_and_quantile_driver_validation():
+    """Huge d values must not crash Numba with TypingError; bad d/driver raise ValueError."""
+    from alphalab.dsl.operators.time_series import (
+        ts_corr,
+        ts_product,
+        ts_quantile,
+        ts_rank,
+        ts_regression,
+    )
+
+    df = pl.DataFrame({"Date": [0, 1, 2, 3], "A": [1.0, 2.0, 3.0, 4.0]})
+    assert ts_product(df, 10**20).height == 4
+    assert ts_rank(df, 10**20).height == 4
+    assert ts_corr(df, df, 10**20).height == 4
+    assert ts_regression(df, df, 10**20).height == 4
+
+    with pytest.raises(ValueError, match="positive"):
+        ts_rank(df, "bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="positive"):
+        ts_quantile(df, "bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unknown driver"):
+        ts_quantile(df, 3, driver="invalid")

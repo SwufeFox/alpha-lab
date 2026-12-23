@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import polars as pl
 
 
@@ -51,3 +52,36 @@ def _validate_alignment(left: pl.DataFrame, right: pl.DataFrame) -> None:
 
     if len(left) != len(right):
         raise DateMismatchError(len(left), len(right))
+
+
+def validate_same_height(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    label: str = "inputs",
+) -> None:
+    """Raise ValueError when two wide DataFrames have different row counts."""
+    if right.height != left.height:
+        raise ValueError(
+            f"{label} must have the same number of rows ({left.height} vs {right.height})"
+        )
+
+
+def validate_int_param(
+    value: object,
+    *,
+    min_value: int,
+    type_error: str,
+    range_error: str | None = None,
+) -> int:
+    """Validate an integer-like DSL parameter (rejecting bool and non-integral floats)."""
+    if isinstance(value, bool):
+        raise ValueError(type_error)
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+    elif isinstance(value, (float, np.floating)) and np.isfinite(value) and float(value).is_integer():
+        iv = int(value)
+    else:
+        raise ValueError(type_error)
+    if iv < min_value:
+        raise ValueError(range_error or type_error)
+    return iv

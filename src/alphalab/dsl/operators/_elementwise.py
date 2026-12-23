@@ -15,6 +15,7 @@ import polars as pl
 import pyarrow as pa
 
 from alphalab.dsl.operators import _numba_kernels as kernels
+from alphalab.dsl.validation import validate_same_height
 
 _PA_FLOAT64 = pa.float64()
 _PA_INT64 = pa.int64()
@@ -25,6 +26,8 @@ _PA_PY_BUFFER = pa.py_buffer
 _DUMMY_F64 = np.empty((1, 1), dtype=np.float64)
 _DUMMY_I64 = np.empty((1, 1), dtype=np.int64)
 _DUMMY_BOOL = np.empty((1, 1), dtype=np.bool_)
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
 def _select_aligned(df: pl.DataFrame, value_cols: list[str], *, aligned: bool = False) -> pl.DataFrame:
@@ -48,13 +51,12 @@ def _has_any_nulls(values_df: pl.DataFrame) -> bool:
 
 
 def _owns_fortran_buffer(raw: np.ndarray) -> bool:
-    """True when Polars's ``to_numpy(order='fortran')`` allocated a fresh writable buffer.
+    """True when Polars's ``to_numpy(order='fortran')`` returned an owned writable buffer.
 
-    Polars wraps newly allocated multi-column Fortran buffers in a Rust capsule so
-    ``raw.flags.owndata`` is False even though the buffer is exclusively owned and
-    writable. Single-column zero-copy views have ``raw.flags.writeable == False``.
+    Polars marks zero-copy views over Arrow buffers read-only (``writeable=False``) and
+    only sets ``writeable=True`` when a fresh buffer was allocated for the conversion.
     """
-    return bool(raw.flags.writeable and (raw.flags.owndata or raw.shape[1] > 1))
+    return bool(raw.flags.writeable)
 
 
 def _writable_output_buffer(arr: np.ndarray, owns_buffer: bool) -> np.ndarray:
@@ -364,6 +366,7 @@ def binary_logical(
     as_float: bool,
 ) -> pl.DataFrame:
     """Elementwise logical AND/OR over aligned wide DataFrames."""
+    validate_same_height(left, right, "logical inputs")
     date_col = left.columns[0]
     value_cols = left.columns[1:]
     if not value_cols:
@@ -423,6 +426,7 @@ def binary_compare(
     as_float: bool,
 ) -> pl.DataFrame:
     """Elementwise comparison over aligned wide DataFrames."""
+    validate_same_height(left, right, "comparison inputs")
     date_col = left.columns[0]
     value_cols = left.columns[1:]
     if not value_cols:
@@ -450,7 +454,9 @@ def _branch_kind(branch: Any, value_cols: list[str]) -> str | None:
     if isinstance(branch, bool):
         return "bool"
     if isinstance(branch, int):
-        return "i64"
+        if _INT64_MIN <= branch <= _INT64_MAX:
+            return "i64"
+        return None
     if isinstance(branch, float):
         return "f64"
     if isinstance(branch, pl.DataFrame):
@@ -463,8 +469,6 @@ def _branch_kind(branch: Any, value_cols: list[str]) -> str | None:
             return "bool"
         if dtypes == {pl.Null}:
             return "null"
-        if dtypes <= {pl.Float64, pl.Int64}:
-            return "f64"
         return None
     return None
 
@@ -501,6 +505,13 @@ def ternary_if_else(
     if not value_cols:
         return cond.select(date_col)
 
+    has_then_df = isinstance(then_, pl.DataFrame)
+    has_else_df = isinstance(else_, pl.DataFrame)
+    if has_then_df:
+        validate_same_height(cond, then_, "if_else then_ branch")
+    if has_else_df:
+        validate_same_height(cond, else_, "if_else else_ branch")
+
     # Condition must be numeric/boolean/null
     cond_dtypes = cond.dtypes[1:]
     if not all(
@@ -514,6 +525,9 @@ def ternary_if_else(
     target = _resolve_if_else_dtype(then_kind, else_kind)
     if target is None:
         return None
+    # Pure Python scalar integer branches default to Int32 in Polars; fall back to match Polars dtype.
+    if target == "i64" and not (has_then_df or has_else_df):
+        return None
 
     date_series = cond[date_col]
     if cond.height == 0:
@@ -522,8 +536,6 @@ def ternary_if_else(
 
     cond_all_f64 = all(dt == pl.Float64 for dt in cond_dtypes)
     cond_arr, owns_cond = extract_float64(cond, value_cols, aligned=True, all_float64=cond_all_f64)
-    has_then_df = isinstance(then_, pl.DataFrame)
-    has_else_df = isinstance(else_, pl.DataFrame)
 
     if target == "f64":
         cond_valid_checked = False
@@ -699,8 +711,9 @@ def binary_power(left: pl.DataFrame, right: pl.DataFrame) -> pl.DataFrame | None
     """Elementwise power ``left ** right`` over aligned wide Float64-compatible DataFrames.
 
     Returns ``None`` when column pairs would not produce ``pl.Float64`` in Polars
-    (e.g. pure ``Int64 ** Int64`` or ``Float32 ** Float32``) so the caller can fall back.
+    (e.g. ``Int64 ** Int64``, ``Float32 ** Float32``, or ``Float32 ** Float64``) so the caller can fall back.
     """
+    validate_same_height(left, right, "power inputs")
     date_col = left.columns[0]
     value_cols = left.columns[1:]
     if not value_cols:
@@ -714,7 +727,8 @@ def binary_power(left: pl.DataFrame, right: pl.DataFrame) -> pl.DataFrame | None
     for ldt, rdt in zip(left_dtypes, right_dtypes, strict=True):
         if not (ldt.is_numeric() and rdt.is_numeric()):
             return None
-        if ldt != pl.Float64 and rdt != pl.Float64:
+        # In Polars, Float32.pow(Float64) yields Float32; only Float64 base or integer ** Float64 yields Float64.
+        if not (ldt == pl.Float64 or (ldt.is_integer() and rdt == pl.Float64)):
             return None
         if ldt != pl.Float64:
             all_left_f64 = False

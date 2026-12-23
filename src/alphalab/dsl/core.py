@@ -10,6 +10,7 @@ from alphalab.dsl.operators._elementwise import (
     binary_compare,
     binary_logical,
     binary_power,
+    unary_not,
 )
 from alphalab.dsl.operators._numba_kernels import (
     OP_EQ,
@@ -44,13 +45,6 @@ def _compare(left: pl.Expr, op: str, right: pl.Expr) -> pl.Expr:
     return _COMPARE[op](_num(left), _num(right)).cast(pl.Float64)
 
 
-def _logic(left: pl.Expr, op: str, right: pl.Expr) -> pl.Expr:
-    """``&`` / ``|`` of truthiness (non-zero is true) as Float64 1/0; null where either operand is null or NaN."""
-    a, b = _num(left) != 0, _num(right) != 0
-    both = a & b if op == "&" else a | b
-    return pl.when(a.is_null() | b.is_null()).then(None).otherwise(both.cast(pl.Float64))
-
-
 def _scalar_expr(c: pl.Expr, op: str, right: int | float) -> pl.Expr:
     """Build one expression for a scalar operation across all value columns."""
     if op == "+":
@@ -69,16 +63,10 @@ def _scalar_expr(c: pl.Expr, op: str, right: int | float) -> pl.Expr:
 
 
 def _df_expr(col: str, op: str, right_col: pl.Series) -> pl.Expr:
-    """Build expression for DataFrame binary operation."""
+    """Build Polars fallback expression for DataFrame binary operation."""
     c = pl.col(col)
-    if op == "/":
-        return c / right_col
     if op == "**":
         return c ** right_col
-    if op in _COMPARE:
-        return _compare(c, op, pl.lit(right_col)).alias(col)
-    if op in ("&", "|"):
-        return _logic(c, op, pl.lit(right_col)).alias(col)
     raise ValueError(f"Unknown op: {op}")
 
 
@@ -261,9 +249,4 @@ class Alpha:
 
     def __invert__(self) -> Alpha:
         """Logical NOT: ~alpha returns 1.0 where value is 0, else 0.0; null where it is null or NaN."""
-        date_col = self._data.columns[0]
-        result = self._data.select(
-            pl.first(),
-            (_num(pl.exclude(date_col)) == 0).cast(pl.Float64),
-        )
-        return Alpha(result)
+        return Alpha(unary_not(self._data, as_float=True))

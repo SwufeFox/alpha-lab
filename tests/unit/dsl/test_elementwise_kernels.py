@@ -437,3 +437,86 @@ class TestRegressionSemantics:
         _assert_frame_bit_exact(ops.if_else(df1, df1, df2), _ref_if_else(df1, df1, df2))
         _assert_frame_bit_exact(ops.power(df1, df2), _ref_power(df1, df2))
         assert df1.equals(df1_orig)
+
+    def test_mismatched_heights_raise_instead_of_oob_read(self) -> None:
+        """All functional elementwise operators must reject mismatched row counts before Numba kernels."""
+        df5 = pl.DataFrame({"Date": _make_dates(5), "A": [1.0, 2.0, 3.0, 4.0, 5.0]})
+        df2 = pl.DataFrame({"Date": _make_dates(2), "A": [9.0, 9.0]})
+        b5 = pl.DataFrame({"Date": _make_dates(5), "A": [True, False, True, False, True]})
+        b2 = pl.DataFrame({"Date": _make_dates(2), "A": [True, True]})
+
+        for call in (
+            lambda: ops.and_(df5, df2),
+            lambda: ops.or_(df5, df2),
+            lambda: ops.and_(b5, b2),
+            lambda: ops.or_(b2, b5),
+            lambda: ops.lt(df5, df2),
+            lambda: ops.eq(df5, df2),
+            lambda: ops.if_else(df5, df2, 0.0),
+            lambda: ops.if_else(df5, 1.0, df2),
+            lambda: ops.power(df5, df2),
+        ):
+            with pytest.raises(ValueError, match="same number of rows"):
+                call()
+
+    def test_power_float32_base_and_if_else_dtype_precision_parity(self) -> None:
+        """Preserve Float32 ** Float64 dtype, exact 64-bit Int64 precision in mixed frames, and scalar int parity."""
+        dates = _make_dates(4)
+        f32 = pl.DataFrame({"Date": dates, "A": pl.Series([2.0, 3.0, None, 4.0], dtype=pl.Float32)})
+        f64 = pl.DataFrame({"Date": dates, "A": pl.Series([2.0, 0.5, 2.0, -1.0], dtype=pl.Float64)})
+        _assert_frame_bit_exact(ops.power(f32, f64), _ref_power(f32, f64))
+        _assert_frame_bit_exact((Alpha(f32) ** Alpha(f64)).data, _ref_power(f32, f64))
+        assert ops.power(f32, f64).schema["A"] == pl.Float32
+
+        # Mixed Float64 + Int64 DataFrames must not cast Int64 to Float64 and truncate >2^53 integers.
+        big = (1 << 60) + 1
+        cond = pl.DataFrame({"Date": dates, "I": [True, False, True, None], "F": [True, False, True, False]})
+        then_df = pl.DataFrame({
+            "Date": dates,
+            "I": pl.Series([big, 2, big + 2, 4], dtype=pl.Int64),
+            "F": pl.Series([1.5, 2.5, 3.5, 4.5], dtype=pl.Float64),
+        })
+        else_df = pl.DataFrame({
+            "Date": dates,
+            "I": pl.Series([0, big + 1, 0, big + 3], dtype=pl.Int64),
+            "F": pl.Series([-1.5, -2.5, -3.5, -4.5], dtype=pl.Float64),
+        })
+        got_mixed = ops.if_else(cond, then_df, else_df)
+        _assert_frame_bit_exact(got_mixed, _ref_if_else(cond, then_df, else_df))
+        assert got_mixed["I"].to_list() == [big, big + 1, big + 2, big + 3]
+
+        # Pure scalar integer branches match Polars Int32 regardless of cond dtype, and huge ints don't overflow.
+        cond_b = pl.DataFrame({"Date": dates, "A": [True, False, None, True]})
+        _assert_frame_bit_exact(ops.if_else(cond_b, 1, 0), _ref_if_else(cond_b, 1, 0))
+        _assert_frame_bit_exact((~Alpha(f64)).data, _ref_logical(operator.invert, [f64]))
+
+
+from hypothesis import given, settings as hp_settings, strategies as st
+
+
+@hp_settings(max_examples=40, deadline=None)
+@given(
+    n_rows=st.integers(min_value=0, max_value=25),
+    n_cols=st.integers(min_value=0, max_value=6),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+def test_elementwise_kernels_property_matches_polars(n_rows: int, n_cols: int, seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    dates = _make_dates(n_rows)
+    pool = [-2.0, -1.0, -0.0, 0.0, 0.5, 1.0, 2.0, float("nan"), float("inf"), float("-inf"), None]
+
+    def make_frame() -> pl.DataFrame:
+        data: dict[str, object] = {"Date": dates}
+        for c in range(n_cols):
+            idx = rng.integers(0, len(pool), size=n_rows)
+            data[f"S{c}"] = pl.Series([pool[int(i)] for i in idx], dtype=pl.Float64)
+        return pl.DataFrame(data)
+
+    a, b, c = make_frame(), make_frame(), make_frame()
+    _assert_frame_bit_exact(ops.and_(a, b), _ref_logical(operator.and_, [a, b]))
+    _assert_frame_bit_exact(ops.or_(a, b), _ref_logical(operator.or_, [a, b]))
+    _assert_frame_bit_exact(ops.not_(a), _ref_logical(operator.invert, [a]))
+    _assert_frame_bit_exact(ops.lt(a, b), _ref_compare(a, b, operator.lt, as_float=False))
+    _assert_frame_bit_exact(ops.if_else(a, b, c), _ref_if_else(a, b, c))
+    _assert_frame_bit_exact(ops.power(a, b), _ref_power(a, b))
+

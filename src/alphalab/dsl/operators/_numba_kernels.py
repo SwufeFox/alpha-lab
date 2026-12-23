@@ -343,79 +343,17 @@ def rolling_regression_online_with_lag(
             )
 
 
-@njit(cache=True)
-def rolling_decay_linear_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
-    """O(n) rolling weighted average with linear decay weights [1, 2, ..., d].
-
-    Online update: wsum_new = wsum_old - sx_old + d * new_x
-    Tracks NaN count in window to handle NaN propagation correctly.
-    """
-    n = len(x)
-    result[:d-1] = np.nan
-
-    if n < d:
-        result[:] = np.nan
-        return
-
-    weight_sum = d * (d + 1) / 2
-
-    # Initialize running sums for first window
-    wsum = 0.0  # weighted sum: sum(w[j] * x[j])
-    sx = 0.0    # simple sum: sum(x[j])
-    nan_count = 0
-
-    # Initialize first window (weight j+1 for position j)
-    for j in range(d):
-        if np.isnan(x[j]):
-            nan_count += 1
-        else:
-            wsum += (j + 1) * x[j]
-            sx += x[j]
-
-    if nan_count > 0:
-        result[d-1] = np.nan
-    else:
-        result[d-1] = wsum / weight_sum
-
-    # Slide window: O(1) per step
-    for i in range(d, n):
-        old_x = x[i - d]
-        new_x = x[i]
-        old_is_nan = np.isnan(old_x)
-        new_is_nan = np.isnan(new_x)
-
-        # Update NaN count
-        if old_is_nan:
-            nan_count -= 1
-        if new_is_nan:
-            nan_count += 1
-
-        # Update wsum (must use sx BEFORE updating it)
-        if not new_is_nan:
-            wsum = wsum - sx + d * new_x
-        else:
-            wsum = wsum - sx
-
-        # Update sx
-        if not old_is_nan:
-            sx -= old_x
-        if not new_is_nan:
-            sx += new_x
-
-        # Compute result only if no NaN in window
-        if nan_count > 0:
-            result[i] = np.nan
-        else:
-            result[i] = wsum / weight_sum
-
-
 @njit(cache=True, inline="always")
-def _resync_decay_sums(x: np.ndarray, start: int, d: int) -> tuple[float, float]:
-    """Recompute weighted and unweighted sums with Neumaier compensation."""
+def _resync_decay_sums(x: np.ndarray, start: int, d: int) -> tuple[float, float, float]:
+    """Recompute weighted and unweighted sums (and max |x|) with Neumaier compensation."""
     wsum, wcorr = 0.0, 0.0
     sx, scorr = 0.0, 0.0
+    max_abs = 0.0
     for j in range(d):
         val = x[start + j]
+        av = abs(val)
+        if av > max_abs:
+            max_abs = av
         wval = (j + 1) * val
         wupd = wsum + wval
         if abs(wsum) >= abs(wval):
@@ -430,7 +368,113 @@ def _resync_decay_sums(x: np.ndarray, start: int, d: int) -> tuple[float, float]
         else:
             scorr += (val - supd) + sx
         sx = supd
-    return wsum + wcorr, sx + scorr
+    return wsum + wcorr, sx + scorr, max_abs
+
+
+@njit(cache=True)
+def rolling_decay_linear_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
+    """O(n) rolling weighted average with linear decay weights [1, 2, ..., d].
+
+    Online update: wsum_new = wsum_old - sx_old + d * new_x
+    Uses spike-triggered and periodic Neumaier resynchronization to prevent
+    floating-point drift after extreme values and avoids inf poisoning.
+    """
+    n = len(x)
+    if n < d:
+        result[:] = np.nan
+        return
+
+    result[:d - 1] = np.nan
+    weight_sum = d * (d + 1) / 2.0
+    resync_interval = max(d * 4, 64)
+
+    wsum = 0.0
+    sx = 0.0
+    nan_count = 0
+    inf_count = 0
+    max_abs = 0.0
+
+    for j in range(d):
+        val = x[j]
+        if np.isnan(val):
+            nan_count += 1
+        elif np.isinf(val):
+            inf_count += 1
+        else:
+            av = abs(val)
+            if av > max_abs:
+                max_abs = av
+            wsum += (j + 1) * val
+            sx += val
+
+    had_nonfinite = False
+    steps_since_resync = 0
+    if nan_count > 0:
+        result[d - 1] = np.nan
+        had_nonfinite = True
+    elif inf_count > 0:
+        total = 0.0
+        for j in range(d):
+            total += (j + 1) * x[j]
+        result[d - 1] = total / weight_sum
+        had_nonfinite = True
+    else:
+        wsum, sx, max_abs = _resync_decay_sums(x, 0, d)
+        result[d - 1] = wsum / weight_sum
+
+    for i in range(d, n):
+        old_x = x[i - d]
+        new_x = x[i]
+        old_is_nan = np.isnan(old_x)
+        old_is_inf = np.isinf(old_x)
+        old_is_finite = not (old_is_nan or old_is_inf)
+        new_is_nan = np.isnan(new_x)
+        new_is_inf = np.isinf(new_x)
+        new_is_finite = not (new_is_nan or new_is_inf)
+
+        if old_is_nan:
+            nan_count -= 1
+        elif old_is_inf:
+            inf_count -= 1
+
+        if new_is_nan:
+            nan_count += 1
+        elif new_is_inf:
+            inf_count += 1
+
+        if new_is_finite:
+            av = abs(new_x)
+            if av > max_abs:
+                max_abs = av
+            wsum = wsum - sx + d * new_x
+        else:
+            wsum = wsum - sx
+
+        need_resync = False
+        if old_is_finite:
+            sx -= old_x
+            if abs(old_x) > 0.0 and abs(sx) * 1e4 < max_abs:
+                need_resync = True
+        if new_is_finite:
+            sx += new_x
+
+        if nan_count > 0:
+            result[i] = np.nan
+            had_nonfinite = True
+        elif inf_count > 0:
+            total = 0.0
+            start = i - d + 1
+            for j in range(d):
+                total += (j + 1) * x[start + j]
+            result[i] = total / weight_sum
+            had_nonfinite = True
+        else:
+            steps_since_resync += 1
+            if had_nonfinite or need_resync or steps_since_resync >= resync_interval:
+                wsum, sx, max_abs = _resync_decay_sums(x, i - d + 1, d)
+                had_nonfinite = False
+                steps_since_resync = 0
+            result[i] = wsum / weight_sum
 
 
 @njit(cache=True)
@@ -453,13 +497,14 @@ def rolling_decay_linear_dense(
 
     weight_sum = d * (d + 1) / 2.0
     has_nulls = len(is_null) > 0
-    resync_interval = max(d * 8, 512)
+    resync_interval = max(d * 4, 64)
 
     wsum = 0.0
     sx = 0.0
     null_count = 0
     nan_count = 0
     inf_count = 0
+    max_abs = 0.0
 
     for j in range(d):
         val = x[j]
@@ -470,6 +515,9 @@ def rolling_decay_linear_dense(
         elif np.isinf(val):
             inf_count += 1
         else:
+            av = abs(val)
+            if av > max_abs:
+                max_abs = av
             wsum += (j + 1) * val
             sx += val
 
@@ -491,7 +539,7 @@ def rolling_decay_linear_dense(
         result[d - 1] = total / weight_sum
         had_nonfinite = True
     else:
-        wsum, sx = _resync_decay_sums(x, 0, d)
+        wsum, sx, max_abs = _resync_decay_sums(x, 0, d)
         valid[d - 1] = True
         result[d - 1] = wsum / weight_sum
 
@@ -525,12 +573,18 @@ def rolling_decay_linear_dense(
             inf_count += 1
 
         if new_is_finite:
+            av = abs(new_x)
+            if av > max_abs:
+                max_abs = av
             wsum = wsum - sx + d * new_x
         else:
             wsum = wsum - sx
 
+        need_resync = False
         if old_is_finite:
             sx -= old_x
+            if abs(old_x) > 0.0 and abs(sx) * 1e4 < max_abs:
+                need_resync = True
         if new_is_finite:
             sx += new_x
 
@@ -552,8 +606,8 @@ def rolling_decay_linear_dense(
             had_nonfinite = True
         else:
             steps_since_resync += 1
-            if had_nonfinite or steps_since_resync >= resync_interval:
-                wsum, sx = _resync_decay_sums(x, i - d + 1, d)
+            if had_nonfinite or need_resync or steps_since_resync >= resync_interval:
+                wsum, sx, max_abs = _resync_decay_sums(x, i - d + 1, d)
                 had_nonfinite = False
                 steps_since_resync = 0
             valid[i] = True
@@ -1333,9 +1387,9 @@ def group_neutralize_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     return result
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, nogil=True)
 def group_zscore_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
-    """Z-score within groups, row by row."""
+    """Z-score within groups, row by row, using two-pass centered variance (ddof=0)."""
     n_rows, n_cols = values.shape
     result = np.empty((n_rows, n_cols), dtype=np.float64)
     if n_rows == 0 or n_cols == 0:
@@ -1363,7 +1417,7 @@ def group_zscore_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
 
         cap = chunk_max_gid + 1
         group_sum = np.zeros(cap, dtype=np.float64)
-        group_sum_sq = np.zeros(cap, dtype=np.float64)
+        group_sum_sq_dev = np.zeros(cap, dtype=np.float64)
         group_count = np.zeros(cap, dtype=np.int32)
         group_mean = np.empty(cap, dtype=np.float64)
         group_std = np.empty(cap, dtype=np.float64)
@@ -1377,7 +1431,6 @@ def group_zscore_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                 val = values[i, j]
                 if gid >= 0 and not np.isnan(val):
                     group_sum[gid] += val
-                    group_sum_sq[gid] += val * val
                     group_count[gid] += 1
 
             if max_gid < 0:
@@ -1388,12 +1441,21 @@ def group_zscore_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
             n_groups = max_gid + 1
             for g in range(n_groups):
                 if group_count[g] > 0:
-                    mean = group_sum[g] / group_count[g]
-                    group_mean[g] = mean
-                    variance = group_sum_sq[g] / group_count[g] - mean * mean
-                    group_std[g] = np.sqrt(max(0.0, variance))
+                    group_mean[g] = group_sum[g] / group_count[g]
                 else:
                     group_mean[g] = np.nan
+
+            for j in range(n_cols):
+                gid = groups[i, j]
+                val = values[i, j]
+                if gid >= 0 and not np.isnan(val):
+                    diff = val - group_mean[gid]
+                    group_sum_sq_dev[gid] += diff * diff
+
+            for g in range(n_groups):
+                if group_count[g] > 0:
+                    group_std[g] = np.sqrt(group_sum_sq_dev[g] / group_count[g])
+                else:
                     group_std[g] = np.nan
 
             for j in range(n_cols):
@@ -1411,14 +1473,14 @@ def group_zscore_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
             if n_groups <= n_cols:
                 for g in range(n_groups):
                     group_sum[g] = 0.0
-                    group_sum_sq[g] = 0.0
+                    group_sum_sq_dev[g] = 0.0
                     group_count[g] = 0
             else:
                 for j in range(n_cols):
                     gid = groups[i, j]
                     if gid >= 0:
                         group_sum[gid] = 0.0
-                        group_sum_sq[gid] = 0.0
+                        group_sum_sq_dev[gid] = 0.0
                         group_count[gid] = 0
 
     return result
@@ -1778,7 +1840,6 @@ def group_backfill_kernel(
     n_groups = max_gid + 1
 
     cum_sum = np.zeros((n_rows + 1, n_groups), dtype=np.float64)
-    cum_sum_sq = np.zeros_like(cum_sum)
     cum_count = np.zeros((n_rows + 1, n_groups), dtype=np.intp)
     for i in range(n_rows):
         for j in range(n_cols):
@@ -1786,11 +1847,9 @@ def group_backfill_kernel(
             val = values[i, j]
             if gid >= 0 and not np.isnan(val):
                 cum_sum[i + 1, gid] += val
-                cum_sum_sq[i + 1, gid] += val * val
                 cum_count[i + 1, gid] += 1
         for gid in range(n_groups):
             cum_sum[i + 1, gid] = cum_sum[i, gid] + cum_sum[i + 1, gid]
-            cum_sum_sq[i + 1, gid] = cum_sum_sq[i, gid] + cum_sum_sq[i + 1, gid]
             cum_count[i + 1, gid] += cum_count[i, gid]
 
     # Prefix counts address a slice within each group. Appending in (row, column) order
@@ -1811,14 +1870,7 @@ def group_backfill_kernel(
 
     # Process rows in parallel
     for i in prange(n_rows):
-        if d > i + 1:
-            start_row = 0
-        else:
-            start_row = i - d + 1
-            if start_row < 0:
-                start_row = 0
-            elif start_row > n_rows:
-                start_row = n_rows
+        start_row = 0 if d > i + 1 else i - d + 1
 
         # Identify groups with NaNs in this row
         groups_with_nan = np.zeros(n_groups, dtype=np.int32)
@@ -1835,9 +1887,8 @@ def group_backfill_kernel(
             if groups_with_nan[gid] == 0:
                 continue
 
-            # O(1) window stats using prefix sums
+            # O(1) window mean & count using prefix sums
             win_sum = cum_sum[i + 1, gid] - cum_sum[start_row, gid]
-            win_sum_sq = cum_sum_sq[i + 1, gid] - cum_sum_sq[start_row, gid]
             win_count = cum_count[i + 1, gid] - cum_count[start_row, gid]
 
             if win_count == 0:
@@ -1848,7 +1899,13 @@ def group_backfill_kernel(
                 winsorized_mean[gid] = mean
                 continue
 
-            variance = win_sum_sq / win_count - mean * mean
+            first = offsets[gid] + cum_count[start_row, gid]
+            last = offsets[gid] + cum_count[i + 1, gid]
+            sum_sq_dev = 0.0
+            for position in range(first, last):
+                diff = history[position] - mean
+                sum_sq_dev += diff * diff
+            variance = sum_sq_dev / win_count
             if variance <= 0:
                 winsorized_mean[gid] = mean
                 continue
@@ -1857,8 +1914,6 @@ def group_backfill_kernel(
             lower = mean - std * std_val
             upper = mean + std * std_val
 
-            first = offsets[gid] + cum_count[start_row, gid]
-            last = offsets[gid] + cum_count[i + 1, gid]
             clipped_sum = 0.0
             for position in range(first, last):
                 value = history[position]
@@ -3202,7 +3257,7 @@ def elementwise_if_else_i64(
     return valid, null_counts
 
 
-@njit(parallel=True, cache=True)
+@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
 def elementwise_power_f64_nonull(
     a: np.ndarray,
     b: np.ndarray,
@@ -3218,7 +3273,7 @@ def elementwise_power_f64_nonull(
             oj[i] = _pow_ieee(aj[i], bj[i])
 
 
-@njit(parallel=True, cache=True)
+@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
 def elementwise_power_f64_with_nulls(
     a: np.ndarray,
     a_valid: np.ndarray,

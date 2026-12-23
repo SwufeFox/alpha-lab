@@ -16,6 +16,7 @@ import numpy as np
 import polars as pl
 
 from alphalab.dsl.operators import _numba_kernels as kernels
+from alphalab.dsl.operators._elementwise import binary_power
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
@@ -335,8 +336,6 @@ def power(x: pl.DataFrame | float | int, y: pl.DataFrame | float | int) -> pl.Da
     value_cols = _get_value_cols(x)
     if not value_cols:
         return x.select(date_col)
-    from alphalab.dsl.operators._elementwise import binary_power
-
     fast = binary_power(x, y)
     if fast is not None:
         return fast
