@@ -8,6 +8,7 @@ execution across columns and zero-copy PyArrow reconstruction back to Polars.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -760,4 +761,68 @@ def binary_power(left: pl.DataFrame, right: pl.DataFrame) -> pl.DataFrame | None
         b_valid is not None,
         out,
     )
+    return reconstruct_float64(date_series, value_cols, out, valid, nc)
+
+
+def multi_extreme(args: tuple[Any, ...], *, largest: bool) -> pl.DataFrame:
+    """Element-wise min (``largest=False``) or max of DataFrames and scalars as Float64.
+
+    Null where any operand is null or NaN, independent of argument order.
+    Columns and dates follow the first DataFrame.
+    """
+    template = next(a for a in args if isinstance(a, pl.DataFrame))
+    dfs: list[pl.DataFrame] = []
+    scalar_bound: float | None = None
+    has_null_scalar = False
+
+    for arg in args:
+        if isinstance(arg, pl.DataFrame):
+            if arg is not template:
+                validate_same_height(template, arg, "extreme inputs")
+            dfs.append(arg)
+        elif arg is None:
+            has_null_scalar = True
+        else:
+            val = float(arg)
+            if math.isnan(val):
+                has_null_scalar = True
+            elif scalar_bound is None:
+                scalar_bound = val
+            elif largest:
+                scalar_bound = scalar_bound if scalar_bound > val else val
+            else:
+                scalar_bound = scalar_bound if scalar_bound < val else val
+
+    date_col = template.columns[0]
+    value_cols = template.columns[1:]
+    if not value_cols:
+        return template.select(date_col)
+
+    date_series = template[date_col]
+    if template.height == 0:
+        return _empty_frame(date_series, value_cols, pl.Float64)
+
+    if has_null_scalar:
+        null_col = pl.Series("", [None] * template.height, dtype=pl.Float64)
+        return pl.DataFrame([date_series, *(null_col.alias(c) for c in value_cols)])
+
+    a, owns_a = extract_float64(dfs[0], value_cols, aligned=True)
+    out = _writable_output_buffer(a, owns_a)
+
+    if scalar_bound is not None:
+        for df in dfs[1:]:
+            b, _ = extract_float64(df, value_cols)
+            kernels.elementwise_extreme_accum_f64(a, b, out, largest)
+            a = out
+        valid, nc = kernels.elementwise_extreme_scalar_f64(a, scalar_bound, out, largest)
+    elif len(dfs) == 1:
+        valid, nc = kernels.elementwise_extreme_binary_f64(a, a, out, largest)
+    else:
+        for df in dfs[1:-1]:
+            b, _ = extract_float64(df, value_cols)
+            kernels.elementwise_extreme_accum_f64(a, b, out, largest)
+            a = out
+        b = a if (len(dfs) == 2 and dfs[1] is dfs[0]) else extract_float64(dfs[-1], value_cols)[0]
+        valid, nc = kernels.elementwise_extreme_binary_f64(a, b, out, largest)
+
     return reconstruct_float64(date_series, value_cols, out, valid, nc)
