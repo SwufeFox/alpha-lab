@@ -80,7 +80,7 @@ import json
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from dataclasses import fields as dc_fields
@@ -162,6 +162,9 @@ CREATE TABLE IF NOT EXISTS holdout (
     record TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_trials_hypothesis_id ON trials(hypothesis_id);
+CREATE INDEX IF NOT EXISTS idx_trials_status_seq ON trials(status, seq);
+CREATE INDEX IF NOT EXISTS idx_provider_calls_hyp_attempt_seq ON provider_calls(hypothesis_id, attempt, seq);
 """
 
 
@@ -417,6 +420,7 @@ class RunState:
         self.path = Path(path)
         self.config = config
         self._snapshot_key = config.snapshot.key()
+        self._read_conn: sqlite3.Connection | None = None
 
     @classmethod
     def open(cls, config: RunConfig, root: Path | str | None = None, *, client: Any = None,
@@ -515,6 +519,19 @@ class RunState:
         c = sqlite3.connect(self.path, isolation_level=None)  # transactions are explicit (_tx)
         c.row_factory = sqlite3.Row
         return c
+
+    @contextmanager
+    def _read_session(self) -> Iterator[sqlite3.Connection]:
+        """Reuse one read-only connection across nested read helpers, closing it when the outermost block exits."""
+        if self._read_conn is not None:
+            yield self._read_conn
+            return
+        with closing(self._connect()) as c:
+            self._read_conn = c
+            try:
+                yield c
+            finally:
+                self._read_conn = None
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -699,6 +716,45 @@ class RunState:
                                  (hypothesis_id,)).fetchall()
         return [self._trial(r) for r in rows]
 
+    def trial_count(self, hypothesis_id: str) -> int:
+        """Trials charged to ``hypothesis_id`` (each distinct trial once, whatever its status)."""
+        with self._read_session() as c:
+            return c.execute("SELECT COUNT(*) FROM trials WHERE hypothesis_id=?", (hypothesis_id,)).fetchone()[0]
+
+    def trials_by_keys(self, keys: Iterable[str]) -> list[Trial]:
+        """Recorded trials matching ``keys``, in ``seq`` order."""
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return []
+        rows: list[sqlite3.Row] = []
+        with self._read_session() as c:
+            for i in range(0, len(unique), 500):
+                chunk = unique[i:i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(c.execute(f"SELECT * FROM trials WHERE trial_key IN ({placeholders})", chunk).fetchall())
+        rows.sort(key=lambda r: r["seq"])
+        return [self._trial(r) for r in rows]
+
+    def done_screen_inputs(self, *, after_seq: int = 0) -> tuple[list[tuple[dict | None, str | None]], int]:
+        """Distinct ``(pool_view, config_key)`` pairs from ``done`` trials with ``seq > after_seq``, and the highest
+        ``seq`` safely verified (never past any ``running`` trial, and at least ``after_seq``)."""
+        with self._read_session() as c:
+            rows = c.execute(
+                "SELECT json_extract(result, '$.pool_view') AS pv, "
+                "json_extract(result, '$.config_key') AS ck, "
+                "MAX(seq) AS max_seq "
+                "FROM trials WHERE status='done' AND seq > ? "
+                "GROUP BY pv, ck",
+                (after_seq,),
+            ).fetchall()
+            running = c.execute("SELECT MIN(seq) FROM trials WHERE status='running'").fetchone()[0]
+        if not rows:
+            return [], after_seq
+        pairs = [(None if r["pv"] is None else json.loads(r["pv"]), r["ck"]) for r in rows]
+        max_done = max(r["max_seq"] for r in rows)
+        safe_seq = max_done if running is None else max(after_seq, min(max_done, running - 1))
+        return pairs, safe_seq
+
     # -- generations -----------------------------------------------------------------------------------------------
 
     def save_generation(self, hypothesis_id: str, attempt: int, provider: str, record: Mapping[str, Any], *,
@@ -739,6 +795,30 @@ class RunState:
                 c.execute("UPDATE run SET updated_at=?", (now,))
         return row is None
 
+    def has_generation(self, hypothesis_id: str, attempt: int = 0) -> bool:
+        """Whether generation ``attempt`` of ``hypothesis_id`` has been saved."""
+        with closing(self._connect()) as c:
+            row = c.execute("SELECT 1 FROM generations WHERE hypothesis_id=? AND attempt=?",
+                            (hypothesis_id, attempt)).fetchone()
+        return row is not None
+
+    def generation_templates(self, hypothesis_id: str, upto: int | None = None) -> list[str]:
+        """Saved generation templates of ``hypothesis_id`` in attempt order (through ``upto`` when given)."""
+        with closing(self._connect()) as c:
+            if upto is None:
+                rows = c.execute(
+                    "SELECT json_extract(record, '$.template') FROM generations WHERE hypothesis_id=? "
+                    "ORDER BY attempt",
+                    (hypothesis_id,),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT json_extract(record, '$.template') FROM generations "
+                    "WHERE hypothesis_id=? AND attempt <= ? ORDER BY attempt",
+                    (hypothesis_id, upto),
+                ).fetchall()
+        return [r[0] for r in rows]
+
     def generation(self, hypothesis_id: str, attempt: int = 0) -> dict | None:
         """The saved record of generation ``attempt`` of ``hypothesis_id``, or None."""
         with closing(self._connect()) as c:
@@ -749,12 +829,16 @@ class RunState:
     def generations(self, hypothesis_id: str | None = None) -> list[dict]:
         """Saved generations by hypothesis (config order) then attempt: ``hypothesis_id``, ``attempt``,
         ``provider``, ``created_at`` and ``record``."""
-        with closing(self._connect()) as c:
-            rows = c.execute("SELECT * FROM generations").fetchall()
+        with self._read_session() as c:
+            if hypothesis_id is None:
+                rows = c.execute("SELECT * FROM generations").fetchall()
+            else:
+                rows = c.execute("SELECT * FROM generations WHERE hypothesis_id=? ORDER BY attempt",
+                                 (hypothesis_id,)).fetchall()
         order = {h.hypothesis_id: i for i, h in enumerate(self.config.hypotheses)}
         out = [{"hypothesis_id": r["hypothesis_id"], "attempt": r["attempt"], "provider": r["provider"],
                 "created_at": r["created_at"], "record": json.loads(r["record"])}
-               for r in rows if hypothesis_id is None or r["hypothesis_id"] == hypothesis_id]
+               for r in rows]
         return sorted(out, key=lambda g: (order.get(g["hypothesis_id"], len(order)), g["hypothesis_id"],
                                           g["attempt"]))
 
@@ -788,6 +872,32 @@ class RunState:
             seq = self._insert_call(c, call, now)
             c.execute("UPDATE run SET updated_at=?", (now,))
         return seq
+
+    def find_provider_call(self, hypothesis_id: str, attempt: int,
+                           outcomes: Iterable[str] | None = None) -> dict | None:
+        """The first provider log entry for ``(hypothesis_id, attempt)`` (with ``outcome`` in ``outcomes`` when
+        given), in ``seq`` order, or None."""
+        with closing(self._connect()) as c:
+            if outcomes is None:
+                row = c.execute(
+                    "SELECT * FROM provider_calls WHERE hypothesis_id=? AND attempt=? ORDER BY seq LIMIT 1",
+                    (hypothesis_id, attempt),
+                ).fetchone()
+            else:
+                outs = tuple(outcomes)
+                if not outs:
+                    return None
+                placeholders = ",".join("?" for _ in outs)
+                row = c.execute(
+                    f"SELECT * FROM provider_calls WHERE hypothesis_id=? AND attempt=? "
+                    f"AND outcome IN ({placeholders}) ORDER BY seq LIMIT 1",
+                    (hypothesis_id, attempt, *outs),
+                ).fetchone()
+        if row is None:
+            return None
+        return {"seq": row["seq"], "hypothesis_id": row["hypothesis_id"], "attempt": row["attempt"],
+                "provider": row["provider"], "outcome": row["outcome"], "detail": json.loads(row["detail"]),
+                "created_at": row["created_at"]}
 
     def provider_calls(self, provider: str | None = None) -> list[dict]:
         """The provider log in order: ``seq``, ``hypothesis_id``, ``attempt``, ``provider``, ``outcome``, ``detail``,

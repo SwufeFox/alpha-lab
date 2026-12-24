@@ -102,8 +102,9 @@ from alphalab.search.screening import (
     PoolView,
     Ranked,
     Screening,
+    _InputsTracker,
     config_key,
-    rank,
+    rank_step,
     screen_generation,
 )
 from alphalab.search.snapshot import SELECTION_END, SELECTION_START, SnapshotError
@@ -388,14 +389,9 @@ def refusal_feedback(next_attempt: int, revisions: int, tried: Sequence[str], re
 # -- the loop ------------------------------------------------------------------------------------------------------
 
 
-def _generations(state: RunState) -> list[Generation]:
-    return [Generation.from_dict(g["record"]) for g in state.generations()]
-
-
 def _refusal(state: RunState, hypothesis_id: str, attempt: int) -> dict | None:
     """The provider log entry of a refused answer for this attempt, if any."""
-    return next((c for c in state.provider_calls() if c["hypothesis_id"] == hypothesis_id and c["attempt"] == attempt
-                 and c["outcome"] in REFUSALS), None)
+    return state.find_provider_call(hypothesis_id, attempt, REFUSALS)
 
 
 class _SimulationFailed(Exception):
@@ -454,19 +450,21 @@ class _Search:
             else None
         )
         self.cards = {hid: _Card(state.config.hypothesis(hid)) for hid in plan.order}
+        self._inputs_tracker = _InputsTracker()
 
     def charged(self, hid: str) -> int:
-        return len(self.state.trials(hid))
+        return self.state.trial_count(hid)
 
     def tried(self, hid: str, upto: int) -> list[str]:
-        return [g.template for g in _generations(self.state) if g.hypothesis_id == hid and g.attempt <= upto]
+        return self.state.generation_templates(hid, upto)
 
     def screen(self, gen: Generation) -> Screening:
         while True:
             try:
                 return screen_generation(self.state, gen, self.snapshot, self.pool, cfg=self.cfg,
                                          against=self.plan.against, view=self.view,
-                                         pool_inputs=self.pool_inputs, _corr_index=self.corr_index)
+                                         pool_inputs=self.pool_inputs, _corr_index=self.corr_index,
+                                         _inputs_tracker=self._inputs_tracker)
             except _SimulationFailed as e:  # the candidate's simulation failed: record it, never simulate it again
                 key = _raised(self.state, gen)
                 if key is None:
@@ -475,7 +473,7 @@ class _Search:
 
     def made(self, hid: str, k: int) -> bool:
         """The run's records hold attempt ``k`` of ``hid``: a saved generation or a logged refusal."""
-        return self.state.generation(hid, k) is not None or _refusal(self.state, hid, k) is not None
+        return self.state.has_generation(hid, k) or _refusal(self.state, hid, k) is not None
 
     def advance(self, card: _Card, k: int, feedback: str, why: str) -> None:
         h = card.hypothesis
@@ -491,10 +489,12 @@ class _Search:
     def step(self, card: _Card) -> None:
         h, k, state = card.hypothesis, card.attempt, self.state
         hid = h.hypothesis_id
-        saved = state.generation(hid, k) is not None
+        saved = state.has_generation(hid, k)
         refusal = None if saved else _refusal(state, hid, k)
+        used: int | None = None
         if not saved and refusal is None:
-            if self.charged(hid) >= h.trial_cap:
+            used = self.charged(hid)
+            if used >= h.trial_cap:
                 card.outcome = CAP
                 return
             if state.remaining <= 0:
@@ -502,7 +502,8 @@ class _Search:
                 return
         gen = None
         if refusal is None:
-            limit = min(self.plan.variants, h.trial_cap - self.charged(hid), self.plan.grid.cap)
+            limit = min(self.plan.variants, h.trial_cap - (self.charged(hid) if used is None else used),
+                        self.plan.grid.cap)
             try:
                 gen = self.router.generate_for_run(
                     state, hid, catalog=self.plan.catalog(), operators=self.plan.operators,
@@ -526,11 +527,8 @@ class _Search:
                          "refused")
             return
         screening = self.screen(gen)
-        rows = rank(_generations(state), state.trials())
-        keys = {c.trial_key for c in gen.candidates}
         # the attempt's trials, each ranked once for the hypothesis charged for it (another one, when shared)
-        mine = [r for r in rows if r.candidate.trial_key in keys]
-        eligible = [r for r in rows if r.eligible and r.candidate.hypothesis_id == hid]
+        mine, eligible = rank_step(state, hid, gen)
         failures = Counter(f for f in (_failure(r) for r in mine) if f)
         card.attempts.append({
             "attempt": k, "status": "screened", "provider": gen.provider, "template": gen.template,
