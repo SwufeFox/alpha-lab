@@ -1,7 +1,6 @@
 """Alpha repository for database operations."""
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
@@ -11,14 +10,7 @@ from pathlib import Path
 from alphalab.brain.journal.db import connect_db, init_db
 from alphalab.brain.journal.models import Alpha, Correlation, SubmittedPnl, Version
 
-SubmittedFingerprint = tuple[tuple[str, str, float | None, str | None, int | None], ...]
-
-
-def _pnl_digest(raw: object) -> str | None:
-    if raw is None:
-        return None
-    data = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8")
-    return hashlib.blake2b(data, digest_size=16).hexdigest()
+SubmittedFingerprint = int
 
 
 class AlphaRepository:
@@ -34,7 +26,6 @@ class AlphaRepository:
         """
         self._conn = init_db(db_path) if initialize else connect_db(db_path)
         self._conn.row_factory = sqlite3.Row
-        self._conn.create_function("pnl_digest", 1, _pnl_digest, deterministic=True)
 
     def close(self):
         """Close database connection."""
@@ -88,6 +79,11 @@ class AlphaRepository:
     def list_alphas(self) -> list[Alpha]:
         rows = self._conn.execute("SELECT * FROM alphas ORDER BY lower(name), id")
         return [self._alpha_from_row(row) for row in rows]
+
+    def get_alpha_names(self) -> dict[str, str]:
+        """Return a lightweight id-to-name mapping for all alphas."""
+        rows = self._conn.execute("SELECT id, name FROM alphas")
+        return {row[0]: row[1] for row in rows}
 
     def update_metadata(self, alpha_id: str, changes: dict) -> Alpha | None:
         fields = [name for name in ("name", "category", "tags") if name in changes]
@@ -242,24 +238,11 @@ class AlphaRepository:
     def get_submitted_fingerprint(
         self,
     ) -> SubmittedFingerprint:
-        """Get content-hashed fingerprint of submitted versions without JSON-deserializing pnl_data."""
-        len_expr = (
-            "octet_length(v.pnl_data)"
-            if sqlite3.sqlite_version_info >= (3, 43, 0)
-            else "length(v.pnl_data)"
-        )
-        rows = self._conn.execute(
-            f"""
-            SELECT v.id, v.alpha_id, v.sharpe, pnl_digest(v.pnl_data), {len_expr}
-            FROM versions v
-            JOIN alphas a ON v.alpha_id = a.id
-            WHERE a.status = 'submitted'
-              AND (a.submitted_version_id IS NULL OR v.id = a.submitted_version_id)
-            ORDER BY v.id
-            """
-        ).fetchall()
-
-        return tuple((row[0], row[1], row[2], row[3], row[4]) for row in rows)
+        """Get the monotonic revision counter for submitted PnL state in O(1) time."""
+        row = self._conn.execute(
+            "SELECT submitted_pnl_rev FROM journal_state WHERE id = 1"
+        ).fetchone()
+        return 0 if row is None else int(row[0])
 
     def get_submitted_snapshot(
         self,
