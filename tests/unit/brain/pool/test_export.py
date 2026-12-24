@@ -341,3 +341,45 @@ def test_evaluate_and_add_skips_weights_and_preserves_checks(store, tmp_path, mo
                                                 Pool(tmp_path / "p_wide"))
     assert report_fast == report_wide
 
+
+def test_today_scored_and_evaluate_and_add_build_corr_index_once(store, tmp_path, monkeypatch):
+    from alphalab.brain.pool.admission import PoolCorrIndex
+
+    pool = Pool(tmp_path / "pool")
+    pooled_ids = [_add(pool, f"pooled_{i}", sharpe=1.8 + 0.1 * i, seed=i + 1) for i in range(6)]
+    submitted_ids = [_add(pool, f"sub_{i}", sharpe=2.0 + 0.1 * i, seed=50 + i, status="submitted") for i in range(4)]
+
+    init_calls = [0]
+    pnl_calls = []
+    orig_init, orig_pnl = PoolCorrIndex.__init__, Pool.pnl
+    monkeypatch.setattr(PoolCorrIndex, "__init__", lambda self, o: init_calls.__setitem__(0, init_calls[0] + 1) or orig_init(self, o))
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+
+    # today_scored builds PoolCorrIndex once across all pooled entries
+    scored = export.today_scored(pool, n=6)
+    assert len(scored) == 6
+    assert init_calls[0] == 1
+    assert len(set(pnl_calls)) == len(pnl_calls)
+
+    # max_corr_to_submitted with PoolCorrIndex excludes self without rebuilding or re-reading self PnL
+    sub_idx = PoolCorrIndex(export.pool_pnls(pool, {"submitted"}))
+    init_calls[0] = 0
+    pnl_calls.clear()
+    sub_entry = pool.get(submitted_ids[0])
+    corr_idx = export.max_corr_to_submitted(pool, sub_entry, submitted=sub_idx)
+    assert init_calls[0] == 0
+    assert pnl_calls == []
+    assert corr_idx == export.max_corr_to_submitted(pool, sub_entry)
+
+    # evaluate_and_add builds PoolCorrIndex once (shared between correlation_check and admit)
+    conv = Conventions(booksize=1e6, excluded_windows=())
+    init_calls[0] = 0
+    pnl_calls.clear()
+    pid, _, _ = export.evaluate_and_add("rank(close - open)", SimSettings(), "smoke", store, conv, pool)
+    assert init_calls[0] == 1
+    existing = set(pooled_ids) | set(submitted_ids)
+    existing_reads = [p for p, _ in pnl_calls if p in existing]
+    assert len(existing_reads) == len(existing) and set(existing_reads) == existing
+    assert pool.get(pid).status in ("pooled", "rejected")
+
+

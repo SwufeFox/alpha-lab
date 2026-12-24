@@ -256,17 +256,31 @@ class Pool:
             raise ValueError(f"window must be IS or OS, got {window!r}")
         return self.root / "pnl" / f"{pool_id}_{window}.parquet"
 
+    @staticmethod
+    def _next_pool_seq(c: sqlite3.Connection) -> int:
+        max_row = c.execute("SELECT COALESCE(MAX(pool_seq), 0) FROM alphas").fetchone()
+        max_seq = int(max_row[0]) if max_row else 0
+        try:
+            seq_row = c.execute("SELECT seq FROM sqlite_sequence WHERE name='alphas'").fetchone()
+        except sqlite3.OperationalError:
+            seq_row = None
+        seq_val = int(seq_row[0]) if seq_row and seq_row[0] is not None else 0
+        return max(max_seq, seq_val) + 1
+
     def add_candidate(
         self, expr: str, settings: SimSettings, rationale: str, fields: list[str], card_id: str | None,
         is_pnl: pl.DataFrame, os_pnl: pl.DataFrame, is_m: Metrics, os_m: Metrics, checks: CheckReport,
         trial_count: int,
     ) -> str:
-        refuse_inside_git(self.write_paths(self.root), "the pool")
+        refuse_inside_git([*sqlite_write_paths(self.db_path), self.root / "pnl"], "the pool")
         key = dedup_key(expr, settings)
         with closing(self._conn()) as c:
             row = c.execute("SELECT pool_seq FROM alphas WHERE dedup_key=?", (key,)).fetchone()
             if row:
                 return _pid(row[0])
+            predicted_seq = self._next_pool_seq(c)
+            predicted_pid = _pid(predicted_seq)
+            refuse_inside_git([self._pnl_path(predicted_pid, "IS"), self._pnl_path(predicted_pid, "OS")], "the pool")
             with c:
                 cur = c.execute(
                     "INSERT INTO alphas (dedup_key, expression, settings, rationale, fields, card_id, status,"
@@ -274,9 +288,14 @@ class Pool:
                     (key, expr, json.dumps(settings.to_brain()), rationale, json.dumps(fields), card_id,
                      "candidate", int(trial_count), json.dumps(asdict(is_m)), json.dumps(asdict(os_m)),
                      json.dumps(asdict(checks)), datetime.now(timezone.utc).isoformat()))
-                pid = _pid(cur.lastrowid)
-                is_pnl.write_parquet(self._pnl_path(pid, "IS"))
-                os_pnl.write_parquet(self._pnl_path(pid, "OS"))
+                actual_seq = cur.lastrowid
+                pid = _pid(actual_seq)
+                is_path = self._pnl_path(pid, "IS")
+                os_path = self._pnl_path(pid, "OS")
+                if actual_seq != predicted_seq:
+                    refuse_inside_git([is_path, os_path], "the pool")
+                is_pnl.write_parquet(is_path)
+                os_pnl.write_parquet(os_path)
         return pid
 
     def holds(

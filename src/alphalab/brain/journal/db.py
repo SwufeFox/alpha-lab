@@ -47,9 +47,93 @@ CREATE TABLE IF NOT EXISTS correlations (
     PRIMARY KEY (new_alpha_id, exist_alpha_id)
 );
 
+CREATE TABLE IF NOT EXISTS journal_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    submitted_pnl_rev INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO journal_state (id, submitted_pnl_rev) VALUES (1, 0);
+
 CREATE INDEX IF NOT EXISTS idx_correlations_new ON correlations(new_alpha_id);
 CREATE INDEX IF NOT EXISTS idx_correlations_exist ON correlations(exist_alpha_id);
 CREATE INDEX IF NOT EXISTS idx_versions_alpha ON versions(alpha_id);
+CREATE INDEX IF NOT EXISTS idx_alphas_status ON alphas(status);
+"""
+
+TRIGGERS_SCHEMA = """
+CREATE TRIGGER IF NOT EXISTS trg_alphas_submitted_rev_insert
+AFTER INSERT ON alphas
+WHEN NEW.status = 'submitted'
+BEGIN
+    UPDATE journal_state SET submitted_pnl_rev = submitted_pnl_rev + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_alphas_submitted_rev_update
+AFTER UPDATE OF id, status, submitted_version_id ON alphas
+WHEN (OLD.status = 'submitted' OR NEW.status = 'submitted')
+  AND (
+      OLD.id IS NOT NEW.id
+      OR OLD.status IS NOT NEW.status
+      OR OLD.submitted_version_id IS NOT NEW.submitted_version_id
+  )
+BEGIN
+    UPDATE journal_state SET submitted_pnl_rev = submitted_pnl_rev + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_alphas_submitted_rev_delete
+AFTER DELETE ON alphas
+WHEN OLD.status = 'submitted'
+BEGIN
+    UPDATE journal_state SET submitted_pnl_rev = submitted_pnl_rev + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_versions_submitted_rev_insert
+AFTER INSERT ON versions
+WHEN EXISTS (
+    SELECT 1 FROM alphas
+    WHERE id = NEW.alpha_id
+      AND status = 'submitted'
+      AND (submitted_version_id IS NULL OR submitted_version_id = NEW.id)
+)
+BEGIN
+    UPDATE journal_state SET submitted_pnl_rev = submitted_pnl_rev + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_versions_submitted_rev_update
+AFTER UPDATE OF id, alpha_id, sharpe, pnl_data ON versions
+WHEN (
+    OLD.id IS NOT NEW.id
+    OR OLD.alpha_id IS NOT NEW.alpha_id
+    OR OLD.sharpe IS NOT NEW.sharpe
+    OR OLD.pnl_data IS NOT NEW.pnl_data
+) AND (
+    EXISTS (
+        SELECT 1 FROM alphas
+        WHERE id = OLD.alpha_id
+          AND status = 'submitted'
+          AND (submitted_version_id IS NULL OR submitted_version_id = OLD.id)
+    )
+    OR EXISTS (
+        SELECT 1 FROM alphas
+        WHERE id = NEW.alpha_id
+          AND status = 'submitted'
+          AND (submitted_version_id IS NULL OR submitted_version_id = NEW.id)
+    )
+)
+BEGIN
+    UPDATE journal_state SET submitted_pnl_rev = submitted_pnl_rev + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_versions_submitted_rev_delete
+AFTER DELETE ON versions
+WHEN EXISTS (
+    SELECT 1 FROM alphas
+    WHERE id = OLD.alpha_id
+      AND status = 'submitted'
+      AND (submitted_version_id IS NULL OR submitted_version_id = OLD.id)
+)
+BEGIN
+    UPDATE journal_state SET submitted_pnl_rev = submitted_pnl_rev + 1 WHERE id = 1;
+END;
 """
 
 
@@ -95,6 +179,7 @@ def init_db(db_path: Path | str, *, initialize: bool = True) -> sqlite3.Connecti
                 for name in names:
                     if name not in present:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
+    conn.executescript(TRIGGERS_SCHEMA)
     return conn
 
 

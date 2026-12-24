@@ -919,6 +919,58 @@ def test_dashboard_correlation_cache_invalidates_on_submit_delete_and_external_w
     assert [item["id"] for item in after_delete] == ["ext-v1"]
 
 
+def test_metadata_rename_preserves_correlation_cache_and_avoids_list_alphas(client, storage, monkeypatch):
+    import polars as pl
+    from alphalab.dashboard.app import SubmittedCorrelationCache, _correlations_for_series
+
+    alpha = make_alpha(client, "Original Name")
+    path = f"/api/alphas/{alpha['id']}"
+    assert client.post(f"{path}/versions", json=QUERY).status_code == 201
+    assert client.post(f"{path}/submit").status_code == 200
+
+    # Warm the app-level correlation cache
+    first = client.post("/api/evaluate", json=QUERY)
+    assert first.status_code == 200
+    assert first.json()["correlations"][0]["name"] == "Original Name"
+
+    # Track calls to get_submitted_pnl and forbid list_alphas during correlation lookup
+    pnl_fetches = 0
+    orig_get_submitted_pnl = AlphaRepository.get_submitted_pnl
+
+    def counting_get_submitted_pnl(self):
+        nonlocal pnl_fetches
+        pnl_fetches += 1
+        return orig_get_submitted_pnl(self)
+
+    def forbid_list_alphas(self):
+        raise AssertionError("list_alphas() should not be called by _correlations_for_series()")
+
+    monkeypatch.setattr(AlphaRepository, "get_submitted_pnl", counting_get_submitted_pnl)
+    monkeypatch.setattr(AlphaRepository, "list_alphas", forbid_list_alphas)
+
+    # Renaming the submitted alpha via PATCH does not invalidate the cache
+    patched = client.patch(path, json={"name": "Renamed Alpha", "tags": ["momentum"]})
+    assert patched.status_code == 200
+
+    second = client.post("/api/evaluate", json=QUERY)
+    assert second.status_code == 200
+    assert second.json()["correlations"][0]["name"] == "Renamed Alpha"
+    assert pnl_fetches == 0
+
+    # Direct _correlations_for_series check also skips list_alphas and reflects rename
+    cache = SubmittedCorrelationCache()
+    series = pl.Series("pnl", [0.0, 0.0, -2.0, 8 / 3, 2 / 3, 16 / 3], dtype=pl.Float64)
+    with closing(AlphaRepository(storage / "alphas" / "alphas.db", initialize=False)) as repo:
+        _, cold = _correlations_for_series(repo, series, 1.5, DAYS, cache=cache)
+        assert pnl_fetches == 1
+        assert cold[0].name == "Renamed Alpha"
+
+        repo.update_metadata(alpha["id"], {"name": "Renamed Again"})
+        _, warm = _correlations_for_series(repo, series, 1.5, DAYS, cache=cache)
+        assert pnl_fetches == 1
+        assert warm[0].name == "Renamed Again"
+
+
 @pytest.mark.parametrize("expression", [
     "ts_regression(close, volume, 5, lag=-10000000)",
     "ts_regression(close, volume, 5, lag=-1)",

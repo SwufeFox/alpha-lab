@@ -411,3 +411,139 @@ class TestDataPublishers:
         )
 
         assert result['status'] == 'success'
+
+    def test_publish_fundamental_does_not_acquire_outer_rate_limiter(self):
+        """Regression: publish_fundamental must not acquire sec_rate_limiter itself."""
+        publisher, _, data_collectors = _make_publisher()
+        publisher.upload_fileobj = Mock()
+        data_collectors._load_concepts.return_value = ["sales"]
+        data_collectors.collect_fundamental_long.return_value = pl.DataFrame({
+            "symbol": ["AAPL"],
+            "as_of_date": ["2024-06-30"],
+            "accn": ["1"],
+            "form": ["10-Q"],
+            "concept": ["sales"],
+            "value": [100.0],
+            "start": ["2024-04-01"],
+            "end": ["2024-06-30"],
+            "frame": ["CY2024Q2"],
+            "is_instant": [False],
+        })
+
+        rate_limiter = Mock()
+        result = publisher.publish_fundamental(
+            sym="AAPL",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            cik="0000320193",
+            security_id=12345,
+            sec_rate_limiter=rate_limiter,
+        )
+
+        assert result["status"] == "success"
+        rate_limiter.acquire.assert_not_called()
+
+    def test_publish_fundamental_sec_rate_limiter_is_optional(self):
+        """sec_rate_limiter defaults to None so callers can omit it."""
+        publisher, _, data_collectors = _make_publisher()
+        publisher.upload_fileobj = Mock()
+        data_collectors._load_concepts.return_value = ["sales"]
+        data_collectors.collect_fundamental_long.return_value = pl.DataFrame({
+            "symbol": ["AAPL"],
+            "as_of_date": ["2024-06-30"],
+            "accn": ["1"],
+            "form": ["10-Q"],
+            "concept": ["sales"],
+            "value": [100.0],
+            "start": ["2024-04-01"],
+            "end": ["2024-06-30"],
+            "frame": ["CY2024Q2"],
+            "is_instant": [False],
+        })
+
+        result = publisher.publish_fundamental(
+            sym="AAPL",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            cik="0000320193",
+            security_id=12345,
+        )
+
+        assert result["status"] == "success"
+
+    def test_publish_fundamental_acquires_once_on_miss_and_zero_on_hit(self):
+        """End-to-end: cache miss acquires sec_rate_limiter once; cache hit acquires zero times."""
+        from alphalab.data.pipeline import DataPublishers, FundamentalDataCollector
+
+        rate_limiter = Mock()
+        collector = FundamentalDataCollector(
+            logger=Mock(),
+            sec_rate_limiter=rate_limiter,
+            fundamental_cache_size=16,
+        )
+        storage_client = Mock()
+        storage_client.base_path = Mock()
+        publisher = DataPublishers(
+            storage_client=storage_client,
+            logger=Mock(),
+            data_collectors=collector,
+            security_master=Mock(),
+        )
+        publisher.upload_fileobj = Mock()
+
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "cik": 320193,
+            "facts": {
+                "us-gaap": {
+                    "Revenues": {
+                        "label": "Revenues",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 1000000,
+                                    "start": "2024-01-01",
+                                    "end": "2024-03-31",
+                                    "filed": "2024-04-15",
+                                    "frame": "CY2024Q1",
+                                    "form": "10-Q",
+                                    "accn": "0000320193-24-000001",
+                                }
+                            ]
+                        },
+                    }
+                }
+            },
+        }
+
+        try:
+            with patch.object(requests.Session, "get", return_value=mock_response) as mock_get:
+                first = publisher.publish_fundamental(
+                    sym="AAPL",
+                    start_date="2024-01-01",
+                    end_date="2024-12-31",
+                    cik="0000320193",
+                    security_id=12345,
+                    sec_rate_limiter=rate_limiter,
+                    concepts=["sales"],
+                )
+                assert first["status"] == "success"
+                assert rate_limiter.acquire.call_count == 1
+                assert mock_get.call_count == 1
+
+                second = publisher.publish_fundamental(
+                    sym="AAPL",
+                    start_date="2024-01-01",
+                    end_date="2024-12-31",
+                    cik="0000320193",
+                    security_id=12345,
+                    sec_rate_limiter=rate_limiter,
+                    concepts=["sales"],
+                )
+                assert second["status"] == "success"
+                assert rate_limiter.acquire.call_count == 1
+                assert mock_get.call_count == 1
+        finally:
+            collector.close()
+

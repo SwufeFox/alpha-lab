@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
@@ -49,7 +50,14 @@ class AlphaLabClient:
     def __init__(self, data_path: str, max_concurrency: int = 10) -> None:
         if not data_path:
             raise ConfigurationError("data_path is required")
+        if (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        ):
+            raise ConfigurationError("max_concurrency must be an integer >= 1")
 
+        self._max_concurrency = max_concurrency
         self._storage = StorageBackend(data_path=data_path)
         self._security_master = SecurityMaster(self._storage)
         self._calendar_master = CalendarMaster(self._storage)
@@ -134,19 +142,37 @@ class AlphaLabClient:
             lf = lf.select("Date", *sid_cols)
             rename_map = {sid: sid_to_symbol[sid] for sid in sid_cols}
 
-        # Cast date if needed and push down date filter into lazy scan
-        if schema["Date"] == pl.String:
-            lf = lf.with_columns(pl.col("Date").str.to_date())
-        lf = lf.filter(
-            (pl.col("Date") >= start) & (pl.col("Date") <= end)
-        )
-
-        if rename_map is not None:
-            lf = lf.rename(rename_map)
-
-        lf = lf.sort("Date")
-
+        # Inspect Date column first to slice sorted tables without full-width filter/sort
         try:
+            date_expr = (
+                pl.col("Date").str.to_date()
+                if schema["Date"] == pl.String
+                else pl.col("Date")
+            )
+            date_col = lf.select(date_expr).collect().to_series()
+
+            if (
+                date_col.dtype == pl.Date
+                and date_col.null_count() == 0
+                and date_col.is_sorted()
+            ):
+                lo = int(date_col.search_sorted(start, side="left"))
+                hi = int(date_col.search_sorted(end, side="right"))
+                lf = lf.slice(lo, max(0, hi - lo))
+                if schema["Date"] == pl.String:
+                    lf = lf.with_columns(pl.col("Date").str.to_date())
+                if rename_map is not None:
+                    lf = lf.rename(rename_map)
+            else:
+                if schema["Date"] == pl.String:
+                    lf = lf.with_columns(pl.col("Date").str.to_date())
+                lf = lf.filter(
+                    (pl.col("Date") >= start) & (pl.col("Date") <= end)
+                )
+                if rename_map is not None:
+                    lf = lf.rename(rename_map)
+                lf = lf.sort("Date")
+
             return lf.collect()
         except (
             pl.exceptions.ColumnNotFoundError,
@@ -240,20 +266,45 @@ class AlphaLabClient:
 
         # Auto-detect field references
         fields = self._extract_field_refs(expr)
+        sorted_fields = sorted(fields)
 
         # Resolve universe and symbol mapping once across all fields
         sid_to_symbol = (
             self._resolve_sid_to_symbol(symbols, universe, as_of=start)
-            if fields
+            if sorted_fields
             else None
         )
 
-        # Load each field
-        variables: dict[str, pl.DataFrame] = {}
-        for f in fields:
-            variables[f] = self._get_field(
-                f, start=start, end=end, sid_to_symbol=sid_to_symbol
-            )
+        # Load each field (concurrently when multiple fields and max_concurrency > 1)
+        if len(sorted_fields) <= 1 or self._max_concurrency <= 1:
+            variables: dict[str, pl.DataFrame] = {
+                f: self._get_field(
+                    f, start=start, end=end, sid_to_symbol=sid_to_symbol
+                )
+                for f in sorted_fields
+            }
+        else:
+            max_workers = min(self._max_concurrency, len(sorted_fields))
+            loaded: dict[str, pl.DataFrame] = {}
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {
+                    executor.submit(
+                        self._get_field,
+                        f,
+                        start=start,
+                        end=end,
+                        sid_to_symbol=sid_to_symbol,
+                    ): f
+                    for f in sorted_fields
+                }
+                try:
+                    for future in as_completed(futures):
+                        loaded[futures[future]] = future.result()
+                except BaseException:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+            variables = {f: loaded[f] for f in sorted_fields}
 
         return compute(expr, **variables)
 

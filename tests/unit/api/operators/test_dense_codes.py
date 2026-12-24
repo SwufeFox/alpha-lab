@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+import numba
 import numpy as np
 import polars as pl
 import pytest
 from hypothesis import given, settings, strategies as st
 
 from alphalab.dsl.operators import group as group_mod
+from alphalab.dsl.operators._numba_kernels import (
+    _factorize_float64_bits_serial,
+    factorize_float64_bits,
+)
 from alphalab.dsl.operators.group import (
     _dense_codes,
     group_backfill,
@@ -384,3 +389,139 @@ def test_property_string_dense_codes_matches_reference(rows: int, cols: int, dat
         {f"C{j}": pl.Series([matrix[i][j] for i in range(rows)], dtype=pl.Utf8) for j in range(cols)}
     )
     _assert_partition_equivalent(_dense_codes(df), _reference_dense_codes(df))
+
+
+class TestFactorizeFloat64BitsParallel:
+    """Verify bit-for-bit equality of parallel factorize_float64_bits against the serial helper."""
+
+    @pytest.mark.parametrize("n", [65535, 65536, 65537, 100_003, 200_000])
+    def test_multi_chunk_bit_for_bit_equality(self, n: int) -> None:
+        rng = np.random.default_rng(100 + n)
+        values = np.arange(60, dtype=np.float64) * 101010.0 - 500.0
+        arr = values[rng.integers(0, len(values), size=n)]
+        arr[rng.random(n) < 0.05] = np.nan
+        # Introduce keys that first appear in later chunks only
+        arr[n // 2] = 9_999_999.5
+        arr[-1] = -8_888_888.25
+        bits = np.ascontiguousarray(arr, dtype=np.float64).view(np.uint64)
+
+        actual = factorize_float64_bits(bits)
+        expected = _factorize_float64_bits_serial(bits)
+        np.testing.assert_array_equal(actual, expected)
+        assert actual.dtype == np.int32
+        assert actual.flags.c_contiguous
+
+    def test_all_nan_first_chunk_and_identity_remap_chunks(self) -> None:
+        n = 100_000
+        arr = np.full(n, np.nan, dtype=np.float64)
+        # First chunk is entirely NaN; later chunks contain repeated keys in identical order
+        half = n // 2
+        arr[half : half + 1000] = np.arange(1000, dtype=np.float64) % 25
+        arr[half + 1000 :] = np.arange(n - half - 1000, dtype=np.float64) % 25
+        bits = arr.view(np.uint64)
+
+        np.testing.assert_array_equal(factorize_float64_bits(bits), _factorize_float64_bits_serial(bits))
+
+    def test_signed_zeros_and_nonfinite_bit_patterns_across_chunks(self) -> None:
+        n = 100_000
+        rng = np.random.default_rng(2026)
+        arr = rng.choice(np.array([1.0, 2.0, -3.5, 5e-324, -5e-324], dtype=np.float64), size=n)
+        bits = np.ascontiguousarray(arr, dtype=np.float64).view(np.uint64).copy()
+
+        # Place -0.0 in chunk 0 and +0.0 across later chunks
+        neg_zero = np.uint64(0x8000000000000000)
+        pos_zero = np.uint64(0x0000000000000000)
+        bits[10] = neg_zero
+        bits[n // 3] = pos_zero
+        bits[2 * n // 3] = neg_zero
+        bits[-1] = pos_zero
+
+        # Place diverse non-finite IEEE-754 bit patterns across chunks
+        nonfinite_positions = [0, 17, n // 4, n // 2, 3 * n // 4, n - 2]
+        nonfinite_patterns = [
+            np.uint64(0x7FF8000000000000),  # canonical quiet NaN
+            np.uint64(0xFFF8000000001234),  # negative quiet NaN with payload
+            np.uint64(0x7FF0000000000001),  # signaling NaN
+            np.uint64(0x7FF0000000000000),  # +inf
+            np.uint64(0xFFF0000000000000),  # -inf
+            np.uint64(0x7FFFFFFFFFFFFFFF),  # max NaN payload
+        ]
+        for pos, pat in zip(nonfinite_positions, nonfinite_patterns):
+            bits[pos] = pat
+
+        actual = factorize_float64_bits(bits)
+        expected = _factorize_float64_bits_serial(bits)
+        np.testing.assert_array_equal(actual, expected)
+        assert actual[10] == actual[n // 3] == actual[2 * n // 3] == actual[-1] >= 0
+        for pos in nonfinite_positions:
+            assert actual[pos] == -1
+
+    def test_high_cardinality_parallel_resizing_and_overflow_fallback(self) -> None:
+        rng = np.random.default_rng(77)
+
+        # Case 1: 2,500 distinct keys (< per-chunk buffer limit) -> parallel path with hash resizing
+        n = 100_000
+        vals = np.arange(2500, dtype=np.float64) * 1.25 - 1000.0
+        arr_mid = vals[rng.integers(0, len(vals), size=n)]
+        arr_mid[:2500] = vals
+        bits_mid = arr_mid.view(np.uint64)
+        np.testing.assert_array_equal(
+            factorize_float64_bits(bits_mid), _factorize_float64_bits_serial(bits_mid)
+        )
+
+        # Case 2: 10,000 distinct keys in chunk 0 -> triggers per-chunk overflow fallback to serial
+        arr_over0 = np.arange(n, dtype=np.float64) % 10_000
+        bits_over0 = arr_over0.view(np.uint64)
+        np.testing.assert_array_equal(
+            factorize_float64_bits(bits_over0), _factorize_float64_bits_serial(bits_over0)
+        )
+
+        # Case 3: low cardinality in chunk 0, overflow only in a later chunk
+        arr_over_late = np.zeros(n, dtype=np.float64)
+        arr_over_late[n // 2 : n // 2 + 5000] = np.arange(1, 5001, dtype=np.float64)
+        bits_over_late = arr_over_late.view(np.uint64)
+        np.testing.assert_array_equal(
+            factorize_float64_bits(bits_over_late), _factorize_float64_bits_serial(bits_over_late)
+        )
+
+    def test_edge_cases_empty_single_all_nan_and_single_thread(self) -> None:
+        empty = np.empty(0, dtype=np.uint64)
+        np.testing.assert_array_equal(factorize_float64_bits(empty), _factorize_float64_bits_serial(empty))
+
+        single_finite = np.array([42.0], dtype=np.float64).view(np.uint64)
+        np.testing.assert_array_equal(
+            factorize_float64_bits(single_finite), _factorize_float64_bits_serial(single_finite)
+        )
+
+        single_nan = np.array([np.nan], dtype=np.float64).view(np.uint64)
+        np.testing.assert_array_equal(
+            factorize_float64_bits(single_nan), _factorize_float64_bits_serial(single_nan)
+        )
+
+        all_nan_large = np.full(70_000, np.nan, dtype=np.float64).view(np.uint64)
+        out_nan = factorize_float64_bits(all_nan_large)
+        np.testing.assert_array_equal(out_nan, _factorize_float64_bits_serial(all_nan_large))
+        assert (out_nan == -1).all()
+
+        # Single-thread dispatch path on large array
+        orig_threads = numba.get_num_threads()
+        try:
+            numba.set_num_threads(1)
+            rng = np.random.default_rng(9)
+            arr = rng.integers(0, 30, size=70_000).astype(np.float64)
+            bits = arr.view(np.uint64)
+            np.testing.assert_array_equal(
+                factorize_float64_bits(bits), _factorize_float64_bits_serial(bits)
+            )
+        finally:
+            numba.set_num_threads(orig_threads)
+
+    def test_repeated_parallel_runs_are_deterministic(self) -> None:
+        rng = np.random.default_rng(314)
+        arr = rng.integers(0, 60, size=120_000).astype(np.float64)
+        arr[rng.random(len(arr)) < 0.05] = np.nan
+        bits = arr.view(np.uint64)
+        expected = _factorize_float64_bits_serial(bits)
+
+        for _ in range(10):
+            np.testing.assert_array_equal(factorize_float64_bits(bits), expected)

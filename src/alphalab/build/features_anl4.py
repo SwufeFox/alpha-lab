@@ -24,6 +24,8 @@ Rules
 
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Iterator
 import datetime as dt
 import logging
 from pathlib import Path
@@ -89,22 +91,24 @@ def _actual_avail(est: dict[str, pl.LazyFrame], measure: str, pdicity: str, y0: 
     )
 
 
-def _consensus(est, measure: str, fpi: str, col: str, y0: dt.date, y1: dt.date) -> pl.DataFrame:
+def _consensus(est, measure: str, fpi: str, cols: list[str], y0: dt.date, y1: dt.date) -> pl.DataFrame:
     return (
         est["consensus"].filter((pl.col("measure") == measure) & (pl.col("fpi") == fpi)
                                 & (pl.col("statpers") >= y0 - _days(STAT_STALE_DAYS + 1)))
         .with_columns(_avail()).filter(pl.col("avail") <= y1)
-        .select("sec_id", "avail", "statpers", "fpedats", pl.col(col).cast(pl.Float64).alias("v"))
+        .select("sec_id", "avail", "statpers", "fpedats", *[pl.col(c).cast(pl.Float64) for c in cols])
         .collect()
     )
 
 
-def _stat_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
-    p = spec.params
-    measure, fpi, col = p["measure"], str(p["fpi"]), STAT_COLS[p["stat"]]
-    prim = _consensus(est, measure, fpi, col, y0, y1)
+def _stat_group_long(
+    group: list[FieldSpec], est, sessions: list[dt.date], y0: dt.date, y1: dt.date
+) -> Iterator[tuple[FieldSpec, pl.DataFrame]]:
+    measure, fpi = group[0].params["measure"], str(group[0].params["fpi"])
+    cols = list(dict.fromkeys(STAT_COLS[s.params["stat"]] for s in group))
+    prim = _consensus(est, measure, fpi, cols, y0, y1)
     if prim.is_empty():
-        return None
+        return
     order = ["statpers", "fpedats"]
     if fpi == "1":
         actual = _actual_avail(est, measure, "ANN", y0, y1).collect()
@@ -117,22 +121,41 @@ def _stat_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: d
     shown = _asof(grid, prim.drop("act_avail", strict=False), order)
     fresh = ~_older("statpers", STAT_STALE_DAYS) & pl.col("statpers").is_not_null()
     if fpi != "1":
-        return shown.select("date", "sec_id", pl.when(fresh).then(pl.col("v")).alias(spec.id))
-    nxt = _consensus(est, measure, "2", col, y0, y1).rename(
-        {"statpers": "statpers2", "fpedats": "fpedats2", "v": "v2"}
-    ).with_columns(pl.lit(None, dtype=pl.Date).alias("roll"))
-    shown = shown.join_asof(
-        nxt.drop("roll").sort("avail", "statpers2", "fpedats2"), left_on="date", right_on="avail", by="sec_id",
-        strategy="backward", check_sortedness=False, suffix="_n",
-    )
-    rolled = pl.col("roll").is_not_null() & (pl.col("date") >= pl.col("roll"))
-    use_next = pl.col("fpedats2") > pl.col("fpedats")
-    next_fresh = ~_older("statpers2", STAT_STALE_DAYS)
-    value = (
-        pl.when(rolled).then(pl.when(use_next & next_fresh).then(pl.col("v2")))
-        .otherwise(pl.when(fresh).then(pl.col("v")))
-    )
-    return shown.select("date", "sec_id", value.alias(spec.id))
+        shown = shown.with_columns(fresh.alias("_fresh")).select(
+            "date", "sec_id",
+            *[pl.when(pl.col("_fresh")).then(pl.col(c)).alias(c) for c in cols],
+        )
+    else:
+        nxt_rename = {"statpers": "statpers2", "fpedats": "fpedats2", **{c: f"{c}_2" for c in cols}}
+        nxt = _consensus(est, measure, "2", cols, y0, y1).rename(nxt_rename)
+        shown = shown.join_asof(
+            nxt.sort("avail", "statpers2", "fpedats2"), left_on="date", right_on="avail", by="sec_id",
+            strategy="backward", check_sortedness=False, suffix="_n",
+        )
+        rolled = pl.col("roll").is_not_null() & (pl.col("date") >= pl.col("roll"))
+        use_next = pl.col("fpedats2") > pl.col("fpedats")
+        next_fresh = ~_older("statpers2", STAT_STALE_DAYS)
+        shown = shown.with_columns(
+            fresh.alias("_fresh"),
+            rolled.alias("_rolled"),
+            (use_next & next_fresh).alias("_use_next"),
+        ).select(
+            "date", "sec_id",
+            *[
+                pl.when(pl.col("_rolled"))
+                .then(pl.when(pl.col("_use_next")).then(pl.col(f"{c}_2")))
+                .otherwise(pl.when(pl.col("_fresh")).then(pl.col(c)))
+                .alias(c)
+                for c in cols
+            ],
+        )
+    for spec in group:
+        col = STAT_COLS[spec.params["stat"]]
+        yield spec, shown.select("date", "sec_id", pl.col(col).alias(spec.id))
+
+
+def _stat_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
+    return next((df for _, df in _stat_group_long([spec], est, sessions, y0, y1)), None)
 
 
 def _actual_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
@@ -152,13 +175,16 @@ def _actual_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1:
     )
 
 
-def _guidance_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
-    p = spec.params
-    measure, pdicity, stat = p["measure"], p["pdicity"], p["stat"]
+def _guidance_group_long(
+    group: list[FieldSpec], est, sessions: list[dt.date], y0: dt.date, y1: dt.date
+) -> Iterator[tuple[FieldSpec, pl.DataFrame]]:
+    measure, pdicity = group[0].params["measure"], group[0].params["pdicity"]
+    stats = list(dict.fromkeys(s.params["stat"] for s in group))
     pair = [pl.col("val_1"), pl.col("val_2")]
-    value = {
+    stat_exprs = {
         "mid": pl.mean_horizontal(*pair), "min": pl.min_horizontal(*pair), "max": pl.max_horizontal(*pair),
-    }[stat].cast(pl.Float64)
+    }
+    val_cols = [stat_exprs[st].cast(pl.Float64).alias(st) for st in stats]
     act = _actual_avail(est, measure, pdicity, y0, y1).with_columns(
         pl.col("pends").dt.year().alias("prd_yr"), pl.col("pends").dt.month().alias("prd_mon")
     ).group_by("sec_id", "prd_yr", "prd_mon").agg(pl.col("act_avail").min())
@@ -172,11 +198,11 @@ def _guidance_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y
             pl.coalesce("act_avail", pl.col("period_end") + pl.duration(days=ACTUAL_STALE_DAYS)).alias("expire")
         )
         .filter(pl.col("expire") > y0)
-        .select("sec_id", "avail", "anndats", "period_end", "expire", value.alias("v"))
+        .select("sec_id", "avail", "anndats", "period_end", "expire", *val_cols)
         .collect()
     )
     if rows.is_empty():
-        return None
+        return
     secs = rows["sec_id"].unique().sort()
     parts = []
     for i in range(0, len(secs), SEC_BATCH):
@@ -192,9 +218,17 @@ def _guidance_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y
             .sort(["sec_id", "date", "past", "dist", "avail", "anndats"], descending=[False, False, False, False, True, True])
             .unique(subset=["sec_id", "date"], keep="first", maintain_order=True)
         )
-        parts.append(live.select("date", "sec_id", pl.col("v").alias(spec.id)))
+        parts.append(live.select("date", "sec_id", *stats))
     long = pl.concat(parts)
-    return long if not long.is_empty() else None
+    if long.is_empty():
+        return
+    for spec in group:
+        st = spec.params["stat"]
+        yield spec, long.select("date", "sec_id", pl.col(st).alias(spec.id))
+
+
+def _guidance_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
+    return next((df for _, df in _guidance_group_long([spec], est, sessions, y0, y1)), None)
 
 
 def _flag_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
@@ -233,6 +267,27 @@ FAMILY_TABLES = {
 }
 
 
+def _write_spec(
+    spec: FieldSpec,
+    long: pl.DataFrame | None,
+    year: int,
+    out_root: Path,
+    inputs: dict[str, str],
+    commit: str,
+    built_at: str,
+    written: dict[str, None],
+) -> None:
+    if long is None or long.is_empty():
+        log.warning("%s: no estimates rows for %d; no file written", spec.id, year)
+        return
+    meta = {
+        "rule": {"family": spec.family, "params": spec.params}, "kind": "MATRIX", "dataset": DATASET,
+        "inputs": inputs, "git_commit": commit, "built_at": built_at,
+    }
+    write_wide(long, spec.id, out_root, None, meta)
+    written[spec.id] = None
+
+
 def build_anl4(
     est: dict[str, pl.LazyFrame],
     specs: list[FieldSpec],
@@ -243,7 +298,8 @@ def build_anl4(
     """Write every field of ``specs`` for ``years`` under ``out_root/<field>/year=YYYY.parquet``; returns names.
 
     ``est``: the normalized IBES tables by name (``consensus``, ``detail``, ``actuals``, ``guidance``) as lazy frames.
-    One year at a time, one field at a time; each field loads only its (measure, fpi) slice of the year.
+    One year at a time, grouped by shared slice (``(measure, fpi)`` for ``ibes_stat``, ``(measure, pdicity)`` for
+    ``ibes_guidance``); each group loads only its slice of the year.
     """
     for s in specs:
         if s.family not in _BUILDERS:
@@ -258,6 +314,16 @@ def build_anl4(
             log.warning("%s: estimates table(s) %s have no files; family skipped", fam, ", ".join(absent))
             skipped.add(fam)
     specs = [s for s in specs if s.family not in skipped]
+    stat_groups: dict[tuple[str, str], list[FieldSpec]] = defaultdict(list)
+    guid_groups: dict[tuple[str, str], list[FieldSpec]] = defaultdict(list)
+    other_specs: list[FieldSpec] = []
+    for spec in specs:
+        if spec.family == "ibes_stat":
+            stat_groups[(spec.params["measure"], str(spec.params["fpi"]))].append(spec)
+        elif spec.family == "ibes_guidance":
+            guid_groups[(spec.params["measure"], spec.params["pdicity"])].append(spec)
+        else:
+            other_specs.append(spec)
     written: dict[str, None] = {}
     for year in years:
         y0, y1 = dt.date(year, 1, 1), dt.date(year, 12, 31)
@@ -265,17 +331,25 @@ def build_anl4(
         if not sessions:
             log.info("%d: no sessions, skipped", year)
             continue
-        for spec in specs:
+        for group in stat_groups.values():
+            emitted: set[str] = set()
+            for spec, long in _stat_group_long(group, est, sessions, y0, y1):
+                emitted.add(spec.id)
+                _write_spec(spec, long, year, out_root, inputs, commit, built_at, written)
+            for spec in group:
+                if spec.id not in emitted:
+                    log.warning("%s: no estimates rows for %d; no file written", spec.id, year)
+        for group in guid_groups.values():
+            emitted = set()
+            for spec, long in _guidance_group_long(group, est, sessions, y0, y1):
+                emitted.add(spec.id)
+                _write_spec(spec, long, year, out_root, inputs, commit, built_at, written)
+            for spec in group:
+                if spec.id not in emitted:
+                    log.warning("%s: no estimates rows for %d; no file written", spec.id, year)
+        for spec in other_specs:
             long = _BUILDERS[spec.family](spec, est, sessions, y0, y1)
-            if long is None or long.is_empty():
-                log.warning("%s: no estimates rows for %d; no file written", spec.id, year)
-                continue
-            meta = {
-                "rule": {"family": spec.family, "params": spec.params}, "kind": "MATRIX", "dataset": DATASET,
-                "inputs": inputs, "git_commit": commit, "built_at": built_at,
-            }
-            write_wide(long, spec.id, out_root, None, meta)
-            written[spec.id] = None
+            _write_spec(spec, long, year, out_root, inputs, commit, built_at, written)
         log.info("%d: %d fields written so far", year, len(written))
     return [s.id for s in specs if s.id in written]
 

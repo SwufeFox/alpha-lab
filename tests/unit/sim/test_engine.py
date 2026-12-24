@@ -10,7 +10,20 @@ import pytest
 from hypothesis import given, settings as hp_settings, strategies as st
 
 from alphalab.dsl import AlphaParseError, compute
-from alphalab.sim.engine import SimResult, _decay, simulate
+from alphalab.sim.engine import (
+    CAP_TOL,
+    DECAY_STAGES,
+    MAX_TRUNCATION_ITER,
+    NEUTRALIZATIONS,
+    TRUNCATION_MODES,
+    SimResult,
+    _decay,
+    _neutralize,
+    _position_targets,
+    _scale,
+    _truncate,
+    simulate,
+)
 from alphalab.sim.metrics import metrics, yearly
 from alphalab.sim.settings import Conventions, SimSettings
 from alphalab.sim.store import FeatureStore
@@ -847,4 +860,211 @@ def test_simulate_keep_weights_false_matches_true_with_excluded_window(make):
     assert slim.long_count.to_list() == full.long_count.to_list()
     assert slim.short_count.to_list() == full.short_count.to_list()
     assert slim.max_abs_weight == pytest.approx(full.max_abs_weight)
+
+
+def _neutralize_reference(a: np.ndarray, groups: tuple[np.ndarray, int] | None) -> np.ndarray:
+    ok = ~np.isnan(a)
+    if groups is None:
+        cnt = ok.sum(axis=1)
+        mean = np.divide(np.where(ok, a, 0.0).sum(axis=1), cnt, out=np.full(len(a), np.nan), where=cnt > 0)
+        return a - mean[:, None]
+    codes, n_groups = groups
+    ok &= codes >= 0
+    vals = a[ok]
+    key = np.repeat(np.arange(len(a), dtype=np.intp) * n_groups, ok.sum(axis=1)) + codes[ok]
+    size = len(a) * n_groups
+    mean = np.bincount(key, weights=vals, minlength=size) / np.maximum(np.bincount(key, minlength=size), 1)
+    out = np.full_like(a, np.nan, dtype=np.float64)
+    out[ok] = vals - mean[key]
+    return out
+
+
+def _scale_reference(a: np.ndarray, booksize: float, *, zero_nan: bool = False) -> np.ndarray:
+    gross = np.nansum(np.abs(a), axis=1)
+    out = a * np.divide(booksize, gross, out=np.zeros_like(gross), where=gross > 0)[:, None]
+    if zero_nan:
+        out = np.nan_to_num(out, copy=False, nan=0.0)
+    return out
+
+
+def _truncate_reference(w: np.ndarray, cap: float, booksize: float, mode: str) -> np.ndarray:
+    w = np.array(w, dtype=np.float64, copy=True)
+    if cap <= 0:
+        return w
+    if mode == "clip_once":
+        return np.clip(w, -cap, cap, out=w)
+    idx = np.flatnonzero(np.abs(w).max(axis=1, initial=0.0) > cap + CAP_TOL)
+    for _ in range(MAX_TRUNCATION_ITER):
+        if idx.size == 0:
+            return w
+        sub = np.clip(w[idx], -cap, cap)
+        sub *= (booksize / np.abs(sub).sum(axis=1))[:, None]
+        w[idx] = sub
+        idx = idx[np.abs(sub).max(axis=1) > cap + CAP_TOL]
+    w[idx] = np.clip(w[idx], -cap, cap)
+    return w
+
+
+def test_neutralize_kernel_matches_reference_market_and_groups():
+    rng = np.random.default_rng(123)
+    a = rng.standard_normal((150, 80))
+    a[rng.random(a.shape) < 0.2] = np.nan
+    a[0, :] = np.nan  # all-NaN row
+    a[64, :] = np.nan  # chunk boundary all-NaN row
+    a.setflags(write=False)
+    snapshot = a.copy()
+
+    # MARKET neutralization
+    got_mkt = _neutralize(a, None)
+    want_mkt = _neutralize_reference(a, None)
+    assert got_mkt.flags.writeable and got_mkt.flags.c_contiguous and got_mkt.dtype == np.float64
+    assert np.array_equal(a, snapshot, equal_nan=True)
+    assert np.array_equal(np.isnan(got_mkt), np.isnan(want_mkt))
+    valid = ~np.isnan(want_mkt)
+    np.testing.assert_allclose(got_mkt[valid], want_mkt[valid], rtol=1e-12, atol=1e-12)
+
+    # Group neutralization (both n_groups <= n_cols and n_groups > n_cols)
+    for n_groups in (12, 120):
+        codes = rng.integers(0, n_groups, size=a.shape, dtype=np.int32)
+        codes[rng.random(a.shape) < 0.1] = -1
+        codes[5, :] = -1  # all negative codes row
+        codes.setflags(write=False)
+        got_grp = _neutralize(a, (codes, n_groups))
+        want_grp = _neutralize_reference(a, (codes, n_groups))
+        assert got_grp.flags.writeable and got_grp.flags.c_contiguous and got_grp.dtype == np.float64
+        assert np.array_equal(np.isnan(got_grp), np.isnan(want_grp))
+        valid_g = ~np.isnan(want_grp)
+        np.testing.assert_allclose(got_grp[valid_g], want_grp[valid_g], rtol=1e-12, atol=1e-12)
+
+
+def test_neutralize_edge_cases():
+    rng = np.random.default_rng(11)
+    # n_groups == 0 -> all NaN
+    a = rng.standard_normal((5, 6))
+    codes_empty = np.full(a.shape, -1, dtype=np.int32)
+    got_zero = _neutralize(a, (codes_empty, 0))
+    assert got_zero.shape == a.shape and got_zero.flags.writeable and np.isnan(got_zero).all()
+
+    # Empty arrays (read-only)
+    for shape in ((0, 4), (4, 0), (0, 0)):
+        empty = np.empty(shape, dtype=np.float64)
+        empty.setflags(write=False)
+        codes = np.empty(shape, dtype=np.int32)
+        for groups in (None, (codes, 0), (codes, 5)):
+            out = _neutralize(empty, groups)
+            assert out.shape == shape and out.dtype == np.float64 and out.flags.writeable and out.flags.c_contiguous
+
+    # Non-contiguous inputs (Fortran-order and strided slice)
+    base = rng.standard_normal((20, 16))
+    base[rng.random(base.shape) < 0.2] = np.nan
+    codes_base = rng.integers(-1, 5, size=base.shape, dtype=np.int32)
+    for view, cview in ((np.asfortranarray(base), np.asfortranarray(codes_base)), (base[:, ::2], codes_base[:, ::2])):
+        for groups in (None, (cview, 5)):
+            got = _neutralize(view, groups)
+            want = _neutralize_reference(view, groups)
+            assert got.flags.c_contiguous and got.flags.writeable
+            assert np.array_equal(np.isnan(got), np.isnan(want))
+            valid = ~np.isnan(want)
+            np.testing.assert_allclose(got[valid], want[valid], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("zero_nan", [False, True])
+def test_scale_kernel_matches_reference(zero_nan):
+    rng = np.random.default_rng(456)
+    a = rng.standard_normal((80, 50))
+    a[rng.random(a.shape) < 0.2] = np.nan
+    a[0, :] = np.nan  # all-NaN row
+    a[1, :] = 0.0  # all-zero row
+    a[2, :25] = 0.0
+    a[2, 25:] = np.nan  # mixed zero and NaN row
+    a.setflags(write=False)
+    snapshot = a.copy()
+
+    got = _scale(a, 20_000_000.0, zero_nan=zero_nan)
+    want = _scale_reference(a, 20_000_000.0, zero_nan=zero_nan)
+    assert got.flags.writeable and got.flags.c_contiguous and got.dtype == np.float64
+    assert np.array_equal(a, snapshot, equal_nan=True)
+    assert np.array_equal(np.isnan(got), np.isnan(want))
+    valid = ~np.isnan(want)
+    np.testing.assert_allclose(got[valid], want[valid], rtol=1e-12, atol=1e-12)
+
+    # Empty and non-contiguous inputs
+    for shape in ((0, 4), (4, 0), (0, 0)):
+        empty = np.empty(shape, dtype=np.float64)
+        empty.setflags(write=False)
+        out = _scale(empty, 100.0, zero_nan=zero_nan)
+        assert out.shape == shape and out.dtype == np.float64 and out.flags.writeable
+    for view in (np.asfortranarray(a), a[:, ::2]):
+        got_v = _scale(view, 100.0, zero_nan=zero_nan)
+        want_v = _scale_reference(view, 100.0, zero_nan=zero_nan)
+        assert got_v.flags.c_contiguous and got_v.flags.writeable
+        assert np.array_equal(np.isnan(got_v), np.isnan(want_v))
+        valid_v = ~np.isnan(want_v)
+        np.testing.assert_allclose(got_v[valid_v], want_v[valid_v], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("mode", ["clip_once", "clip_rescale_iter"])
+def test_truncate_kernel_matches_reference(mode):
+    rng = np.random.default_rng(789)
+    booksize = 100.0
+    # Mix of normal rows, heavy-tailed rows requiring multiple iterations, and rows with unreachable caps
+    raw = rng.standard_cauchy((60, 20))
+    raw[:10] = rng.standard_normal((10, 20)) * 0.1  # already within cap after scaling
+    raw[50:55] = 0.0
+    raw[50:55, :4] = [1.0, -2.0, 3.0, -4.0]  # 4 active names with cap=10 -> unreachable cap (sum|w| = 40 < 100)
+    raw[55:] = 0.0  # all-zero rows
+    w = _scale(raw, booksize, zero_nan=True)
+
+    for cap in (0.0, -5.0, 10.0, 25.0):
+        w_in = w.copy()
+        got = _truncate(w_in, cap, booksize, mode)
+        want = _truncate_reference(w, cap, booksize, mode)
+        assert got is w_in  # in-place for C-contiguous float64
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
+
+    # Empty arrays
+    for shape in ((0, 4), (4, 0), (0, 0)):
+        empty = np.empty(shape, dtype=np.float64)
+        out = _truncate(empty, 10.0, booksize, mode)
+        assert out.shape == shape and out.dtype == np.float64
+
+    # Non-contiguous input returns C-contiguous float64 matching reference
+    f_arr = np.asfortranarray(w[:10])
+    got_f = _truncate(f_arr, 10.0, booksize, mode)
+    want_f = _truncate_reference(w[:10], 10.0, booksize, mode)
+    assert got_f.flags.c_contiguous and got_f.dtype == np.float64
+    np.testing.assert_allclose(got_f, want_f, rtol=1e-12, atol=1e-12)
+
+
+def test_truncate_clip_once_preserves_nan():
+    a = np.array([[50.0, np.nan, -50.0, 5.0]], dtype=np.float64)
+    got = _truncate(a, 20.0, 100.0, "clip_once")
+    assert np.isnan(got[0, 1])
+    np.testing.assert_allclose(got[0, [0, 2, 3]], [20.0, -20.0, 5.0])
+
+
+def test_position_targets_preserves_readonly_input_and_early_truncation_nans(make):
+    store = make({"sig": [[1, 2, 7, N], [7, 2, 1, N], [N, N, N, N], [0, 0, 0, 0], [3, -1, 5, N], [2, 2, -4, N]],
+                  "sector": [[1, 1, 2, 2]] * 6, "industry": [[10, 10, 10, 20]] * 6,
+                  "subindustry": [[100, 100, 100, 100]] * 6})
+    cols = ["1", "2", "3", "4"]
+    raw = np.array([[1, 2, 7, np.nan], [7, 2, 1, np.nan], [np.nan] * 4, [0, 0, 0, 0], [3, -1, 5, np.nan],
+                    [2, 2, -4, np.nan]], dtype=np.float64)
+    raw.setflags(write=False)
+    snapshot = raw.copy()
+
+    for neut in NEUTRALIZATIONS:
+        for stage in DECAY_STAGES:
+            for mode in TRUNCATION_MODES:
+                if mode == "clip_once_pre_neutralize" and stage != "before_neutralize":
+                    continue
+                s = S(decay=2, neutralization=neut, truncation=0.3)
+                c = replace(CONV, decay_stage=stage, truncation_mode=mode)
+                w = _position_targets(raw, s, store, c, D[0], D[-1], cols)
+                assert w.flags.writeable and w.flags.c_contiguous and w.dtype == np.float64
+                assert not np.isnan(w).any()
+                assert np.array_equal(raw, snapshot, equal_nan=True)
+                # Column 3 is NaN in every row of raw -> must remain 0.0 even under early truncation + neutralization
+                np.testing.assert_array_equal(w[:, 3], 0.0)
+
 

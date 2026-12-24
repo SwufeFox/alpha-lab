@@ -275,3 +275,190 @@ def test_quarterly_fpi_and_other_stat_columns(tmp_path):
     # no roll for quarters: only the 120-day staleness (2020-03-19 + 120 = 2020-07-17)
     assert at(read(tmp_path, "q_n", 2020), D(2020, 7, 17)) == 7.0
     assert at(read(tmp_path, "q_n", 2020), D(2020, 7, 20)) is None
+
+
+def test_grouped_matches_per_spec_parity(tmp_path, monkeypatch):
+    monkeypatch.setattr(f, "SEC_BATCH", 2)
+    e = est(
+        consensus=cons(
+            # fpi=1 & fpi=2 for sec 1 (rolls on actual), sec 2 (rolls on fpedats+120d), sec 3 (bridged FY2 goes stale)
+            {"sec_id": 1, "fpi": "1", "statpers": D(2020, 12, 17), "fpedats": D(2020, 12, 31),
+             "meanest": 1.0, "medest": 1.1, "highest": 1.4, "lowest": 0.8, "stdev": 0.2, "numest": 5, "numup": 2, "numdown": 1},
+            {"sec_id": 1, "fpi": "2", "statpers": D(2020, 12, 17), "fpedats": D(2021, 12, 31),
+             "meanest": 2.0, "medest": 2.1, "highest": 2.5, "lowest": 1.7, "stdev": 0.3, "numest": 6, "numup": 3, "numdown": 0},
+            {"sec_id": 1, "fpi": "1", "statpers": D(2021, 3, 18), "fpedats": D(2021, 12, 31),
+             "meanest": 5.0, "medest": 5.1, "highest": 5.5, "lowest": 4.7, "stdev": 0.4, "numest": 7, "numup": 4, "numdown": 1},
+            {"sec_id": 2, "fpi": "1", "statpers": D(2021, 2, 1), "fpedats": D(2020, 12, 31),
+             "meanest": 3.0, "medest": 3.0, "highest": 3.5, "lowest": 2.5, "stdev": 0.5, "numest": 4, "numup": 1, "numdown": 2},
+            {"sec_id": 2, "fpi": "2", "statpers": D(2021, 2, 1), "fpedats": D(2021, 12, 31),
+             "meanest": 4.0, "medest": 4.1, "highest": 4.4, "lowest": 3.6, "stdev": 0.25, "numest": 5, "numup": 2, "numdown": 1},
+            {"sec_id": 3, "fpi": "1", "statpers": D(2020, 12, 17), "fpedats": D(2020, 12, 31),
+             "meanest": 1.2, "medest": 1.2, "highest": 1.5, "lowest": 0.9, "stdev": 0.15, "numest": 3, "numup": 0, "numdown": 1},
+            {"sec_id": 3, "fpi": "2", "statpers": D(2020, 12, 17), "fpedats": D(2021, 12, 31),
+             "meanest": 2.2, "medest": 2.3, "highest": 2.6, "lowest": 1.8, "stdev": 0.2, "numest": 4, "numup": 1, "numdown": 0},
+            # quarterly fpi=6
+            {"sec_id": 1, "fpi": "6", "statpers": D(2021, 3, 19), "fpedats": D(2021, 6, 30),
+             "meanest": 0.4, "medest": 0.45, "stdev": 0.1, "numest": 7},
+            {"sec_id": 2, "fpi": "6", "statpers": D(2021, 4, 15), "fpedats": D(2021, 6, 30),
+             "meanest": 0.8, "medest": 0.75, "stdev": 0.2, "numest": 5},
+        ),
+        actuals=acts(
+            {"sec_id": 1, "pends": D(2020, 12, 31), "anndats": D(2021, 2, 10), "value": 0.9},
+            {"sec_id": 3, "pends": D(2020, 12, 31), "anndats": D(2021, 2, 10), "value": 1.1},
+        ),
+        guidance=guid(
+            {"sec_id": 1, "prd_yr": 2020, "prd_mon": 12, "anndats": D(2020, 2, 10), "val_1": 1.0, "val_2": 2.0},
+            {"sec_id": 2, "prd_yr": 2020, "prd_mon": 12, "anndats": D(2020, 2, 10), "val_1": 1.5},
+            {"sec_id": 3, "prd_yr": 2020, "prd_mon": 12, "anndats": D(2020, 2, 10), "val_1": 5.0, "val_2": 6.0},
+            {"sec_id": 3, "prd_yr": 2021, "prd_mon": 12, "anndats": D(2020, 6, 10), "val_1": 7.0, "val_2": 9.0},
+            {"sec_id": 4, "prd_yr": 2021, "prd_mon": 12, "anndats": D(2021, 1, 15), "val_1": 3.0, "val_2": 4.0},
+        ),
+        detail=det(
+            {"sec_id": 1, "analys": "A", "fpedats": D(2021, 12, 31), "anndats": D(2021, 2, 3), "value": 1.0},
+            {"sec_id": 1, "analys": "A", "fpedats": D(2021, 12, 31), "anndats": D(2021, 3, 2), "value": 1.2},
+        ),
+    )
+    specs = [
+        spec("g_max", "ibes_guidance", measure="EPS", pdicity="ANN", stat="max"),
+        spec("fy1_mean_int", "ibes_stat", measure="EPS", fpi=1, stat="mean"),
+        spec("fy1_mean_str", "ibes_stat", measure="EPS", fpi="1", stat="mean"),
+        spec("fy1_med", "ibes_stat", measure="EPS", fpi=1, stat="median"),
+        spec("fy1_high", "ibes_stat", measure="EPS", fpi="1", stat="high"),
+        spec("fy1_low", "ibes_stat", measure="EPS", fpi=1, stat="low"),
+        spec("fy1_std", "ibes_stat", measure="EPS", fpi=1, stat="std"),
+        spec("fy1_num", "ibes_stat", measure="EPS", fpi=1, stat="number"),
+        spec("fy1_up", "ibes_stat", measure="EPS", fpi="1", stat="up"),
+        spec("fy1_down", "ibes_stat", measure="EPS", fpi=1, stat="down"),
+        spec("act_eps", "ibes_actual", measure="EPS", pdicity="ANN"),
+        spec("q1_mean_int", "ibes_stat", measure="EPS", fpi=6, stat="mean"),
+        spec("q1_mean_str", "ibes_stat", measure="EPS", fpi="6", stat="mean"),
+        spec("q1_std", "ibes_stat", measure="EPS", fpi="6", stat="std"),
+        spec("g_mid", "ibes_guidance", measure="EPS", pdicity="ANN", stat="mid"),
+        spec("g_mid_dup", "ibes_guidance", measure="EPS", pdicity="ANN", stat="mid"),
+        spec("g_min", "ibes_guidance", measure="EPS", pdicity="ANN", stat="min"),
+        spec("flag_eps", "ibes_flag", measure="EPS", fpi=1),
+    ]
+    grouped_dir = tmp_path / "grouped"
+    single_dir = tmp_path / "single"
+    years = range(2021, 2022)
+
+    grouped_out = build(grouped_dir, e, specs, years=years)
+    single_out = []
+    for s in specs:
+        single_out.extend(build(single_dir, e, [s], years=years))
+
+    assert grouped_out == single_out == [s.id for s in specs]
+    for s in specs:
+        g_df = read(grouped_dir, s.id, 2021)
+        s_df = read(single_dir, s.id, 2021)
+        assert g_df.schema == s_df.schema
+        assert g_df.equals(s_df), f"DataFrame mismatch for {s.id}"
+        g_meta = json.loads((grouped_dir / s.id / "year=2021.meta.json").read_text())
+        s_meta = json.loads((single_dir / s.id / "year=2021.meta.json").read_text())
+        g_meta.pop("built_at")
+        s_meta.pop("built_at")
+        assert g_meta == s_meta, f"Metadata mismatch for {s.id}"
+
+
+def test_grouped_scans_and_joins_once_per_slice(tmp_path, monkeypatch):
+    e = est(
+        consensus=cons(
+            {"fpi": "1", "statpers": D(2020, 3, 19), "fpedats": D(2020, 12, 31),
+             "meanest": 1.5, "medest": 1.6, "stdev": 0.2, "numest": 4},
+            {"fpi": "2", "statpers": D(2020, 3, 19), "fpedats": D(2021, 12, 31),
+             "meanest": 2.0, "medest": 2.1, "stdev": 0.3, "numest": 5},
+            {"fpi": "6", "statpers": D(2020, 3, 19), "fpedats": D(2020, 6, 30),
+             "meanest": 0.4, "stdev": 0.1, "numest": 6},
+        ),
+        actuals=acts({"pends": D(2020, 12, 31), "anndats": D(2020, 5, 10), "value": 1.4}),
+        guidance=guid(
+            {"prd_yr": 2020, "prd_mon": 12, "anndats": D(2020, 2, 10), "val_1": 1.0, "val_2": 2.0},
+            {"sec_id": 2, "prd_yr": 2020, "prd_mon": 12, "anndats": D(2020, 2, 10), "val_1": 3.0, "val_2": 4.0},
+        ),
+    )
+
+    counts = {"collect": 0, "consensus": 0, "actual_avail": 0, "join_asof": 0, "grid": 0}
+    orig_collect = pl.LazyFrame.collect
+    orig_join_asof = pl.DataFrame.join_asof
+    orig_consensus = f._consensus
+    orig_actual_avail = f._actual_avail
+    orig_grid = f._grid
+
+    def counted_collect(self, *args, **kwargs):
+        counts["collect"] += 1
+        return orig_collect(self, *args, **kwargs)
+
+    def counted_join_asof(self, *args, **kwargs):
+        counts["join_asof"] += 1
+        return orig_join_asof(self, *args, **kwargs)
+
+    def counted_consensus(*args, **kwargs):
+        counts["consensus"] += 1
+        return orig_consensus(*args, **kwargs)
+
+    def counted_actual_avail(*args, **kwargs):
+        counts["actual_avail"] += 1
+        return orig_actual_avail(*args, **kwargs)
+
+    def counted_grid(*args, **kwargs):
+        counts["grid"] += 1
+        return orig_grid(*args, **kwargs)
+
+    monkeypatch.setattr(pl.LazyFrame, "collect", counted_collect)
+    monkeypatch.setattr(pl.DataFrame, "join_asof", counted_join_asof)
+    monkeypatch.setattr(f, "_consensus", counted_consensus)
+    monkeypatch.setattr(f, "_actual_avail", counted_actual_avail)
+    monkeypatch.setattr(f, "_grid", counted_grid)
+
+    # 1) FY1 ibes_stat group: 4 specs (mixed int/str fpi + duplicate stat="mean")
+    fy1_specs = [
+        spec("s_mean1", "ibes_stat", measure="EPS", fpi=1, stat="mean"),
+        spec("s_mean2", "ibes_stat", measure="EPS", fpi="1", stat="mean"),
+        spec("s_med", "ibes_stat", measure="EPS", fpi=1, stat="median"),
+        spec("s_num", "ibes_stat", measure="EPS", fpi="1", stat="number"),
+    ]
+    out = build(tmp_path / "fy1", e, fy1_specs, years=range(2020, 2021))
+    assert out == ["s_mean1", "s_mean2", "s_med", "s_num"]
+    assert counts == {"collect": 3, "consensus": 2, "actual_avail": 1, "join_asof": 2, "grid": 1}
+
+    # 2) Quarterly fpi=6 ibes_stat group: 3 specs (mixed int/str fpi + duplicate stat="std")
+    for k in counts:
+        counts[k] = 0
+    q_specs = [
+        spec("q_mean", "ibes_stat", measure="EPS", fpi=6, stat="mean"),
+        spec("q_std1", "ibes_stat", measure="EPS", fpi=6, stat="std"),
+        spec("q_std2", "ibes_stat", measure="EPS", fpi="6", stat="std"),
+    ]
+    out = build(tmp_path / "q", e, q_specs, years=range(2020, 2021))
+    assert out == ["q_mean", "q_std1", "q_std2"]
+    assert counts == {"collect": 1, "consensus": 1, "actual_avail": 0, "join_asof": 1, "grid": 1}
+
+    # 3) Guidance group: 4 specs (mid, min, max, duplicate mid) in same (measure, pdicity)
+    for k in counts:
+        counts[k] = 0
+    g_specs = [
+        spec("g_mid1", "ibes_guidance", measure="EPS", pdicity="ANN", stat="mid"),
+        spec("g_min", "ibes_guidance", measure="EPS", pdicity="ANN", stat="min"),
+        spec("g_max", "ibes_guidance", measure="EPS", pdicity="ANN", stat="max"),
+        spec("g_mid2", "ibes_guidance", measure="EPS", pdicity="ANN", stat="mid"),
+    ]
+    out = build(tmp_path / "g", e, g_specs, years=range(2020, 2021))
+    assert out == ["g_mid1", "g_min", "g_max", "g_mid2"]
+    assert counts == {"collect": 1, "consensus": 0, "actual_avail": 1, "join_asof": 0, "grid": 1}
+
+
+def test_grouped_empty_year_logs_warning_per_spec(tmp_path, caplog):
+    specs = [
+        spec("s1", "ibes_stat", measure="EPS", fpi=1, stat="mean"),
+        spec("s2", "ibes_stat", measure="EPS", fpi="1", stat="median"),
+        spec("g1", "ibes_guidance", measure="EPS", pdicity="ANN", stat="mid"),
+        spec("g2", "ibes_guidance", measure="EPS", pdicity="ANN", stat="max"),
+    ]
+    with caplog.at_level("WARNING"):
+        out = build(tmp_path, est(), specs, years=range(2020, 2021))
+    assert out == []
+    warn_msgs = [r.getMessage() for r in caplog.records if "no estimates rows for 2020" in r.getMessage()]
+    assert len(warn_msgs) == 4
+    for s in specs:
+        assert any(s.id in msg for msg in warn_msgs)
+        assert not (tmp_path / s.id).exists()

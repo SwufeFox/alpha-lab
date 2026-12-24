@@ -1007,3 +1007,33 @@ def test_sigterm_is_turned_into_a_checkpointed_interruption():
         with pytest.raises(KeyboardInterrupt):
             handler(signal.SIGTERM, None)
     assert signal.getsignal(signal.SIGTERM) is not handler
+
+
+def test_run_search_reuses_single_pool_view_and_corr_index_across_generations(snap, tmp_path, monkeypatch, fake_sim):
+    from alphalab.brain.pool.admission import PoolCorrIndex
+
+    pool = Pool(tmp_path / "pool")
+    member_ids = [
+        add_member(pool, sim(2.0 + 0.1 * i, seed=100 + i).pnl, sharpe=2.0 + 0.1 * i, status="pooled")
+        for i in range(3)
+    ]
+    member_ids.append(add_member(pool, sim(2.4, seed=200).pnl, sharpe=2.4, status="submitted"))
+    expected_members = set(member_ids)
+
+    pnl_calls = []
+    init_calls = [0]
+    orig_pnl, orig_init = Pool.pnl, PoolCorrIndex.__init__
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+    monkeypatch.setattr(PoolCorrIndex, "__init__", lambda self, o: init_calls.__setitem__(0, init_calls[0] + 1) or orig_init(self, o))
+
+    # Multi-hypothesis, multi-revision search (at least 3 generations screened)
+    plan = plan_for(CARDS, pool=True, revisions=1)
+    state = RunState.open(RunConfig("hoist-run", snap.ref(), CARDS, snap.settings(), 60), root=tmp_path / "runs")
+    answers = {c.hypothesis_id: [BAD, GOOD if c.fields == ("returns",) else GOOD_2] for c in CARDS}
+    out = run_search(state, snap, router(FakeProvider(answers=answers)), plan, pool=pool)
+    assert out.status == "finished"
+    assert len(state.generations()) >= 3
+    assert init_calls[0] == 1
+    assert len(pnl_calls) == len(expected_members)
+    assert {pid for pid, _ in pnl_calls} == expected_members
+

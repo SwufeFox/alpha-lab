@@ -6,7 +6,7 @@ Contains:
 """
 
 import numpy as np
-from numba import njit, prange
+from numba import get_num_threads, njit, prange
 from numba.extending import register_jitable
 
 
@@ -1206,14 +1206,12 @@ def densify_rows(values: np.ndarray) -> np.ndarray:
 
 
 @njit(cache=True)
-def factorize_float64_bits(bits: np.ndarray) -> np.ndarray:
-    """Map IEEE-754 float64 bit patterns (viewed as 1D uint64) to dense int32 codes 0..K-1.
-
-    Non-finite values (NaN, +inf, -inf) map to -1, and -0.0 is normalized to +0.0.
-    Uses an open-addressing hash table that doubles capacity whenever load factor exceeds 0.5.
-    """
+def _factorize_float64_bits_serial(bits: np.ndarray) -> np.ndarray:
+    """Serial open-addressing hash-table factorization of 1D uint64 float64 bit patterns."""
     n = bits.shape[0]
     out = np.empty(n, dtype=np.int32)
+    if n == 0:
+        return out
 
     cap = 64
     mask = np.uint64(cap - 1)
@@ -1279,6 +1277,221 @@ def factorize_float64_bits(bits: np.ndarray) -> np.ndarray:
             slot = (slot + one) & mask
 
     return out
+
+
+@njit(cache=True, parallel=True)
+def _factorize_float64_bits_parallel(bits: np.ndarray, n_chunks: int) -> np.ndarray:
+    """Two-pass parallel chunked hash-table factorization of 1D uint64 float64 bit patterns.
+
+    Produces bit-for-bit identical codes to `_factorize_float64_bits_serial`, falling back to
+    the serial helper if any chunk exceeds the per-chunk unique key buffer.
+    """
+    n = bits.shape[0]
+    chunk_size = (n + n_chunks - 1) // n_chunks
+    max_chunk_unique = 4096
+
+    empty = np.uint64(0x7FF8000000000000)  # Canonical quiet NaN: never a finite float
+    exp_mask = np.uint64(0x7FF0000000000000)
+    neg_zero = np.uint64(0x8000000000000000)
+    zero = np.uint64(0)
+    mix = np.uint64(0xFF51AFD7ED558CCD)
+    shift33 = np.uint64(33)
+    one = np.uint64(1)
+
+    out = np.empty(n, dtype=np.int32)
+    chunk_keys = np.empty((n_chunks, max_chunk_unique), dtype=np.uint64)
+    chunk_counts = np.zeros(n_chunks, dtype=np.int32)
+    overflow = np.zeros(n_chunks, dtype=np.uint8)
+
+    # Pass 1: Build thread-local hash tables and emit chunk-local codes in first-seen order.
+    for c in prange(n_chunks):
+        start = c * chunk_size
+        if start >= n:
+            continue
+        end = start + chunk_size
+        if end > n:
+            end = n
+
+        cap = 64
+        mask = np.uint64(cap - 1)
+        threshold = cap >> 1
+        keys = np.full(cap, empty, dtype=np.uint64)
+        vals = np.empty(cap, dtype=np.int32)
+        local_next = np.int32(0)
+        chunk_overflow = False
+
+        for i in range(start, end):
+            b = bits[i]
+            if (b & exp_mask) == exp_mask:
+                out[i] = -1
+                continue
+            if b == neg_zero:
+                b = zero
+
+            h = b ^ (b >> shift33)
+            h = h * mix
+            h = h ^ (h >> shift33)
+            slot = h & mask
+
+            while True:
+                k = keys[slot]
+                if k == b:
+                    out[i] = vals[slot]
+                    break
+                if k == empty:
+                    if local_next >= max_chunk_unique:
+                        overflow[c] = 1
+                        chunk_overflow = True
+                        break
+                    code = local_next
+                    keys[slot] = b
+                    vals[slot] = code
+                    chunk_keys[c, code] = b
+                    out[i] = code
+                    local_next = np.int32(code + 1)
+                    if local_next >= threshold:
+                        new_cap = cap << 1
+                        new_mask = np.uint64(new_cap - 1)
+                        new_keys = np.full(new_cap, empty, dtype=np.uint64)
+                        new_vals = np.empty(new_cap, dtype=np.int32)
+                        for j in range(cap):
+                            old_k = keys[j]
+                            if old_k != empty:
+                                nh = old_k ^ (old_k >> shift33)
+                                nh = nh * mix
+                                nh = nh ^ (nh >> shift33)
+                                nslot = nh & new_mask
+                                while new_keys[nslot] != empty:
+                                    nslot = (nslot + one) & new_mask
+                                new_keys[nslot] = old_k
+                                new_vals[nslot] = vals[j]
+                        keys = new_keys
+                        vals = new_vals
+                        cap = new_cap
+                        mask = new_mask
+                        threshold = cap >> 1
+                    break
+                slot = (slot + one) & mask
+
+            if chunk_overflow:
+                break
+
+        if not chunk_overflow:
+            chunk_counts[c] = local_next
+
+    for c in range(n_chunks):
+        if overflow[c] != 0:
+            return _factorize_float64_bits_serial(bits)
+
+    max_local = np.int32(0)
+    for c in range(n_chunks):
+        if chunk_counts[c] > max_local:
+            max_local = chunk_counts[c]
+    if max_local == 0:
+        return out
+
+    # Serial merge: unify chunk key lists in chunk order and first-seen order.
+    remap = np.empty((n_chunks, max_local), dtype=np.int32)
+    needs_remap = np.zeros(n_chunks, dtype=np.uint8)
+
+    g_cap = 64
+    c0_count = chunk_counts[0]
+    while (g_cap >> 1) <= c0_count:
+        g_cap <<= 1
+    g_mask = np.uint64(g_cap - 1)
+    g_threshold = g_cap >> 1
+    g_keys = np.full(g_cap, empty, dtype=np.uint64)
+    g_vals = np.empty(g_cap, dtype=np.int32)
+    g_next = np.int32(0)
+
+    for k_idx in range(c0_count):
+        b = chunk_keys[0, k_idx]
+        h = b ^ (b >> shift33)
+        h = h * mix
+        h = h ^ (h >> shift33)
+        slot = h & g_mask
+        while g_keys[slot] != empty:
+            slot = (slot + one) & g_mask
+        g_keys[slot] = b
+        g_vals[slot] = np.int32(k_idx)
+    g_next = c0_count
+
+    for c in range(1, n_chunks):
+        cnt = chunk_counts[c]
+        diff = np.uint8(0)
+        for k_idx in range(cnt):
+            b = chunk_keys[c, k_idx]
+            h = b ^ (b >> shift33)
+            h = h * mix
+            h = h ^ (h >> shift33)
+            slot = h & g_mask
+            while True:
+                k = g_keys[slot]
+                if k == b:
+                    gcode = g_vals[slot]
+                    break
+                if k == empty:
+                    gcode = g_next
+                    g_keys[slot] = b
+                    g_vals[slot] = gcode
+                    g_next = np.int32(gcode + 1)
+                    if g_next >= g_threshold:
+                        new_cap = g_cap << 1
+                        new_mask = np.uint64(new_cap - 1)
+                        new_keys = np.full(new_cap, empty, dtype=np.uint64)
+                        new_vals = np.empty(new_cap, dtype=np.int32)
+                        for j in range(g_cap):
+                            old_k = g_keys[j]
+                            if old_k != empty:
+                                nh = old_k ^ (old_k >> shift33)
+                                nh = nh * mix
+                                nh = nh ^ (nh >> shift33)
+                                nslot = nh & new_mask
+                                while new_keys[nslot] != empty:
+                                    nslot = (nslot + one) & new_mask
+                                new_keys[nslot] = old_k
+                                new_vals[nslot] = g_vals[j]
+                        g_keys = new_keys
+                        g_vals = new_vals
+                        g_cap = new_cap
+                        g_mask = new_mask
+                        g_threshold = g_cap >> 1
+                    break
+                slot = (slot + one) & g_mask
+            remap[c, k_idx] = gcode
+            if gcode != k_idx:
+                diff = np.uint8(1)
+        needs_remap[c] = diff
+
+    # Pass 2: Remap chunk-local codes to global codes in place (skip chunk 0).
+    for c in prange(1, n_chunks):
+        if needs_remap[c] == 0 or chunk_counts[c] == 0:
+            continue
+        start = c * chunk_size
+        if start >= n:
+            continue
+        end = start + chunk_size
+        if end > n:
+            end = n
+        for i in range(start, end):
+            code = out[i]
+            if code >= 0:
+                out[i] = remap[c, code]
+
+    return out
+
+
+def factorize_float64_bits(bits: np.ndarray) -> np.ndarray:
+    """Map IEEE-754 float64 bit patterns (viewed as 1D uint64) to dense int32 codes 0..K-1.
+
+    Non-finite values (NaN, +inf, -inf) map to -1, and -0.0 is normalized to +0.0.
+    Dispatches to the parallel two-pass kernel on multi-threaded runs for large inputs
+    while preserving bit-for-bit identical first-seen code assignment.
+    """
+    n_threads = get_num_threads()
+    if bits.shape[0] < 65536 or n_threads <= 1:
+        return _factorize_float64_bits_serial(bits)
+    return _factorize_float64_bits_parallel(bits, n_threads)
 
 
 @njit(cache=True, parallel=True)
@@ -3313,4 +3526,179 @@ def elementwise_power_f64_with_nulls(
         null_counts[j] = nc
 
     return valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_extreme_accum_f64(
+    a: np.ndarray,
+    b: np.ndarray,
+    out: np.ndarray,
+    largest: bool,
+) -> None:
+    """Parallel elementwise min/max accumulation propagating NaN into ``out``."""
+    n_cols, n_rows = a.shape
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        oj = out[j]
+        if largest:
+            for i in range(n_rows):
+                x = aj[i]
+                y = bj[i]
+                if x == x and y == y:
+                    oj[i] = x if x > y else y
+                else:
+                    oj[i] = np.nan
+        else:
+            for i in range(n_rows):
+                x = aj[i]
+                y = bj[i]
+                if x == x and y == y:
+                    oj[i] = x if x < y else y
+                else:
+                    oj[i] = np.nan
+
+
+@njit(parallel=True, cache=True)
+def elementwise_extreme_binary_f64(
+    a: np.ndarray,
+    b: np.ndarray,
+    out: np.ndarray,
+    largest: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel elementwise min/max of two Float64 arrays with Arrow validity packing."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        oj = out[j]
+        nc = 0
+        if largest:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = x if x > y else y
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        else:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = x if x < y else y
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+
+        if full_bytes < n_bytes:
+            vmask = np.uint8(0)
+            base = full_bytes << 3
+            for k in range(n_rows - base):
+                x = aj[base + k]
+                y = bj[base + k]
+                if x == x and y == y:
+                    vmask |= np.uint8(1 << k)
+                    if largest:
+                        oj[base + k] = x if x > y else y
+                    else:
+                        oj[base + k] = x if x < y else y
+                else:
+                    nc += 1
+                    oj[base + k] = 0.0
+            valid[j, full_bytes] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_extreme_scalar_f64(
+    a: np.ndarray,
+    scalar: float,
+    out: np.ndarray,
+    largest: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel elementwise min/max of a Float64 array and scalar with Arrow validity packing."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+    scalar_valid = scalar == scalar
+
+    for j in prange(n_cols):
+        aj = a[j]
+        oj = out[j]
+        nc = 0
+        if not scalar_valid:
+            for byte_idx in range(n_bytes):
+                valid[j, byte_idx] = np.uint8(0)
+            for i in range(n_rows):
+                oj[i] = 0.0
+            null_counts[j] = n_rows
+            continue
+
+        if largest:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    if x == x:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = x if x > scalar else scalar
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        else:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    if x == x:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = x if x < scalar else scalar
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+
+        if full_bytes < n_bytes:
+            vmask = np.uint8(0)
+            base = full_bytes << 3
+            for k in range(n_rows - base):
+                x = aj[base + k]
+                if x == x:
+                    vmask |= np.uint8(1 << k)
+                    if largest:
+                        oj[base + k] = x if x > scalar else scalar
+                    else:
+                        oj[base + k] = x if x < scalar else scalar
+                else:
+                    nc += 1
+                    oj[base + k] = 0.0
+            valid[j, full_bytes] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
 

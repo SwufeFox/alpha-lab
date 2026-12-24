@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from pathlib import Path
@@ -17,22 +18,88 @@ class TicksFeatureBuilder:
         self._data_path = Path(data_path)
         self._logger = logger or logging.getLogger(__name__)
 
-    def _read_column(
-        self, security_id: str, column: str
-    ) -> tuple[str, pl.DataFrame | None]:
-        """Read a single column from one security's ticks file."""
+    def _read_columns(
+        self,
+        security_id: str,
+        columns: Sequence[str],
+        calendar: pl.DataFrame,
+    ) -> tuple[str, dict[str, pl.Series] | None]:
+        """Read requested columns from one security's ticks file and align once to calendar."""
         path = self._data_path / "data" / "raw" / "ticks" / "daily" / security_id / "ticks.parquet"
         if not path.exists():
             return security_id, None
+        read_cols = ["timestamp", *(c for c in columns if c != "timestamp")]
         try:
-            df = pl.read_parquet(str(path), columns=["timestamp", column])
+            try:
+                df = pl.read_parquet(str(path), columns=read_cols)
+            except pl.exceptions.ColumnNotFoundError:
+                schema = pl.read_parquet_schema(str(path))
+                if "timestamp" not in schema:
+                    return security_id, None
+                present = [c for c in columns if c != "timestamp" and c in schema]
+                if not present:
+                    return security_id, None
+                df = pl.read_parquet(str(path), columns=["timestamp", *present])
+
+            if len(df) == 0:
+                return security_id, None
             if df.schema["timestamp"] == pl.String:
                 df = df.with_columns(pl.col("timestamp").str.to_date())
-            df = df.rename({"timestamp": "Date", column: security_id})
-            return security_id, df
+            df = df.rename({"timestamp": "Date"})
+
+            aligned = calendar.join(df, on="Date", how="left", maintain_order="left")
+            if len(aligned) != len(calendar):
+                df = df.unique("Date", keep="last", maintain_order=True)
+                aligned = calendar.join(df, on="Date", how="left", maintain_order="left")
+
+            series_by_col = {
+                col: aligned.get_column(col).alias(security_id)
+                for col in aligned.columns
+                if col != "Date"
+            }
+            return security_id, series_by_col
+        except MemoryError:
+            raise
         except Exception as exc:
             self._logger.debug(f"Failed reading {path}: {exc}")
             return security_id, None
+
+    def build_direct_batch(
+        self,
+        field_columns: Sequence[tuple[str, str]],
+        trading_days: list[date],
+        security_ids: list[str],
+    ) -> dict[str, pl.DataFrame]:
+        """Build wide tables for multiple direct ticks columns in one Parquet pass per security."""
+        if not field_columns:
+            return {}
+
+        calendar = pl.DataFrame({"Date": pl.Series(trading_days, dtype=pl.Date)}).sort("Date")
+        unique_cols = tuple(dict.fromkeys(col for _, col in field_columns))
+        col_series: dict[str, dict[str, pl.Series]] = {col: {} for col in unique_cols}
+
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            futures = {
+                pool.submit(self._read_columns, sid, unique_cols, calendar): sid
+                for sid in security_ids
+            }
+            for future in as_completed(futures):
+                sid, series_by_col = future.result()
+                if series_by_col:
+                    for col, series in series_by_col.items():
+                        col_series[col][sid] = series
+
+        assembled: dict[str, pl.DataFrame] = {}
+        for col in unique_cols:
+            series_map = col_series.pop(col)
+            if series_map:
+                assembled[col] = calendar.with_columns(
+                    series_map[sid] for sid in sorted(series_map)
+                )
+            else:
+                assembled[col] = calendar
+
+        return {field_name: assembled[ticks_column] for field_name, ticks_column in field_columns}
 
     def build_direct(
         self,
@@ -42,25 +109,9 @@ class TicksFeatureBuilder:
         security_ids: list[str],
     ) -> pl.DataFrame:
         """Build wide table for a direct ticks column (close, open, etc.)."""
-        calendar = pl.DataFrame({"Date": trading_days})
-        results: dict[str, pl.DataFrame] = {}
-
-        with ThreadPoolExecutor(max_workers=20) as pool:
-            futures = {
-                pool.submit(self._read_column, sid, ticks_column): sid
-                for sid in security_ids
-            }
-            for future in as_completed(futures):
-                sid, df = future.result()
-                if df is not None and len(df) > 0:
-                    results[sid] = df
-
-        wide = calendar.clone()
-        for sid, df in results.items():
-            wide = wide.join(df, on="Date", how="left")
-
-        sorted_cols = ["Date"] + sorted(c for c in wide.columns if c != "Date")
-        return wide.select(sorted_cols).sort("Date")
+        return self.build_direct_batch(
+            [(field_name, ticks_column)], trading_days, security_ids
+        )[field_name]
 
     @staticmethod
     def _value_cols(df: pl.DataFrame, security_ids: list[str]) -> list[str]:

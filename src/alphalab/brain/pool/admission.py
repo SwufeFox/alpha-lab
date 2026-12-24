@@ -87,7 +87,7 @@ def _extract_finite_date_pnl(
 
 
 class PoolCorrIndex:
-    """Pre-aligned NumPy correlation index over a fixed set of pool members.
+    """Pre-aligned NumPy correlation index over a fixed or incrementally updated set of pool members.
 
     Aligns member ``date`` and ``pnl`` series once into a dense ``float64`` matrix (``np.nan`` for missing or
     non-finite entries) so repeated candidate evaluations avoid per-member Polars joins. Members or candidates
@@ -95,7 +95,10 @@ class PoolCorrIndex:
     """
 
     def __init__(self, others: Mapping[str, tuple[pl.DataFrame, float]]):
-        self._ids: tuple[str, ...] = tuple(others.keys())
+        self._build(others)
+
+    def _build(self, others: Mapping[str, tuple[pl.DataFrame, float]]) -> None:
+        self._ids: list[str] = list(others.keys())
         self._sharpes: dict[str, float] = {oid: sharpe for oid, (_, sharpe) in others.items()}
         self._raw: dict[str, tuple[pl.DataFrame, float]] = dict(others)
         self._fallback: list[tuple[str, pl.DataFrame]] = []
@@ -122,15 +125,109 @@ class PoolCorrIndex:
                     pos = np.searchsorted(self._dates, d)
                     mat[row, pos] = v
                 self._matrix = mat
-            self._indexed_ids: tuple[str, ...] = tuple(oid for oid, _, _ in entries)
+            self._indexed_ids: list[str] = [oid for oid, _, _ in entries]
         else:
             self._dates = np.empty(0, dtype=np.int32)
             self._matrix = np.empty((0, 0), dtype=np.float64)
-            self._indexed_ids = ()
+            self._indexed_ids = []
+        self._buf = self._matrix
+        self._n_rows = self._matrix.shape[0]
+        self._row_of: dict[str, int] = {oid: i for i, oid in enumerate(self._indexed_ids)}
 
-    def corrs(self, new_pnl: pl.DataFrame, window_years: int = 4) -> dict[str, float]:
+    def __len__(self) -> int:
+        return len(self._ids)
+
+    def __contains__(self, pool_id: object) -> bool:
+        return pool_id in self._raw
+
+    def raw_pnl(self, pool_id: str) -> pl.DataFrame:
+        return self._raw[pool_id][0]
+
+    def _ensure_row_capacity(self) -> None:
+        if self._n_rows < self._buf.shape[0]:
+            return
+        new_cap = max(self._n_rows * 2, self._n_rows + 16)
+        new_buf = np.empty((new_cap, self._dates.size), dtype=np.float64)
+        if self._n_rows:
+            new_buf[:self._n_rows] = self._matrix
+        self._buf = new_buf
+
+    def add(self, pool_id: str, pnl: pl.DataFrame, sharpe: float) -> None:
+        """Incrementally append a new member ``(pool_id, pnl, sharpe)`` to the index.
+
+        Handles identical date grids, subset date grids, expanded date grids, non-finite values, and
+        duplicate-date / non-Date fallback series identically to full reconstruction.
+        """
+        if pool_id in self._raw:
+            self._raw[pool_id] = (pnl, sharpe)
+            self._build(self._raw)
+            return
+        self._ids.append(pool_id)
+        self._sharpes[pool_id] = sharpe
+        self._raw[pool_id] = (pnl, sharpe)
+
+        extracted = _extract_finite_date_pnl(pnl)
+        if extracted is None or extracted[2]:
+            self._fallback.append((pool_id, pnl))
+            return
+        dates, vals, _ = extracted
+        if dates.size < MIN_OVERLAP:
+            return
+        if self._n_rows == 0:
+            self._dates = dates.copy()
+            self._buf = np.empty((16, dates.size), dtype=np.float64)
+            self._buf[0] = vals
+            self._n_rows = 1
+            self._matrix = self._buf[:1]
+            self._row_of[pool_id] = 0
+            self._indexed_ids.append(pool_id)
+            return
+        if dates.shape == self._dates.shape and np.array_equal(dates, self._dates):
+            self._ensure_row_capacity()
+            self._buf[self._n_rows] = vals
+            self._row_of[pool_id] = self._n_rows
+            self._n_rows += 1
+            self._matrix = self._buf[:self._n_rows]
+            self._indexed_ids.append(pool_id)
+            return
+        pos = np.searchsorted(self._dates, dates)
+        if bool((pos < self._dates.size).all()) and bool(np.array_equal(self._dates[pos], dates)):
+            self._ensure_row_capacity()
+            self._buf[self._n_rows, :] = np.nan
+            self._buf[self._n_rows, pos] = vals
+            self._row_of[pool_id] = self._n_rows
+            self._n_rows += 1
+            self._matrix = self._buf[:self._n_rows]
+            self._indexed_ids.append(pool_id)
+            return
+        new_dates = np.union1d(self._dates, dates)
+        new_cap = max(self._n_rows + 1, self._n_rows + min(32, max(8, self._n_rows // 8)))
+        new_buf = np.full((new_cap, new_dates.size), np.nan, dtype=np.float64)
+        old_pos = np.searchsorted(new_dates, self._dates)
+        new_buf[:self._n_rows, old_pos] = self._matrix
+        new_pos = np.searchsorted(new_dates, dates)
+        new_buf[self._n_rows, new_pos] = vals
+        self._dates = new_dates
+        self._buf = new_buf
+        self._row_of[pool_id] = self._n_rows
+        self._n_rows += 1
+        self._matrix = self._buf[:self._n_rows]
+        self._indexed_ids.append(pool_id)
+
+    def remove(self, pool_id: str) -> None:
+        """Remove ``pool_id`` from the index if present."""
+        if pool_id not in self._raw:
+            return
+        del self._raw[pool_id]
+        self._build(self._raw)
+
+    def corrs(
+        self, new_pnl: pl.DataFrame, window_years: int = 4, *, exclude: str | None = None,
+    ) -> dict[str, float]:
         """Compute Pearson correlation of ``new_pnl`` against every qualifying member (``>= MIN_OVERLAP`` days)."""
         if not self._ids or new_pnl.height == 0:
+            return {}
+        if exclude is not None and len(self._ids) == 1 and self._ids[0] == exclude:
             return {}
         d_ser = new_pnl["date"]
         if d_ser.dtype == pl.Date and d_ser.null_count() == 0:
@@ -154,6 +251,8 @@ class PoolCorrIndex:
             )
             out: dict[str, float] = {}
             for oid in self._ids:
+                if oid == exclude:
+                    continue
                 c = _exact_pair_corr(new_df, self._raw[oid][0])
                 if c is not None:
                     out[oid] = c
@@ -177,12 +276,22 @@ class PoolCorrIndex:
                 valid = ~np.isnan(Y)
                 counts = valid.sum(axis=1)
                 eligible = counts >= MIN_OVERLAP
+                excl_row = self._row_of.get(exclude) if exclude is not None else None
+                if excl_row is not None:
+                    eligible[excl_row] = False
                 if np.any(eligible):
                     all_elig = bool(eligible.all())
                     Y_e = Y if all_elig else Y[eligible]
                     valid_e = valid if all_elig else valid[eligible]
+                    x_e = x
+                    if excl_row is not None and not bool(valid_e.all()):
+                        col_keep = valid_e.any(axis=0)
+                        if not bool(col_keep.all()):
+                            Y_e = Y_e[:, col_keep]
+                            valid_e = valid_e[:, col_keep]
+                            x_e = x[col_keep]
                     if bool(valid_e.all()):
-                        dx = x - x.mean()
+                        dx = x_e - x_e.mean()
                         x_ss = float(np.dot(dx, dx))
                         if x_ss == 0.0:
                             corrs_arr = np.zeros(Y_e.shape[0], dtype=np.float64)
@@ -196,7 +305,7 @@ class PoolCorrIndex:
                             corrs_arr = np.where(zero_var, 0.0, np.clip(cov / safe_denom, -1.0, 1.0))
                     else:
                         n_e = counts[eligible].astype(np.float64)
-                        x_row = x[None, :]
+                        x_row = x_e[None, :]
                         x_mean = ((x_row * valid_e).sum(axis=1) / n_e)[:, None]
                         y_mean = (np.where(valid_e, Y_e, 0.0).sum(axis=1) / n_e)[:, None]
                         dx = np.where(valid_e, x_row - x_mean, 0.0)
@@ -219,6 +328,8 @@ class PoolCorrIndex:
                 .filter(pl.col("date") >= start_date)
             )
             for oid, o_pnl in self._fallback:
+                if oid == exclude:
+                    continue
                 c = _exact_pair_corr(new_df, o_pnl)
                 if c is not None:
                     out[oid] = c
@@ -226,13 +337,14 @@ class PoolCorrIndex:
 
     def summarize(
         self, corrs: Mapping[str, float], new_sharpe: float, *,
-        ids: Iterable[str] | None = None, threshold: float = 0.7, improvement: float = 0.10,
+        ids: Iterable[str] | None = None, exclude: str | None = None,
+        threshold: float = 0.7, improvement: float = 0.10,
     ) -> CorrResult:
         """Build a ``CorrResult`` from precomputed ``corrs`` over ``ids`` (default: all indexed members in order)."""
         best: tuple[float, str] | None = None
         blocking: list[str] = []
         for oid in (self._ids if ids is None else ids):
-            if oid not in corrs:
+            if oid == exclude or oid not in corrs:
                 continue
             c = corrs[oid]
             if best is None or c > best[0]:
@@ -246,19 +358,28 @@ class PoolCorrIndex:
     def check(
         self, new_pnl: pl.DataFrame, new_sharpe: float,
         window_years: int = 4, threshold: float = 0.7, improvement: float = 0.10,
-        *, ids: Iterable[str] | None = None,
+        *, ids: Iterable[str] | None = None, exclude: str | None = None,
     ) -> CorrResult:
-        corrs = self.corrs(new_pnl, window_years=window_years)
-        return self.summarize(corrs, new_sharpe, ids=ids, threshold=threshold, improvement=improvement)
+        if exclude is None:
+            corrs = self.corrs(new_pnl, window_years=window_years)
+        else:
+            corrs = self.corrs(new_pnl, window_years=window_years, exclude=exclude)
+        return self.summarize(corrs, new_sharpe, ids=ids, exclude=exclude,
+                              threshold=threshold, improvement=improvement)
 
 
 def correlation_check(
     new_pnl: pl.DataFrame, new_sharpe: float,
     others: Mapping[str, tuple[pl.DataFrame, float]] | PoolCorrIndex,
     window_years: int = 4, threshold: float = 0.7, improvement: float = 0.10,
+    *, exclude: str | None = None,
 ) -> CorrResult:
-    index = others if isinstance(others, PoolCorrIndex) else PoolCorrIndex(others)
-    return index.check(new_pnl, new_sharpe, window_years=window_years, threshold=threshold, improvement=improvement)
+    if isinstance(others, PoolCorrIndex):
+        return others.check(new_pnl, new_sharpe, window_years=window_years, threshold=threshold,
+                            improvement=improvement, exclude=exclude)
+    filtered = {pid: val for pid, val in others.items() if pid != exclude} if exclude is not None and exclude in others else others
+    return PoolCorrIndex(filtered).check(new_pnl, new_sharpe, window_years=window_years, threshold=threshold,
+                                         improvement=improvement)
 
 
 def pool_pnls(pool: Pool, statuses: Iterable[str],
@@ -271,19 +392,25 @@ def pool_pnls(pool: Pool, statuses: Iterable[str],
 
 def admit(
     pool: Pool, pool_id: str, against: set[str] = DEFAULT_AGAINST,
-    others: Mapping[str, tuple[pl.DataFrame, float]] | None = None,
+    others: Mapping[str, tuple[pl.DataFrame, float]] | PoolCorrIndex | None = None,
 ) -> CorrResult:
     """Admit (status ``pooled``) or reject a candidate; stores ``max_corr`` / ``max_corr_id`` either way."""
     entry = pool.get(pool_id)
     if entry.status != "candidate":
         raise PoolStateError(f"{pool_id}: admit requires status candidate, got {entry.status}")
     if others is None:
-        compare = pool_pnls(pool, against, pool_id)
+        compare: Mapping[str, tuple[pl.DataFrame, float]] | PoolCorrIndex = pool_pnls(pool, against, pool_id)
+        exclude: str | None = None
+    elif isinstance(others, PoolCorrIndex):
+        compare = others
+        exclude = pool_id if pool_id in others else None
     elif pool_id in others:
         compare = {pid: val for pid, val in others.items() if pid != pool_id}
+        exclude = None
     else:
         compare = others
-    res = correlation_check(pool.pnl(pool_id, "IS"), entry.is_metrics.sharpe, compare)
+        exclude = None
+    res = correlation_check(pool.pnl(pool_id, "IS"), entry.is_metrics.sharpe, compare, exclude=exclude)
     pool.set_correlation(pool_id, res.max_corr, res.max_corr_id)
     checks_ok = all(ln.passed for ln in entry.checks.lines if ln.name != CORR_LINE)
     pool.set_status(pool_id, "pooled" if checks_ok and res.passed else "rejected")
