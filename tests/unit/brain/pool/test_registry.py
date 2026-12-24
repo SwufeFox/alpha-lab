@@ -411,3 +411,92 @@ def test_refuse_inside_git_runs_on_writes_not_reads(tmp_path, monkeypatch):
     assert checks[0] == 3
     _add(pool, "rank(open)")
     assert checks[0] >= 4
+
+
+def test_add_candidate_scopes_git_checks_and_refuses_next_parquet_symlink(tmp_path, monkeypatch):
+    root = tmp_path / "pool"
+    pool = Pool(root)
+    existing = [_add(pool, f"rank(ts_delta(close, {i}))") for i in range(1, 6)]
+    existing_parquet = {
+        pool.root / "pnl" / f"{pid}_{w}.parquet" for pid in existing for w in ("IS", "OS")
+    }
+
+    checked_paths: list[Path] = []
+    orig_refuse = registry.refuse_inside_git
+
+    def record_refuse(paths, *args, **kwargs):
+        items = [Path(p) for p in paths]
+        checked_paths.extend(items)
+        return orig_refuse(items, *args, **kwargs)
+
+    def fail_write_paths(*args, **kwargs):
+        raise AssertionError("add_candidate must not enumerate pnl/ via write_paths")
+
+    monkeypatch.setattr(registry, "refuse_inside_git", record_refuse)
+    monkeypatch.setattr(Pool, "write_paths", staticmethod(fail_write_paths))
+
+    pid6 = _add(pool, "rank(ts_delta(close, 6))")
+    assert pid6 == "P000006"
+    assert not (set(checked_paths) & existing_parquet)
+    assert pool.root / "pnl" / "P000006_IS.parquet" in checked_paths
+    assert pool.root / "pnl" / "P000006_OS.parquet" in checked_paths
+
+    # Delete the latest row so MAX(pool_seq) (5) < sqlite_sequence.seq (6); next seq must still be 7.
+    with closing(sqlite3.connect(pool.db_path)) as c, c:
+        c.execute("DELETE FROM alphas WHERE pool_seq = 6")
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    sentinel = repo / "existing.txt"
+    sentinel.write_bytes(b"sentinel")
+
+    for window in ("IS", "OS"):
+        link = pool.root / "pnl" / f"P000007_{window}.parquet"
+        link.symlink_to(sentinel)
+        before_pool = _listing(root)
+        before_repo = _listing(repo)
+        with pytest.raises(ValueError, match="inside the git checkout"):
+            _add(pool, f"rank(volume) + {0 if window == 'IS' else 1}")
+        assert _listing(root) == before_pool
+        assert _listing(repo) == before_repo
+        link.unlink()
+
+
+def test_add_candidate_rechecks_actual_parquet_paths_on_concurrent_seq_change(tmp_path, monkeypatch):
+    root = tmp_path / "pool"
+    pool = Pool(root)
+    _add(pool, "rank(close)")  # P000001
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    sentinel = repo / "existing.txt"
+    sentinel.write_bytes(b"sentinel")
+    (pool.root / "pnl" / "P000003_OS.parquet").symlink_to(sentinel)
+
+    orig_next = Pool._next_pool_seq
+    injected = [False]
+
+    def next_with_concurrent_writer(c):
+        predicted = orig_next(c)
+        if not injected[0]:
+            injected[0] = True
+            # Simulate a concurrent writer claiming predicted seq (2) before our INSERT runs.
+            with closing(sqlite3.connect(pool.db_path)) as other, other:
+                other.execute(
+                    "INSERT INTO alphas (dedup_key, expression, settings, rationale, fields, card_id, status,"
+                    " trial_count, is_metrics, os_metrics, checks, created_at)"
+                    " SELECT 'concurrent-key', expression, settings, rationale, fields, card_id, status,"
+                    " trial_count, is_metrics, os_metrics, checks, created_at FROM alphas WHERE pool_seq = 1"
+                )
+        return predicted
+
+    monkeypatch.setattr(Pool, "_next_pool_seq", staticmethod(next_with_concurrent_writer))
+
+    before_repo = _listing(repo)
+    with pytest.raises(ValueError, match="inside the git checkout"):
+        _add(pool, "rank(high)")
+    assert _listing(repo) == before_repo
+    assert not (pool.root / "pnl" / "P000003_IS.parquet").exists()
+    with pytest.raises(KeyError):
+        pool.get("P000003")
+
