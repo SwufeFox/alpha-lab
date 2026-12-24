@@ -64,11 +64,24 @@ class FeatureBuilder:
             for dep in ALL_FIELDS[field_name].depends_on:
                 remaining_consumers[dep] = remaining_consumers.get(dep, 0) + 1
 
+        pending_ticks: list[tuple[str, str]] = []
         pending_fundamental: list[tuple[str, str]] = []
         for field_name in order:
+            if field_name not in will_build:
+                continue
             spec = ALL_FIELDS[field_name]
-            if spec.source == FieldSource.FUNDAMENTAL_RAW and spec.concept and field_name in will_build:
+            if spec.source == FieldSource.TICKS and spec.ticks_column:
+                pending_ticks.append((field_name, spec.ticks_column))
+            elif spec.source == FieldSource.FUNDAMENTAL_RAW and spec.concept:
                 pending_fundamental.append((field_name, spec.concept))
+
+        ticks_batch = (
+            self._ticks.build_direct_batch(
+                pending_ticks, trading_days, security_ids
+            )
+            if pending_ticks
+            else {}
+        )
 
         fundamental_batch = (
             self._fundamental.build_raw_batch(
@@ -90,7 +103,9 @@ class FeatureBuilder:
                 self._logger.debug(f"Skipped (exists): {field_name}")
                 continue
 
-            if field_name in fundamental_batch:
+            if field_name in ticks_batch:
+                df = ticks_batch.pop(field_name)
+            elif field_name in fundamental_batch:
                 df = fundamental_batch.pop(field_name)
             else:
                 df = self._build_single(field_name, trading_days, security_ids)
