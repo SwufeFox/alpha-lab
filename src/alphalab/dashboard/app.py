@@ -48,6 +48,9 @@ class SubmittedCorrelationCache:
         self._gen = 0
 
     def get(self, repo: AlphaRepository) -> SubmittedCorrelationIndex:
+        if repo.has_uncommitted_writes:
+            _, pnls = repo.get_submitted_snapshot(None)
+            return SubmittedCorrelationIndex.from_versions(pnls or [])
         with self._lock:
             cached_fp = self._fingerprint
             cached_index = self._index

@@ -842,6 +842,41 @@ class RunState:
         return sorted(out, key=lambda g: (order.get(g["hypothesis_id"], len(order)), g["hypothesis_id"],
                                           g["attempt"]))
 
+    def generations_declaring_keys(self, keys: Iterable[str], *, before_hypothesis: str | None = None) -> list[dict]:
+        """Saved generations that declare any trial key in ``keys`` (optionally restricted to hypotheses sorting
+        before ``before_hypothesis``), in ``(hypothesis_id, attempt)`` order."""
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return []
+        seen: dict[tuple[str, int], dict] = {}
+        with self._read_session() as c:
+            for i in range(0, len(unique), 500):
+                chunk = unique[i:i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                if before_hypothesis is None:
+                    sql = (
+                        "SELECT DISTINCT g.hypothesis_id, g.attempt, g.provider, g.created_at, g.record "
+                        "FROM generations g, json_each(g.record, '$.candidates') c "
+                        f"WHERE json_extract(c.value, '$.trial_key') IN ({placeholders})"
+                    )
+                    params: list[Any] = chunk
+                else:
+                    sql = (
+                        "SELECT DISTINCT g.hypothesis_id, g.attempt, g.provider, g.created_at, g.record "
+                        "FROM generations g, json_each(g.record, '$.candidates') c "
+                        f"WHERE g.hypothesis_id < ? AND json_extract(c.value, '$.trial_key') IN ({placeholders})"
+                    )
+                    params = [before_hypothesis, *chunk]
+                for r in c.execute(sql, params).fetchall():
+                    k = (r["hypothesis_id"], r["attempt"])
+                    if k not in seen:
+                        seen[k] = {
+                            "hypothesis_id": r["hypothesis_id"], "attempt": r["attempt"],
+                            "provider": r["provider"], "created_at": r["created_at"],
+                            "record": json.loads(r["record"]),
+                        }
+        return [seen[k] for k in sorted(seen)]
+
     # -- provider log ------------------------------------------------------------------------------------------------
 
     def _check_call(self, call: ProviderCall) -> None:

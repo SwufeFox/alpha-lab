@@ -118,7 +118,6 @@ class FundamentalHandler(BaseHandler):
             end_date=end_date,
             cik=cik,
             security_id=security_id,
-            sec_rate_limiter=self.sec_rate_limiter
         )
 
     def _prepare_symbols(

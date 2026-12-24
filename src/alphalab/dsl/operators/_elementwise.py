@@ -771,27 +771,25 @@ def multi_extreme(args: tuple[Any, ...], *, largest: bool) -> pl.DataFrame:
     Columns and dates follow the first DataFrame.
     """
     template = next(a for a in args if isinstance(a, pl.DataFrame))
-    dfs: list[pl.DataFrame] = []
-    scalar_bound: float | None = None
+    operands: list[pl.DataFrame | float] = []
     has_null_scalar = False
 
     for arg in args:
         if isinstance(arg, pl.DataFrame):
             if arg is not template:
                 validate_same_height(template, arg, "extreme inputs")
-            dfs.append(arg)
+            operands.append(arg)
         elif arg is None:
             has_null_scalar = True
         else:
             val = float(arg)
             if math.isnan(val):
                 has_null_scalar = True
-            elif scalar_bound is None:
-                scalar_bound = val
-            elif largest:
-                scalar_bound = scalar_bound if scalar_bound > val else val
+            elif operands and isinstance(operands[-1], float):
+                prev = operands[-1]
+                operands[-1] = (prev if prev > val else val) if largest else (prev if prev < val else val)
             else:
-                scalar_bound = scalar_bound if scalar_bound < val else val
+                operands.append(val)
 
     date_col = template.columns[0]
     value_cols = template.columns[1:]
@@ -806,23 +804,35 @@ def multi_extreme(args: tuple[Any, ...], *, largest: bool) -> pl.DataFrame:
         null_col = pl.Series("", [None] * template.height, dtype=pl.Float64)
         return pl.DataFrame([date_series, *(null_col.alias(c) for c in value_cols)])
 
-    a, owns_a = extract_float64(dfs[0], value_cols, aligned=True)
-    out = _writable_output_buffer(a, owns_a)
-
-    if scalar_bound is not None:
-        for df in dfs[1:]:
-            b, _ = extract_float64(df, value_cols)
-            kernels.elementwise_extreme_accum_f64(a, b, out, largest)
-            a = out
-        valid, nc = kernels.elementwise_extreme_scalar_f64(a, scalar_bound, out, largest)
-    elif len(dfs) == 1:
-        valid, nc = kernels.elementwise_extreme_binary_f64(a, a, out, largest)
+    if isinstance(operands[0], float):
+        # Leading scalar(s) collapsed before the first DataFrame (operands[1] is template).
+        leading_scalar = operands[0]
+        a, owns_a = extract_float64(operands[1], value_cols, aligned=True)
+        out = _writable_output_buffer(a, owns_a)
+        if len(operands) == 2:
+            valid, nc = kernels.elementwise_extreme_scalar_f64(a, leading_scalar, out, largest, True)
+            return reconstruct_float64(date_series, value_cols, out, valid, nc)
+        kernels.elementwise_extreme_accum_scalar_f64(a, leading_scalar, out, largest, True)
+        a = out
+        rest = operands[2:]
     else:
-        for df in dfs[1:-1]:
-            b, _ = extract_float64(df, value_cols)
+        a, owns_a = extract_float64(operands[0], value_cols, aligned=True)
+        out = _writable_output_buffer(a, owns_a)
+        rest = operands[1:]
+
+    for op in rest[:-1]:
+        if isinstance(op, pl.DataFrame):
+            b, _ = extract_float64(op, value_cols)
             kernels.elementwise_extreme_accum_f64(a, b, out, largest)
-            a = out
-        b = a if (len(dfs) == 2 and dfs[1] is dfs[0]) else extract_float64(dfs[-1], value_cols)[0]
+        else:
+            kernels.elementwise_extreme_accum_scalar_f64(a, op, out, largest, False)
+        a = out
+
+    last = rest[-1]
+    if isinstance(last, pl.DataFrame):
+        b = a if (len(operands) == 2 and last is operands[0]) else extract_float64(last, value_cols)[0]
         valid, nc = kernels.elementwise_extreme_binary_f64(a, b, out, largest)
+    else:
+        valid, nc = kernels.elementwise_extreme_scalar_f64(a, last, out, largest, False)
 
     return reconstruct_float64(date_series, value_cols, out, valid, nc)

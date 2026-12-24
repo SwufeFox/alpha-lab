@@ -330,3 +330,17 @@ class TestTicksFeatureBuilderBatch:
         assert len(projected) == len(security_ids)
         assert all(cols == ["timestamp", "close"] for cols in projected)
         assert_frame_equal(result["close"], result["close_alias"])
+
+    def test_build_direct_batch_raises_on_timestamp_schema_mismatch(self, tmp_path, trading_days):
+        from alphalab.data.features.builders.ticks import TicksFeatureBuilder
+
+        ticks_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "BAD_TS"
+        ticks_dir.mkdir(parents=True)
+        pl.DataFrame({
+            "timestamp": list(range(len(trading_days))),
+            "close": [10.0 + i for i in range(len(trading_days))],
+        }).write_parquet(ticks_dir / "ticks.parquet")
+
+        builder = TicksFeatureBuilder(str(tmp_path))
+        with pytest.raises(pl.exceptions.SchemaError):
+            builder.build_direct_batch([("close", "close")], trading_days, ["BAD_TS"])

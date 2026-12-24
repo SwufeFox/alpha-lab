@@ -325,7 +325,8 @@ def _measure(state: RunState, entry: Shortlisted, snapshot: SearchSnapshot, pool
     e = pool.get(pid)
     if corr_index is not None:
         if e.status in against and pid not in corr_index:
-            corr_index.add(pid, is_pnl, e.is_metrics.sharpe)
+            stored_pnl = is_pnl if ours else pool.pnl(pid, "IS")
+            corr_index.add(pid, stored_pnl, e.is_metrics.sharpe)
         elif e.status not in against and pid in corr_index:
             corr_index.remove(pid)
     return HoldoutResult(entry.rank, entry.trial_key, held, pid, e.status, e.max_corr, e.max_corr_id, not ours,

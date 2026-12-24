@@ -457,7 +457,10 @@ def _neutralize_group_kernel(a: np.ndarray, codes: np.ndarray, n_groups: int) ->
 
 
 def _neutralize(a: np.ndarray, groups: tuple[np.ndarray, int] | None) -> np.ndarray:
-    """Subtract the mean of the non-null values of each row, or of each (row, group) when ``groups`` is given."""
+    """Subtract the mean of the non-null values of each row, or of each (row, group) when ``groups`` is given.
+
+    Row sums are accumulated sequentially in column order inside parallel Numba kernels.
+    """
     arr = np.ascontiguousarray(a, dtype=np.float64)
     if arr.shape[0] == 0 or arr.shape[1] == 0:
         return np.empty_like(arr)
@@ -467,6 +470,8 @@ def _neutralize(a: np.ndarray, groups: tuple[np.ndarray, int] | None) -> np.ndar
     if n_groups <= 0:
         return np.full(arr.shape, np.nan, dtype=np.float64)
     codes_c = np.ascontiguousarray(codes, dtype=np.int32)
+    if codes_c.shape != arr.shape:
+        raise ValueError(f"group codes shape {codes_c.shape} does not match signal shape {arr.shape}")
     return _neutralize_group_kernel(arr, codes_c, int(n_groups))
 
 
@@ -566,7 +571,7 @@ def _truncate_kernel(
 
 
 def _truncate(w: np.ndarray, cap: float, booksize: float, mode: str) -> np.ndarray:
-    """Cap |w| in place (``w`` has no NaN); see module docstring step 9."""
+    """Cap |w| in place (NaNs are preserved under ``clip_once``; iterative mode expects no NaNs); see module docstring step 9."""
     if cap <= 0 or w.shape[0] == 0 or w.shape[1] == 0:
         return w
     if not w.flags.c_contiguous or w.dtype != np.float64:
@@ -709,7 +714,7 @@ def _position_targets(
     if mode == "clip_once_pre_neutralize" or (early_clip and cap > 0):
         a = _scale(a, book)
         if cap > 0:
-            _truncate(a, cap, book, "clip_once")
+            a = _truncate(a, cap, book, "clip_once")
     if neut != "NONE":
         group = GROUP_FIELDS.get(neut)
         a = _neutralize(a, _group_codes(store, group, delay, lo, hi, cols) if group else None)

@@ -10,7 +10,7 @@ from pathlib import Path
 from alphalab.brain.journal.db import connect_db, init_db
 from alphalab.brain.journal.models import Alpha, Correlation, SubmittedPnl, Version
 
-SubmittedFingerprint = int
+SubmittedFingerprint = tuple[str, int]
 
 
 class AlphaRepository:
@@ -26,17 +26,31 @@ class AlphaRepository:
         """
         self._conn = init_db(db_path) if initialize else connect_db(db_path)
         self._conn.row_factory = sqlite3.Row
+        self._tx_start_changes: int | None = None
 
     def close(self):
         """Close database connection."""
         self._conn.close()
+
+    @property
+    def has_uncommitted_writes(self) -> bool:
+        """True when this connection has uncommitted SQLite changes in an open transaction."""
+        if not self._conn.in_transaction:
+            return False
+        if self._tx_start_changes is None:
+            return True
+        return self._conn.total_changes != self._tx_start_changes
 
     @contextmanager
     def writing(self):
         """Serialize an operation that reads and then writes the journal."""
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            yield
+            self._tx_start_changes = self._conn.total_changes
+            try:
+                yield
+            finally:
+                self._tx_start_changes = None
 
     def create_alpha(self, alpha: Alpha) -> None:
         """Insert new alpha."""
@@ -238,11 +252,13 @@ class AlphaRepository:
     def get_submitted_fingerprint(
         self,
     ) -> SubmittedFingerprint:
-        """Get the monotonic revision counter for submitted PnL state in O(1) time."""
+        """Get the (epoch, revision) pair for submitted PnL state in O(1) time."""
         row = self._conn.execute(
-            "SELECT submitted_pnl_rev FROM journal_state WHERE id = 1"
+            "SELECT epoch, submitted_pnl_rev FROM journal_state WHERE id = 1"
         ).fetchone()
-        return 0 if row is None else int(row[0])
+        if row is None or not row[0]:
+            raise RuntimeError("journal_state row is missing or uninitialized")
+        return (str(row[0]), int(row[1]))
 
     def get_submitted_snapshot(
         self,

@@ -322,12 +322,13 @@ class TestBitExactParity:
         _assert_frame_bit_exact(op_fn(df1, df2, df3), expected3)
         _assert_frame_bit_exact(compute(f"{dsl_name}(x, y, z)", x=df1, y=df2, z=df3), expected3)
 
-        # Scalar broadcasting (finite, inf, -inf, -0.0, 0.0, NaN, None, multiple scalars, scalar-first)
+        # Scalar broadcasting (finite, inf, -inf, -0.0, 0.0, NaN, None, multiple scalars, scalar-first/middle)
         for scalar in (0.0, -0.0, 1.5, -1.5, float("inf"), float("-inf"), float("nan"), None):
             _assert_frame_bit_exact(op_fn(df1, scalar), _ref_extreme((df1, scalar), largest=largest))
             _assert_frame_bit_exact(op_fn(df1, df2, scalar), _ref_extreme((df1, df2, scalar), largest=largest))
-            if scalar is not None and not math.isnan(scalar) and scalar != 0.0:
-                _assert_frame_bit_exact(op_fn(scalar, df1), _ref_extreme((scalar, df1), largest=largest))
+            _assert_frame_bit_exact(op_fn(scalar, df1), _ref_extreme((scalar, df1), largest=largest))
+            _assert_frame_bit_exact(op_fn(df1, scalar, df2), _ref_extreme((df1, scalar, df2), largest=largest))
+            _assert_frame_bit_exact(op_fn(scalar, df1, df2), _ref_extreme((scalar, df1, df2), largest=largest))
 
         # Multiple scalars folded with DataFrames
         _assert_frame_bit_exact(

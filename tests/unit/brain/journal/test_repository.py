@@ -194,7 +194,7 @@ def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, mo
 
     fp1 = repo.get_submitted_fingerprint()
     assert loads_calls == 0
-    assert isinstance(fp1, int) and fp1 > 0
+    assert isinstance(fp1, tuple) and isinstance(fp1[0], str) and fp1[0] and isinstance(fp1[1], int) and fp1[1] > 0
 
     # Adding another submitted alpha increments the monotonic revision
     repo.create_alpha(Alpha(id="b", name="B", status="submitted"))
@@ -347,5 +347,74 @@ def test_get_alpha_names_returns_lightweight_id_name_map(repo):
     assert repo.get_alpha_names() == {"a1": "First Renamed", "a2": "Second"}
 
 
+def test_get_submitted_fingerprint_raises_if_journal_state_row_missing(repo):
+    repo._conn.execute("DELETE FROM journal_state")
+    repo._conn.commit()
+    with pytest.raises(RuntimeError, match="journal_state"):
+        repo.get_submitted_fingerprint()
 
 
+def test_correlation_cache_invalidates_on_replaced_db_and_ignores_rolled_back_writes(tmp_path):
+    from alphalab.brain.journal.models import Alpha, Version
+    from alphalab.brain.journal.repository import AlphaRepository
+    from alphalab.dashboard.app import SubmittedCorrelationCache
+
+    db_path = tmp_path / "journal.db"
+    cache = SubmittedCorrelationCache()
+
+    repo1 = AlphaRepository(db_path)
+    try:
+        repo1.create_alpha(Alpha(id="a", name="A", status="submitted"))
+        repo1.create_version(Version(
+            "a-v1", "a", 1, "close", sharpe=1.2,
+            pnl_data=[{"date": "2024-01-02", "ret": 0.01}, {"date": "2024-01-03", "ret": 0.02}],
+        ))
+        idx1 = cache.get(repo1)
+        assert idx1._alpha_ids == ("a",)
+        fp1 = repo1.get_submitted_fingerprint()
+
+        # An uncommitted write that rolls back must not poison the shared cache for a future commit at the same rev
+        try:
+            with repo1.writing():
+                repo1._conn.execute(
+                    "UPDATE versions SET sharpe = 9.9 WHERE id = 'a-v1'"
+                )
+                assert repo1.has_uncommitted_writes
+                tentative = cache.get(repo1)
+                assert float(tentative._sharpes[0]) == 9.9
+                raise RuntimeError("abort")
+        except RuntimeError:
+            pass
+
+        # A subsequent commit reaches the same rev as the rolled-back tx, with a different Sharpe
+        repo1._conn.execute("UPDATE versions SET sharpe = 2.5 WHERE id = 'a-v1'")
+        repo1._conn.commit()
+        idx2 = cache.get(repo1)
+        assert float(idx2._sharpes[0]) == 2.5
+        fp_cached = repo1.get_submitted_fingerprint()
+    finally:
+        repo1.close()
+
+    # Replacing the DB file with a new DB whose rev matches fp_cached[1] must still miss cache due to distinct epoch
+    for suffix in ("", "-wal", "-shm"):
+        p = tmp_path / f"journal.db{suffix}"
+        if p.exists():
+            p.unlink()
+
+    repo2 = AlphaRepository(db_path)
+    try:
+        repo2.create_alpha(Alpha(id="c", name="C", status="submitted"))
+        repo2.create_version(Version(
+            "c-v1", "c", 1, "open", sharpe=2.0,
+            pnl_data=[{"date": "2024-01-02", "ret": 0.03}, {"date": "2024-01-03", "ret": -0.01}],
+        ))
+        repo2._conn.execute("UPDATE versions SET sharpe = 3.0 WHERE id = 'c-v1'")
+        repo2._conn.commit()
+        fp2 = repo2.get_submitted_fingerprint()
+        assert fp2[1] == fp_cached[1]
+        assert fp2[0] != fp1[0]
+        idx3 = cache.get(repo2)
+        assert idx3._alpha_ids == ("c",)
+        assert float(idx3._sharpes[0]) == 3.0
+    finally:
+        repo2.close()

@@ -342,3 +342,21 @@ def test_refuse_inside_git_catches_git_entries_after_safe_siblings(tmp_path, wor
 
         with pytest.raises(ValueError, match="inside the git checkout"):
             refuse_inside_git([safe_dir, *siblings, bad], "the pool")
+
+
+def test_refuse_inside_git_fails_closed_on_unreadable_directory(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses directory permission checks")
+    from alphalab.utils.private import inside_git_checkout, refuse_inside_git
+
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    target = locked / "nested" / "file.parquet"
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            inside_git_checkout(target)
+        with pytest.raises(PermissionError):
+            refuse_inside_git([target], "the pool")
+    finally:
+        locked.chmod(0o700)

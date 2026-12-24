@@ -426,3 +426,34 @@ def test_rank_step_matches_full_rank_with_shared_trials(tmp_path, snap, monkeypa
     # Final shortlist matches full-run holdout.ranked + select
     expected_selected = [r.candidate.trial_key for r in ho.select(ho.ranked(state))]
     assert [s["trial_key"] for s in outcome.shortlist] == expected_selected
+
+
+def test_rank_step_matches_full_rank_on_unscreened_shared_key(tmp_path, snap):
+    """When screening stops mid-generation leaving a shared key unscreened, rank_step picks the earliest declaring
+    hypothesis (matching global rank) rather than the later hypothesis."""
+    from alphalab.search.generation import build_request, generate
+    from alphalab.search.screening import rank_step
+
+    hyps = (
+        card("H1", fields=("returns", "close"), expected_sign=1, trial_cap=4),
+        card("H2", fields=("returns", "close"), expected_sign=-1, trial_cap=4),
+    )
+    cfg = RunConfig(run_id="unscreened-shared", snapshot=snap.ref(), hypotheses=hyps, settings=BASE, budget=1)
+    state = RunState.open(cfg, tmp_path)
+
+    prov = FakeProvider({"H1": [BAD], "H2": [BAD]})
+    g1 = generate(build_request(hyps[0], snap.fields, grid=SMALL), prov, BASE, snap.ref(), limit=4)
+    g2 = generate(build_request(hyps[1], snap.fields, grid=SMALL), prov, BASE, snap.ref(), limit=4)
+    state.save_generation("H1", 0, "fake", g1.to_dict())
+    state.save_generation("H2", 0, "fake", g2.to_dict())
+
+    # No trials claimed yet (e.g. budget stopped before reaching these keys)
+    mine_scoped, elig_scoped = rank_step(state, "H2", g2)
+    full_rows = rank([g1, g2], state.trials())
+    keys = {c.trial_key for c in g2.candidates}
+    mine_full = [r for r in full_rows if r.candidate.trial_key in keys]
+    elig_full = [r for r in full_rows if r.eligible and r.candidate.hypothesis_id == "H2"]
+
+    assert [replace(r, rank=None) for r in mine_scoped] == [replace(r, rank=None) for r in mine_full]
+    assert [replace(r, rank=None) for r in elig_scoped] == [replace(r, rank=None) for r in elig_full]
+    assert all(r.candidate.hypothesis_id == "H1" for r in mine_scoped)

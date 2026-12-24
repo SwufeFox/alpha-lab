@@ -1029,7 +1029,12 @@ def test_screen_generation_skips_reload_when_preloaded_and_still_checks_mismatch
     with pytest.raises(IncompatibleCheckpoint, match="another pool view"):
         screen_generation(_run(snap, tmp_path), g2, snap, pool, cfg=CFG, view=other_view,
                           pool_inputs=pool_inputs, _corr_index=shared_index)
-
+    with pytest.raises(IncompatibleCheckpoint, match="mismatched preloaded pool inputs"):
+        screen_generation(_run(snap, tmp_path / "fresh"), g1, snap, pool, cfg=CFG, view=other_view,
+                          pool_inputs=pool_inputs, _corr_index=shared_index)
+    sim_res = snap.simulate(g1.candidates[0].expression, g1.candidates[0].settings, keep_weights=False)
+    with pytest.raises(PoolMismatch, match="preloaded pool inputs"):
+        evaluate(sim_res, {}, pool=pool, view=other_view, cfg=CFG, pool_inputs=pool_inputs)
 
 
 def test_screen_skips_weights_and_preserves_check_report(snap, monkeypatch):

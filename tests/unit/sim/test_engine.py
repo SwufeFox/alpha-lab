@@ -1068,3 +1068,10 @@ def test_position_targets_preserves_readonly_input_and_early_truncation_nans(mak
                 np.testing.assert_array_equal(w[:, 3], 0.0)
 
 
+def test_neutralize_rejects_mismatched_group_codes_shape():
+    from alphalab.sim.engine import _neutralize
+
+    arr = np.ones((4, 3), dtype=np.float64)
+    bad_codes = np.zeros((4, 2), dtype=np.int32)
+    with pytest.raises(ValueError, match="group codes shape"):
+        _neutralize(arr, (bad_codes, 1))

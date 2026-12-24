@@ -1227,15 +1227,14 @@ class TestFundamentalDataCollectorCaching:
             server.shutdown()
             server.server_close()
 
-    def test_publish_fundamental_throughput_and_zero_cache_hit_acquires(self):
-        """20 uncached CIKs across 4 workers with RateLimiter(9.5) acquire once per CIK (~9.5/s) and 0 on cache hits."""
-        import time
+    def test_publish_fundamental_single_acquire_per_miss_and_zero_on_cache_hit(self):
+        """20 uncached CIKs across 4 workers acquire once per CIK (20 total) and 0 times on cache hits."""
         from concurrent.futures import ThreadPoolExecutor
         import requests
         from alphalab.data._utils import RateLimiter
         from alphalab.data.pipeline import DataPublishers, FundamentalDataCollector
 
-        limiter = RateLimiter(max_rate=9.5)
+        limiter = RateLimiter(max_rate=1000.0)
         acquire_count = 0
         acquire_lock = threading.Lock()
         orig_acquire = limiter.acquire
@@ -1299,33 +1298,25 @@ class TestFundamentalDataCollectorCaching:
                 end_date="2024-12-31",
                 cik=cik,
                 security_id=idx,
-                sec_rate_limiter=limiter,
                 concepts=["sales"],
             )
 
         try:
-            with patch.object(requests.Session, "get", return_value=mock_response):
-                # Uncached pass: 20 CIKs across 4 workers -> 20 acquires, ~2.0s (~9.5 CIK/s)
-                start = time.perf_counter()
+            with patch.object(requests.Session, "get", return_value=mock_response) as mock_get:
+                # Uncached pass: 20 CIKs across 4 workers -> exactly 20 acquires (1 per HTTP fetch)
                 with ThreadPoolExecutor(max_workers=4) as executor:
                     results = list(executor.map(run_one, enumerate(ciks, start=1)))
-                elapsed = time.perf_counter() - start
 
                 assert all(r["status"] == "success" for r in results)
                 assert acquire_count == 20
-                rate = len(ciks) / elapsed
-                assert rate >= 7.5, f"Expected near 9.5 CIK/s (single acquire), got {rate:.2f} CIK/s ({elapsed:.3f}s)"
+                assert mock_get.call_count == 20
 
-                # Cached pass: 20 hits -> 0 additional acquires and no rate-limit stall
-                hit_start = time.perf_counter()
+                # Cached pass: 20 hits -> 0 additional acquires and 0 HTTP fetches
                 with ThreadPoolExecutor(max_workers=4) as executor:
                     hit_results = list(executor.map(run_one, enumerate(ciks, start=1)))
-                hit_elapsed = time.perf_counter() - hit_start
 
                 assert all(r["status"] == "success" for r in hit_results)
                 assert acquire_count == 20
-                assert hit_elapsed < 0.5, f"Cache hits stalled: {hit_elapsed:.3f}s"
+                assert mock_get.call_count == 20
         finally:
             collector.close()
-
-

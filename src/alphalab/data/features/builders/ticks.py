@@ -40,29 +40,29 @@ class TicksFeatureBuilder:
                 if not present:
                     return security_id, None
                 df = pl.read_parquet(str(path), columns=["timestamp", *present])
-
-            if len(df) == 0:
-                return security_id, None
-            if df.schema["timestamp"] == pl.String:
-                df = df.with_columns(pl.col("timestamp").str.to_date())
-            df = df.rename({"timestamp": "Date"})
-
-            aligned = calendar.join(df, on="Date", how="left", maintain_order="left")
-            if len(aligned) != len(calendar):
-                df = df.unique("Date", keep="last", maintain_order=True)
-                aligned = calendar.join(df, on="Date", how="left", maintain_order="left")
-
-            series_by_col = {
-                col: aligned.get_column(col).alias(security_id)
-                for col in aligned.columns
-                if col != "Date"
-            }
-            return security_id, series_by_col
         except MemoryError:
             raise
         except Exception as exc:
-            self._logger.debug(f"Failed reading {path}: {exc}")
+            self._logger.warning(f"Failed reading {path}: {exc}")
             return security_id, None
+
+        if len(df) == 0:
+            return security_id, None
+        if df.schema["timestamp"] == pl.String:
+            df = df.with_columns(pl.col("timestamp").str.to_date())
+        df = df.rename({"timestamp": "Date"})
+
+        aligned = calendar.join(df, on="Date", how="left", maintain_order="left")
+        if len(aligned) != len(calendar):
+            df = df.unique("Date", keep="last", maintain_order=True)
+            aligned = calendar.join(df, on="Date", how="left", maintain_order="left")
+
+        series_by_col = {
+            col: aligned.get_column(col).alias(security_id)
+            for col in aligned.columns
+            if col != "Date"
+        }
+        return security_id, series_by_col
 
     def build_direct_batch(
         self,

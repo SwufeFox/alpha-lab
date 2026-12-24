@@ -3629,58 +3629,73 @@ def elementwise_extreme_binary_f64(
 
 
 @njit(parallel=True, cache=True)
+def elementwise_extreme_accum_scalar_f64(
+    a: np.ndarray,
+    scalar: float,
+    out: np.ndarray,
+    largest: bool,
+    scalar_left: bool,
+) -> None:
+    """Parallel elementwise min/max accumulation with a finite scalar preserving tie operand order."""
+    n_cols, n_rows = a.shape
+    for j in prange(n_cols):
+        aj = a[j]
+        oj = out[j]
+        if largest:
+            if scalar_left:
+                for i in range(n_rows):
+                    x = aj[i]
+                    oj[i] = (scalar if scalar > x else x) if x == x else np.nan
+            else:
+                for i in range(n_rows):
+                    x = aj[i]
+                    oj[i] = (x if x > scalar else scalar) if x == x else np.nan
+        else:
+            if scalar_left:
+                for i in range(n_rows):
+                    x = aj[i]
+                    oj[i] = (scalar if scalar < x else x) if x == x else np.nan
+            else:
+                for i in range(n_rows):
+                    x = aj[i]
+                    oj[i] = (x if x < scalar else scalar) if x == x else np.nan
+
+
+@njit(parallel=True, cache=True)
 def elementwise_extreme_scalar_f64(
     a: np.ndarray,
     scalar: float,
     out: np.ndarray,
     largest: bool,
+    scalar_left: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Parallel elementwise min/max of a Float64 array and scalar with Arrow validity packing."""
+    """Parallel elementwise min/max of a Float64 array and finite scalar with Arrow validity packing."""
     n_cols, n_rows = a.shape
     n_bytes = (n_rows + 7) >> 3
     full_bytes = n_rows >> 3
     valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
     null_counts = np.empty(n_cols, dtype=np.int64)
-    scalar_valid = scalar == scalar
 
     for j in prange(n_cols):
         aj = a[j]
         oj = out[j]
         nc = 0
-        if not scalar_valid:
-            for byte_idx in range(n_bytes):
-                valid[j, byte_idx] = np.uint8(0)
-            for i in range(n_rows):
-                oj[i] = 0.0
-            null_counts[j] = n_rows
-            continue
 
-        if largest:
-            for byte_idx in range(full_bytes):
-                i = byte_idx << 3
-                vmask = np.uint8(0)
-                for k in range(8):
-                    x = aj[i + k]
-                    if x == x:
-                        vmask |= np.uint8(1 << k)
-                        oj[i + k] = x if x > scalar else scalar
+        for byte_idx in range(full_bytes):
+            i = byte_idx << 3
+            vmask = np.uint8(0)
+            for k in range(8):
+                x = aj[i + k]
+                if x == x:
+                    vmask |= np.uint8(1 << k)
+                    if largest:
+                        oj[i + k] = (scalar if scalar > x else x) if scalar_left else (x if x > scalar else scalar)
                     else:
-                        nc += 1
-                        oj[i + k] = 0.0
-                valid[j, byte_idx] = vmask
-        else:
-            for byte_idx in range(full_bytes):
-                i = byte_idx << 3
-                vmask = np.uint8(0)
-                for k in range(8):
-                    x = aj[i + k]
-                    if x == x:
-                        vmask |= np.uint8(1 << k)
-                        oj[i + k] = x if x < scalar else scalar
-                    else:
-                        nc += 1
-                        oj[i + k] = 0.0
-                valid[j, byte_idx] = vmask
+                        oj[i + k] = (scalar if scalar < x else x) if scalar_left else (x if x < scalar else scalar)
+                else:
+                    nc += 1
+                    oj[i + k] = 0.0
+            valid[j, byte_idx] = vmask
 
         if full_bytes < n_bytes:
             vmask = np.uint8(0)
@@ -3690,9 +3705,9 @@ def elementwise_extreme_scalar_f64(
                 if x == x:
                     vmask |= np.uint8(1 << k)
                     if largest:
-                        oj[base + k] = x if x > scalar else scalar
+                        oj[base + k] = (scalar if scalar > x else x) if scalar_left else (x if x > scalar else scalar)
                     else:
-                        oj[base + k] = x if x < scalar else scalar
+                        oj[base + k] = (scalar if scalar < x else x) if scalar_left else (x if x < scalar else scalar)
                 else:
                     nc += 1
                     oj[base + k] = 0.0
@@ -3700,5 +3715,3 @@ def elementwise_extreme_scalar_f64(
         null_counts[j] = nc
 
     return valid, null_counts
-
-

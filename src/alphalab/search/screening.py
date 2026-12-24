@@ -331,6 +331,14 @@ def _span(result: SimResult) -> tuple[date, date]:
 # -- one candidate -------------------------------------------------------------------------------------------------
 
 
+def _check_preloaded(view: PoolView, pool_inputs: tuple[Others, Others]) -> None:
+    """Verify preloaded ``(against, submitted)`` inputs match ``view``'s ids and digest."""
+    against, submitted = pool_inputs
+    if (tuple(sorted(against)) != view.against or tuple(sorted(submitted)) != view.submitted
+            or _digest(against, submitted) != view.digest):
+        raise PoolMismatch("preloaded pool inputs do not match this pool view")
+
+
 def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | None = None,
              view: PoolView | None = None, cfg: Mapping[str, Any] | None = None,
              pool_inputs: tuple[Others, Others] | None = None,
@@ -365,6 +373,7 @@ def evaluate(result: SimResult, sub: Mapping[str, SimResult], *, pool: Pool | No
                 raise ValueError("preloaded correlation index requires a pool view")
             corr_index = _corr_index
         elif pool_inputs is not None:
+            _check_preloaded(view, pool_inputs)
             against, submitted = pool_inputs
             corr_index = PoolCorrIndex({**against, **submitted})
         elif view is None:
@@ -550,6 +559,11 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                 pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was screened against other pool data: {e}") from e
+    if view is not None and pool_inputs is not None:
+        try:
+            _check_preloaded(view, pool_inputs)
+        except PoolMismatch as e:
+            raise IncompatibleCheckpoint(f"run {run_id} was given mismatched preloaded pool inputs: {e}") from e
     corr_index: PoolCorrIndex | None = _corr_index
     if view is not None and pool is not None and corr_index is None:
         against_inputs, submitted_inputs = view.inputs(pool) if pool_inputs is None else pool_inputs
@@ -701,6 +715,48 @@ def _reasons(candidate: Candidate, trial: Trial | None, result: ScreenResult | N
     return tuple(out)
 
 
+def _rank_rows(
+    gens: Sequence[Generation],
+    by_key: Mapping[str, Trial],
+    results: Mapping[str, ScreenResult],
+    charged: Mapping[str, int],
+    *,
+    include_keys: set[str] | None = None,
+    step_hypothesis: str | None = None,
+    gen_keys: set[str] | None = None,
+) -> list[Ranked]:
+    """Build and order ``Ranked`` rows for ``gens`` (optionally scoped to ``include_keys`` / ``step_hypothesis``)."""
+    declared: dict[str, list[tuple[Candidate, Generation]]] = {}
+    for g in gens:
+        for c in g.candidates:
+            declared.setdefault(c.trial_key, []).append((c, g))
+
+    rows: list[Ranked] = []
+    for key, decl in declared.items():
+        if include_keys is not None and key not in include_keys:
+            continue
+        t = by_key.get(key)
+        if t is None:
+            c, g = decl[0]
+        else:  # the candidate of the hypothesis charged for the trial
+            if step_hypothesis is not None and t.hypothesis_id != step_hypothesis and key not in (gen_keys or ()):
+                continue
+            mine = [(c, g) for c, g in decl if c.hypothesis_id == t.hypothesis_id]
+            if not mine:
+                raise ValueError(f"trial {t.seq} was charged to hypothesis {t.hypothesis_id}, whose generations do "
+                                 f"not declare it")
+            c, g = mine[0]
+        r = results.get(key)
+        n = charged.get(c.hypothesis_id, 0)
+        stab = _stability(c, g, results)
+        sc = None if r is None else score_of(r.metrics.sharpe, r.metrics.fitness, n, r.max_corr_submitted)
+        rows.append(Ranked(c, r, grid_distance(c, g), stab, n, sc, _reasons(c, t, r, stab, sc)))
+    eligible = sorted((x for x in rows if x.eligible),
+                      key=lambda x: (-x.score, x.distance, x.candidate.variant, x.candidate.hypothesis_id,
+                                     x.candidate.attempt, x.candidate.trial_key))
+    return [replace(x, rank=i) for i, x in enumerate(eligible, 1)] + [x for x in rows if not x.eligible]
+
+
 def rank(generations: Iterable[Generation], trials: Iterable[Trial]) -> list[Ranked]:
     """Every declared trial, the eligible first in rank order, then the others in declaration order (hypothesis,
     attempt, variant). ``trials``: the run's trial records (``RunState.trials()``), what is known at selection time;
@@ -721,40 +777,16 @@ def rank(generations: Iterable[Generation], trials: Iterable[Trial]) -> list[Ran
         raise ValueError("the screens were made against different pool views or check configs")
     by_key = {t.key: t for t in trials}
     charged = Counter(t.hypothesis_id for t in trials)
-    declared: dict[str, list[tuple[Candidate, Generation]]] = {}
-    for g in gens:
-        for c in g.candidates:
-            declared.setdefault(c.trial_key, []).append((c, g))
-
-    rows: list[Ranked] = []
-    for key, decl in declared.items():
-        t = by_key.get(key)
-        if t is None:
-            c, g = decl[0]
-        else:  # the candidate of the hypothesis charged for the trial
-            mine = [(c, g) for c, g in decl if c.hypothesis_id == t.hypothesis_id]
-            if not mine:
-                raise ValueError(f"trial {t.seq} was charged to hypothesis {t.hypothesis_id}, whose generations do "
-                                 f"not declare it")
-            c, g = mine[0]
-        r = results.get(key)
-        n = charged.get(c.hypothesis_id, 0)
-        stab = _stability(c, g, results)
-        sc = None if r is None else score_of(r.metrics.sharpe, r.metrics.fitness, n, r.max_corr_submitted)
-        rows.append(Ranked(c, r, grid_distance(c, g), stab, n, sc, _reasons(c, t, r, stab, sc)))
-    eligible = sorted((x for x in rows if x.eligible),
-                      key=lambda x: (-x.score, x.distance, x.candidate.variant, x.candidate.hypothesis_id,
-                                     x.candidate.attempt, x.candidate.trial_key))
-    return [replace(x, rank=i) for i, x in enumerate(eligible, 1)] + [x for x in rows if not x.eligible]
+    return _rank_rows(gens, by_key, results, charged)
 
 
 def rank_step(state: RunState, hypothesis_id: str, generation: Generation) -> tuple[list[Ranked], list[Ranked]]:
     """Scoped ranking for one search step of ``hypothesis_id`` after screening ``generation``.
 
     Loads only ``hypothesis_id``'s saved generations, the trials for keys declared in them, and (when a candidate in
-    ``generation`` was claimed by another hypothesis) the claiming hypothesis's generations and neighbour trials.
-    Returns ``(mine, eligible)`` matching full-run ``rank`` for ``generation.candidates`` and for
-    ``hypothesis_id``'s eligible candidates."""
+    ``generation`` was claimed by another hypothesis or left unscreened after an earlier hypothesis declared it) the
+    relevant other generations and neighbour trials. Returns ``(mine, eligible)`` matching full-run ``rank`` for
+    ``generation.candidates`` and for ``hypothesis_id``'s eligible candidates."""
     with state._read_session():
         hid_gens = [Generation.from_dict(g["record"]) for g in state.generations(hypothesis_id)]
         if not any(g.hypothesis_id == generation.hypothesis_id and g.attempt == generation.attempt for g in hid_gens):
@@ -767,20 +799,34 @@ def rank_step(state: RunState, hypothesis_id: str, generation: Generation) -> tu
 
         other_hids = sorted({by_key[k].hypothesis_id for k in gen_keys
                              if k in by_key and by_key[k].hypothesis_id != hypothesis_id})
-        other_gens: list[Generation] = []
+        other_gens_by_id: dict[tuple[str, int], Generation] = {}
         extra_keys: set[str] = set()
         for ohid in other_hids:
             shared_for_ohid = {k for k in gen_keys if k in by_key and by_key[k].hypothesis_id == ohid}
             ohid_gens = [Generation.from_dict(g["record"]) for g in state.generations(ohid)]
-            other_gens.extend(ohid_gens)
             for g in ohid_gens:
+                other_gens_by_id[(g.hypothesis_id, g.attempt)] = g
                 if any(c.trial_key in shared_for_ohid for c in g.candidates):
                     extra_keys.update(c.trial_key for c in g.candidates)
+
+        # If any declared key has no trial yet (e.g. stopped on budget/RunClosed), an earlier-sorted hypothesis may
+        # have declared it first and owns decl[0] in full-run rank().
+        unscreened_keys = [k for k in gen_keys if k not in by_key]
+        extra_hids = set(other_hids)
+        if unscreened_keys:
+            for rec in state.generations_declaring_keys(unscreened_keys, before_hypothesis=hypothesis_id):
+                g = Generation.from_dict(rec["record"])
+                key_id = (g.hypothesis_id, g.attempt)
+                if key_id not in other_gens_by_id:
+                    other_gens_by_id[key_id] = g
+                extra_hids.add(g.hypothesis_id)
+                extra_keys.update(c.trial_key for c in g.candidates)
+
         extra_keys -= by_key.keys()
         if extra_keys:
             for t in state.trials_by_keys(extra_keys):
                 by_key[t.key] = t
-        charged = {h: state.trial_count(h) for h in (hypothesis_id, *other_hids)}
+        charged = {h: state.trial_count(h) for h in (hypothesis_id, *sorted(extra_hids))}
 
     for t in by_key.values():
         _inside(date.fromisoformat(t.settings.startDate), date.fromisoformat(t.settings.endDate),
@@ -791,37 +837,9 @@ def rank_step(state: RunState, hypothesis_id: str, generation: Generation) -> tu
     if len({(r.pool_view, r.config_key) for r in results.values()}) > 1:
         raise ValueError("the screens were made against different pool views or check configs")
 
-    gens = sorted([*hid_gens, *other_gens], key=lambda g: (g.hypothesis_id, g.attempt))
-    declared: dict[str, list[tuple[Candidate, Generation]]] = {}
-    for g in gens:
-        for c in g.candidates:
-            declared.setdefault(c.trial_key, []).append((c, g))
-
-    rows: list[Ranked] = []
-    for key, decl in declared.items():
-        if key not in all_keys:
-            continue
-        t = by_key.get(key)
-        if t is None:
-            c, g = decl[0]
-        else:
-            if t.hypothesis_id != hypothesis_id and key not in gen_keys:
-                continue
-            owned = [(c, g) for c, g in decl if c.hypothesis_id == t.hypothesis_id]
-            if not owned:
-                raise ValueError(f"trial {t.seq} was charged to hypothesis {t.hypothesis_id}, whose generations do "
-                                 f"not declare it")
-            c, g = owned[0]
-        r = results.get(key)
-        n = charged[c.hypothesis_id]
-        stab = _stability(c, g, results)
-        sc = None if r is None else score_of(r.metrics.sharpe, r.metrics.fitness, n, r.max_corr_submitted)
-        rows.append(Ranked(c, r, grid_distance(c, g), stab, n, sc, _reasons(c, t, r, stab, sc)))
-
-    eligible_all = sorted((x for x in rows if x.eligible),
-                          key=lambda x: (-x.score, x.distance, x.candidate.variant, x.candidate.hypothesis_id,
-                                         x.candidate.attempt, x.candidate.trial_key))
-    ordered = [replace(x, rank=i) for i, x in enumerate(eligible_all, 1)] + [x for x in rows if not x.eligible]
+    gens = sorted([*hid_gens, *other_gens_by_id.values()], key=lambda g: (g.hypothesis_id, g.attempt))
+    ordered = _rank_rows(gens, by_key, results, charged,
+                         include_keys=all_keys, step_hypothesis=hypothesis_id, gen_keys=gen_keys)
     mine = [r for r in ordered if r.candidate.trial_key in gen_keys]
     eligible = [r for r in ordered if r.eligible and r.candidate.hypothesis_id == hypothesis_id]
     return mine, eligible

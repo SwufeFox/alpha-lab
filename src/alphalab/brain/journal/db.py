@@ -1,6 +1,7 @@
 """Database schema and connection management."""
 import os
 import sqlite3
+import uuid
 from pathlib import Path
 
 from alphalab.utils.private import refuse_inside_git, sqlite_write_paths
@@ -49,7 +50,8 @@ CREATE TABLE IF NOT EXISTS correlations (
 
 CREATE TABLE IF NOT EXISTS journal_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    submitted_pnl_rev INTEGER NOT NULL DEFAULT 0
+    submitted_pnl_rev INTEGER NOT NULL DEFAULT 0,
+    epoch TEXT NOT NULL DEFAULT ''
 );
 INSERT OR IGNORE INTO journal_state (id, submitted_pnl_rev) VALUES (1, 0);
 
@@ -170,15 +172,25 @@ def init_db(db_path: Path | str, *, initialize: bool = True) -> sqlite3.Connecti
     extensions = {
         "alphas": ("submitted_version_id",),
         "versions": ("universe", "start_date", "end_date"),
+        "journal_state": ("epoch",),
     }
     if any(not set(names).issubset(_columns(conn, table)) for table, names in extensions.items()):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             for table, names in extensions.items():
                 present = _columns(conn, table)
-                for name in names:
-                    if name not in present:
-                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
+                for col_name in names:
+                    if col_name not in present:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} TEXT")
+    row = conn.execute("SELECT epoch FROM journal_state WHERE id = 1").fetchone()
+    if row is None or not row[0]:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT OR IGNORE INTO journal_state (id, submitted_pnl_rev) VALUES (1, 0)")
+            conn.execute(
+                "UPDATE journal_state SET epoch = ? WHERE id = 1 AND (epoch IS NULL OR epoch = '')",
+                (uuid.uuid4().hex,),
+            )
     conn.executescript(TRIGGERS_SCHEMA)
     return conn
 

@@ -8,10 +8,20 @@ from collections.abc import Iterable
 from pathlib import Path
 
 
+def _has_marker(directory: Path | str) -> bool:
+    """Whether ``directory`` holds a ``.git`` entry (a dangling link counts). Fails closed: an error other than a
+    missing path (EACCES, say) raises, where ``os.path.lexists`` would answer False and let a write through."""
+    try:
+        os.lstat(os.path.join(directory, ".git"))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _checkout(path: Path, cache: dict[Path, Path | None] | None = None) -> Path | None:
     if cache is None:
         for parent in (path, *path.parents):
-            if os.path.lexists(parent / ".git"):
+            if _has_marker(parent):
                 return parent
         return None
     visited: list[Path] = []
@@ -21,7 +31,7 @@ def _checkout(path: Path, cache: dict[Path, Path | None] | None = None) -> Path 
             found = cache[parent]
             break
         visited.append(parent)
-        if os.path.lexists(parent / ".git"):
+        if _has_marker(parent):
             found = parent
             break
     for node in visited:
@@ -43,6 +53,7 @@ def inside_git_checkout(path: Path | str) -> Path | None:
 def refuse_inside_git(paths: Iterable[Path | str], what: str, hint: str = "") -> None:
     """``ValueError`` when any of ``paths``, resolved with its links followed (a path need not exist yet), lies inside
     a git checkout: ``what`` is private. Writes nothing."""
+    # Invariant: a directory is in safe_parents only after its real path and all ancestors have no .git marker.
     checked_dirs: dict[Path, Path | None] = {}
     resolved_parents: dict[str, Path] = {}
     safe_parents: set[str] = set()
@@ -68,7 +79,7 @@ def refuse_inside_git(paths: Iterable[Path | str], what: str, hint: str = "") ->
                 if not stat.S_ISLNK(mode):
                     if not stat.S_ISDIR(mode):
                         continue
-                    if not os.path.lexists(os.path.join(abs_str, ".git")):
+                    if not _has_marker(abs_str):
                         safe_parents.add(abs_str)
                         abs_p = Path(abs_str)
                         checked_dirs[abs_p] = None

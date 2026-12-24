@@ -84,7 +84,6 @@ class TestFundamentalHandler:
             end_date='2020-12-31',
             cik='0000320193',
             security_id=100,
-            sec_rate_limiter=mock_deps['sec_rate_limiter'],
         )
         assert result['status'] == 'success'
 
