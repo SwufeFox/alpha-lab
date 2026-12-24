@@ -460,19 +460,43 @@ def _recorded(trials: Iterable[Trial]) -> dict[str, ScreenResult]:
     return {t.key: ScreenResult.from_dict(t.result) for t in trials if t.status == "done"}
 
 
-def run_inputs(state: RunState) -> tuple[PoolView | None, str] | None:
-    """The pool view and check-config key the run's screens used; None before its first screen. Raises
-    ``IncompatibleCheckpoint`` when its screens used more than one."""
-    seen = {(r.pool_view, r.config_key) for r in _recorded(state.trials()).values()}
+@dataclass
+class _InputsTracker:
+    """Tracks the highest ``seq`` whose ``(pool_view, config_key)`` was verified in this session."""
+
+    inputs: tuple[PoolView | None, str] | None = None
+    seq: int = 0
+
+
+def _check_run_inputs(state: RunState, tracker: _InputsTracker | None = None) -> tuple[PoolView | None, str] | None:
+    after_seq = 0 if tracker is None else tracker.seq
+    pairs, safe_seq = state.done_screen_inputs(after_seq=after_seq)
+    seen: set[tuple[PoolView | None, str]] = set()
+    if tracker is not None and tracker.inputs is not None:
+        seen.add(tracker.inputs)
+    for pv, ck in pairs:
+        if ck is None:
+            raise KeyError("config_key")
+        seen.add((None if pv is None else PoolView.from_dict(pv), ck))
     if len(seen) > 1:
         raise IncompatibleCheckpoint(f"run {state.config.run_id}'s screens used {len(seen)} different pool views or "
                                      f"check configs")
-    return next(iter(seen), None)
+    fixed = next(iter(seen), None)
+    if tracker is not None:
+        tracker.inputs = fixed
+        tracker.seq = safe_seq
+    return fixed
+
+
+def run_inputs(state: RunState) -> tuple[PoolView | None, str] | None:
+    """The pool view and check-config key the run's screens used; None before its first screen. Raises
+    ``IncompatibleCheckpoint`` when its screens used more than one."""
+    return _check_run_inputs(state)
 
 
 def screen_generation(state: RunState, generation: Generation, snapshot: SearchSnapshot, pool: Pool | None = None, *,
                       cfg: Mapping[str, Any] | None = None, against: Iterable[str] = DEFAULT_AGAINST,
-                      view: PoolView | None = None) -> Screening:
+                      view: PoolView | None = None, _inputs_tracker: _InputsTracker | None = None) -> Screening:
     """Screen ``generation``'s candidates in order as trials of the run ``state`` (charged once each; a recorded
     result is reused). ``snapshot`` must be the run's. The run's first screen takes the pool view (members with a
     status in ``against``, and the submitted ones, with a digest of their data) and the config; later screens reuse
@@ -486,7 +510,7 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
         raise IncompatibleCheckpoint(f"run {run_id} reads snapshot {run_snap.snapshot_id} ({run_snap.key()[:12]}), "
                                      f"not {ref.snapshot_id} ({ref.key()[:12]})")
     cfg = load_config() if cfg is None else cfg
-    fixed = run_inputs(state)
+    fixed = _check_run_inputs(state, _inputs_tracker)
     pool_inputs: tuple[Others, Others] | None = None
     if view is not None:
         if pool is None:
@@ -715,3 +739,82 @@ def rank(generations: Iterable[Generation], trials: Iterable[Trial]) -> list[Ran
                       key=lambda x: (-x.score, x.distance, x.candidate.variant, x.candidate.hypothesis_id,
                                      x.candidate.attempt, x.candidate.trial_key))
     return [replace(x, rank=i) for i, x in enumerate(eligible, 1)] + [x for x in rows if not x.eligible]
+
+
+def rank_step(state: RunState, hypothesis_id: str, generation: Generation) -> tuple[list[Ranked], list[Ranked]]:
+    """Scoped ranking for one search step of ``hypothesis_id`` after screening ``generation``.
+
+    Loads only ``hypothesis_id``'s saved generations, the trials for keys declared in them, and (when a candidate in
+    ``generation`` was claimed by another hypothesis) the claiming hypothesis's generations and neighbour trials.
+    Returns ``(mine, eligible)`` matching full-run ``rank`` for ``generation.candidates`` and for
+    ``hypothesis_id``'s eligible candidates."""
+    with state._read_session():
+        hid_gens = [Generation.from_dict(g["record"]) for g in state.generations(hypothesis_id)]
+        if not any(g.hypothesis_id == generation.hypothesis_id and g.attempt == generation.attempt for g in hid_gens):
+            hid_gens.append(generation)
+        hid_gens.sort(key=lambda g: (g.hypothesis_id, g.attempt))
+
+        all_keys = {c.trial_key for g in hid_gens for c in g.candidates}
+        gen_keys = {c.trial_key for c in generation.candidates}
+        by_key = {t.key: t for t in state.trials_by_keys(all_keys)}
+
+        other_hids = sorted({by_key[k].hypothesis_id for k in gen_keys
+                             if k in by_key and by_key[k].hypothesis_id != hypothesis_id})
+        other_gens: list[Generation] = []
+        extra_keys: set[str] = set()
+        for ohid in other_hids:
+            shared_for_ohid = {k for k in gen_keys if k in by_key and by_key[k].hypothesis_id == ohid}
+            ohid_gens = [Generation.from_dict(g["record"]) for g in state.generations(ohid)]
+            other_gens.extend(ohid_gens)
+            for g in ohid_gens:
+                if any(c.trial_key in shared_for_ohid for c in g.candidates):
+                    extra_keys.update(c.trial_key for c in g.candidates)
+        extra_keys -= by_key.keys()
+        if extra_keys:
+            for t in state.trials_by_keys(extra_keys):
+                by_key[t.key] = t
+        charged = {h: state.trial_count(h) for h in (hypothesis_id, *other_hids)}
+
+    for t in by_key.values():
+        _inside(date.fromisoformat(t.settings.startDate), date.fromisoformat(t.settings.endDate),
+                f"trial {t.seq} ({t.hypothesis_id})")
+    results = _recorded(by_key.values())
+    for key, r in results.items():
+        _inside(r.first_day, r.last_day, f"the screen of trial {key[:12]}")
+    if len({(r.pool_view, r.config_key) for r in results.values()}) > 1:
+        raise ValueError("the screens were made against different pool views or check configs")
+
+    gens = sorted([*hid_gens, *other_gens], key=lambda g: (g.hypothesis_id, g.attempt))
+    declared: dict[str, list[tuple[Candidate, Generation]]] = {}
+    for g in gens:
+        for c in g.candidates:
+            declared.setdefault(c.trial_key, []).append((c, g))
+
+    rows: list[Ranked] = []
+    for key, decl in declared.items():
+        if key not in all_keys:
+            continue
+        t = by_key.get(key)
+        if t is None:
+            c, g = decl[0]
+        else:
+            if t.hypothesis_id != hypothesis_id and key not in gen_keys:
+                continue
+            owned = [(c, g) for c, g in decl if c.hypothesis_id == t.hypothesis_id]
+            if not owned:
+                raise ValueError(f"trial {t.seq} was charged to hypothesis {t.hypothesis_id}, whose generations do "
+                                 f"not declare it")
+            c, g = owned[0]
+        r = results.get(key)
+        n = charged[c.hypothesis_id]
+        stab = _stability(c, g, results)
+        sc = None if r is None else score_of(r.metrics.sharpe, r.metrics.fitness, n, r.max_corr_submitted)
+        rows.append(Ranked(c, r, grid_distance(c, g), stab, n, sc, _reasons(c, t, r, stab, sc)))
+
+    eligible_all = sorted((x for x in rows if x.eligible),
+                          key=lambda x: (-x.score, x.distance, x.candidate.variant, x.candidate.hypothesis_id,
+                                         x.candidate.attempt, x.candidate.trial_key))
+    ordered = [replace(x, rank=i) for i, x in enumerate(eligible_all, 1)] + [x for x in rows if not x.eligible]
+    mine = [r for r in ordered if r.candidate.trial_key in gen_keys]
+    eligible = [r for r in ordered if r.eligible and r.candidate.hypothesis_id == hypothesis_id]
+    return mine, eligible
