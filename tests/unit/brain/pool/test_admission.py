@@ -408,3 +408,110 @@ def test_pool_corr_index_summarize_subset_ids():
     assert sub_res.passed and sub_res.max_corr_id == "P000001" and sub_res.max_corr < 0.7
     full_res = idx.summarize(corrs, 2.0)
     assert not full_res.passed and full_res.max_corr_id == "P000002" and full_res.blocking == ["P000002"]
+
+
+def test_pool_corr_index_exclude_matches_raw_mapping_bit_for_bit(tmp_path, monkeypatch):
+    days = _days(350)
+    a = _rand(60, 350)
+    b = a * 0.8 + 0.2 * _rand(61, 350)
+    c = _rand(62, 350)
+    # P000001 has extra dates not present in P000002; P000003 has duplicate dates (fallback)
+    p1 = pl.DataFrame({"date": _days(370), "pnl": [float(v) for v in _rand(63, 370)]})
+    p2 = pl.DataFrame({"date": days, "pnl": [float(v) for v in b]})
+    p3 = pl.concat([_series(c[:260]), _series(c[:15])])
+    others = {"P000001": (p1, 2.0), "P000002": (p2, 2.0), "P000003": (p3, 2.0)}
+
+    idx = PoolCorrIndex(others)
+    init_calls = [0]
+    orig_init = PoolCorrIndex.__init__
+    monkeypatch.setattr(PoolCorrIndex, "__init__", lambda self, o: init_calls.__setitem__(0, init_calls[0] + 1) or orig_init(self, o))
+
+    for target in ("P000001", "P000002", "P000003"):
+        cand = others[target][0]
+        raw_without = {k: v for k, v in others.items() if k != target}
+        init_calls[0] = 0
+        got = correlation_check(cand, 2.0, idx, exclude=target)
+        assert init_calls[0] == 0  # no rebuild
+        expected = PoolCorrIndex(raw_without).check(cand, 2.0)
+        assert got == expected  # bit-for-bit identical CorrResult
+
+        # Candidate with duplicate dates also excludes target identically
+        dup_cand = pl.concat([_series(a[:260]), _series(a[:10])])
+        init_calls[0] = 0
+        got_dup = correlation_check(dup_cand, 2.0, idx, exclude=target)
+        assert init_calls[0] == 0
+        assert got_dup == PoolCorrIndex(raw_without).check(dup_cand, 2.0)
+
+    # Sole member excluded returns empty CorrResult
+    solo = PoolCorrIndex({"P000001": (_series(a), 2.0)})
+    init_calls[0] = 0
+    res_solo = correlation_check(_series(a), 2.0, solo, exclude="P000001")
+    assert init_calls[0] == 0
+    assert res_solo == CorrResult(passed=True, max_corr=None, max_corr_id=None, blocking=[])
+
+    # admit with prebuilt PoolCorrIndex excludes self without rebuilding
+    pool = Pool(tmp_path)
+    m1 = _add(pool, "a", _rand(70), sharpe=2.0)
+    pool.set_status(m1, "pooled")
+    new = _add(pool, "b", _rand(71), sharpe=2.0)
+    admit_idx = PoolCorrIndex(pool_pnls(pool, {"pooled", "candidate"}))
+    assert new in admit_idx
+    init_calls[0] = 0
+    admit_res = admit(pool, new, others=admit_idx)
+    assert init_calls[0] == 0
+    assert admit_res.passed and admit_res.max_corr_id == m1 and pool.get(new).status == "pooled"
+
+
+def test_pool_corr_index_incremental_add_matches_full_rebuild():
+    days = _days(350, date(2020, 1, 1))
+    a = _rand(80, 350)
+    b = a * 0.75 + 0.25 * _rand(81, 350)
+    c = _rand(82, 350)
+    d_vals = _rand(83, 400)
+
+    # Subset grid with non-finite values
+    sub_idx = [i for i in range(350) if i % 11 != 0]
+    sub_vals: list[float | None] = [float(c[i]) for i in sub_idx]
+    sub_vals[3] = float("nan")
+    sub_vals[7] = float("inf")
+    sub_vals[11] = None
+    sub_df = pl.DataFrame({"date": [days[i] for i in sub_idx], "pnl": sub_vals})
+
+    # Expanded date grid (starts earlier, ends later)
+    exp_days = _days(400, date(2019, 12, 1))
+    exp_df = pl.DataFrame({"date": exp_days, "pnl": [float(v) for v in d_vals]})
+
+    # Short (< MIN_OVERLAP) series
+    short_df = _series(_rand(84, 100), date(2020, 1, 1))
+
+    # Duplicate-date fallback series
+    dup_df = pl.concat([_series(b[:260]), _series(b[:15])])
+
+    members = [
+        ("P000001", _series(a), 2.0),          # first dense member
+        ("P000002", _series(b), 2.1),          # identical date grid
+        ("P000003", sub_df, 1.9),              # subset grid + non-finite values
+        ("P000004", exp_df, 2.2),              # expanded date grid
+        ("P000005", short_df, 1.5),            # < MIN_OVERLAP
+        ("P000006", dup_df, 2.0),              # duplicate-date fallback
+        ("P000007", exp_df, 2.3),              # identical to expanded grid
+    ]
+
+    cand = _series(a * 0.6 + 0.4 * _rand(85, 350))
+    cand_dup = pl.concat([cand.head(260), cand.head(10)])
+
+    inc = PoolCorrIndex({})
+    raw: dict[str, tuple[pl.DataFrame, float]] = {}
+    for pid, pnl, sharpe in members:
+        inc.add(pid, pnl, sharpe)
+        raw[pid] = (pnl, sharpe)
+        rebuilt = PoolCorrIndex(raw)
+        assert inc.corrs(cand) == rebuilt.corrs(cand)
+        assert inc.check(cand, 2.0) == rebuilt.check(cand, 2.0)
+        assert inc.check(cand_dup, 2.0) == rebuilt.check(cand_dup, 2.0)
+
+    # remove() matches full rebuild without that member
+    inc.remove("P000002")
+    del raw["P000002"]
+    assert inc.check(cand, 2.0) == PoolCorrIndex(raw).check(cand, 2.0)
+

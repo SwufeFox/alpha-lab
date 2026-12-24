@@ -1011,11 +1011,15 @@ def test_report_build_loads_submitted_pnls_once_across_survivors(base, screened,
     assert len(freeze(state).entries) >= 2
 
     pnl_calls = []
-    orig_pnl = Pool.pnl
+    init_calls = [0]
+    from alphalab.brain.pool.admission import PoolCorrIndex
+    orig_pnl, orig_init = Pool.pnl, PoolCorrIndex.__init__
     monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+    monkeypatch.setattr(PoolCorrIndex, "__init__", lambda self, o: init_calls.__setitem__(0, init_calls[0] + 1) or orig_init(self, o))
 
     rep = report.build(state, pool)
     assert len(rep["survivors"]) >= 2
+    assert init_calls[0] == 1
     submitted_reads = [pid for pid, _ in pnl_calls if pid in submitted_ids]
     assert len(submitted_reads) == len(submitted_ids)
     assert set(submitted_reads) == submitted_ids

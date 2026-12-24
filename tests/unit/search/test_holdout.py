@@ -626,3 +626,34 @@ def test_admission_is_the_same_for_any_collection_of_statuses(snap, screened, st
                         _pool_rows(pool)))
         assert got[0] == got[1]
         assert [r["admission"] for r in got[0][0]].count("rejected") == (3 if "pooled" in statuses else 0)
+
+
+def test_measure_builds_single_corr_index_and_avoids_reloading_existing_parquets(snap, screened, tmp_path, monkeypatch):
+    from alphalab.brain.pool.admission import PoolCorrIndex
+
+    state = copy_run(snap, screened, tmp_path)
+    freeze(state)
+    pool = Pool(tmp_path / "pool")
+    # Seed existing pool members before holdout measurement
+    existing_ids = set()
+    for i in range(4):
+        alpha = type("A", (), {"expression": f"rank(ts_delta(close, {i + 3}))", "settings": snap.settings()})()
+        existing_ids.add(_foreign(pool, alpha, "pooled" if i < 2 else "submitted", "same", False))
+
+    pnl_calls = []
+    init_calls = [0]
+    orig_pnl, orig_init = Pool.pnl, PoolCorrIndex.__init__
+    monkeypatch.setattr(Pool, "pnl", lambda self, pid, w: pnl_calls.append((pid, w)) or orig_pnl(self, pid, w))
+    monkeypatch.setattr(PoolCorrIndex, "__init__", lambda self, o: init_calls.__setitem__(0, init_calls[0] + 1) or orig_init(self, o))
+    monkeypatch.setattr(SearchSnapshot, "simulate", fake())
+
+    out = measure(state, long_holdout(snap), pool)
+    assert len(out) == 6
+    # Later neutralization twins (identical selection PnL) are still rejected against earlier admitted entries
+    assert [r.admission for r in out].count("pooled") == 3
+    assert [r.admission for r in out].count("rejected") == 3
+    assert init_calls[0] == 1
+    existing_reads = [pid for pid, _ in pnl_calls if pid in existing_ids]
+    assert len(existing_reads) == len(existing_ids)
+    assert set(existing_reads) == existing_ids
+

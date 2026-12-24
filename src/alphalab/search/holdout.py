@@ -61,7 +61,7 @@ from typing import Any
 import polars as pl
 
 from alphalab.brain.checks import CheckReport
-from alphalab.brain.pool.admission import DEFAULT_AGAINST, admit
+from alphalab.brain.pool.admission import DEFAULT_AGAINST, PoolCorrIndex, admit, pool_pnls
 from alphalab.brain.pool.registry import Pool, dedup_key
 from alphalab.search.generation import Candidate, Generation
 from alphalab.search.run_state import IncompatibleCheckpoint, RunState, RunStateError, trial_key
@@ -305,25 +305,34 @@ def _reproduces(got: Metrics, frozen: Metrics) -> bool:
 
 
 def _measure(state: RunState, entry: Shortlisted, snapshot: SearchSnapshot, pool: Pool, against: frozenset[str],
-             holdout_key: str) -> HoldoutResult:
+             holdout_key: str, *, corr_index: PoolCorrIndex | None = None) -> HoldoutResult:
     c, screen = entry.candidate, entry.screen
     sel = snapshot.simulate(c.expression, c.settings, keep_weights=False)
     if not _reproduces(metrics(sel, extended=False), screen.metrics):
         raise ValueError(f"rank {entry.rank} ({c.hypothesis_id}/{c.attempt}/{c.variant}): its selection-window rerun "
                          f"does not reproduce the frozen in-sample metrics; nothing was recorded")
     held, os_pnl = run_holdout(c, snapshot)
+    is_pnl = sel.pnl.select(pl.col("date").cast(pl.Date), pl.col("pnl").cast(pl.Float64))
     evidence = (c.expression, c.settings, f"{c.rationale} Source: {c.attribution}",
                 sorted(referenced_fields(c.expression, set(snapshot.fields))), f"{state.config.run_id}/{c.hypothesis_id}",
-                sel.pnl.select(pl.col("date").cast(pl.Date), pl.col("pnl").cast(pl.Float64)), os_pnl, screen.metrics,
+                is_pnl, os_pnl, screen.metrics,
                 held.metrics or _NO_METRICS, CheckReport(list(screen.lines), screen.checks_passed, screen.status),
                 entry.trial_count)
     pid = pool.add_candidate(*evidence)
     ours = pool.holds(pid, *evidence)  # new, or written by an interrupted attempt of this measure
     if ours and pool.get(pid).status == "candidate":
-        admit(pool, pid, against=set(against))
+        admit(pool, pid, against=set(against), others=corr_index)
     e = pool.get(pid)
+    if corr_index is not None:
+        if e.status in against and pid not in corr_index:
+            corr_index.add(pid, is_pnl, e.is_metrics.sharpe)
+        elif e.status not in against and pid in corr_index:
+            corr_index.remove(pid)
     return HoldoutResult(entry.rank, entry.trial_key, held, pid, e.status, e.max_corr, e.max_corr_id, not ours,
                          holdout_key)
+
+
+_DEFAULT_MEASURE = _measure
 
 
 def check_pool(state: RunState, pool: Pool) -> None:
@@ -385,11 +394,17 @@ def measure(state: RunState, snapshot: SearchSnapshot, pool: Pool, *,
                                      f"), not {key[:12]}")
     check_pool(state, pool)
     out = []
+    corr_index: PoolCorrIndex | None = None
     for entry in frozen.entries:
         r = done.get(entry.trial_key)
         if r is None:
-            r = HoldoutResult.from_dict(state.save_holdout(
-                entry.trial_key, _measure(state, entry, snapshot, pool, against, key).to_dict()))
+            if _measure is _DEFAULT_MEASURE:
+                if corr_index is None:
+                    corr_index = PoolCorrIndex(pool_pnls(pool, against))
+                measured_res = _measure(state, entry, snapshot, pool, against, key, corr_index=corr_index)
+            else:
+                measured_res = _measure(state, entry, snapshot, pool, against, key)
+            r = HoldoutResult.from_dict(state.save_holdout(entry.trial_key, measured_res.to_dict()))
         elif r.rank != entry.rank:
             raise RunStateError(f"run {run_id}: the outcome recorded for trial {entry.trial_key[:12]} has rank "
                                 f"{r.rank}, the shortlist {entry.rank}")

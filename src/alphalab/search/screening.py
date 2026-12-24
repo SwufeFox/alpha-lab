@@ -472,7 +472,9 @@ def run_inputs(state: RunState) -> tuple[PoolView | None, str] | None:
 
 def screen_generation(state: RunState, generation: Generation, snapshot: SearchSnapshot, pool: Pool | None = None, *,
                       cfg: Mapping[str, Any] | None = None, against: Iterable[str] = DEFAULT_AGAINST,
-                      view: PoolView | None = None) -> Screening:
+                      view: PoolView | None = None,
+                      pool_inputs: tuple[Others, Others] | None = None,
+                      _corr_index: PoolCorrIndex | None = None) -> Screening:
     """Screen ``generation``'s candidates in order as trials of the run ``state`` (charged once each; a recorded
     result is reused). ``snapshot`` must be the run's. The run's first screen takes the pool view (members with a
     status in ``against``, and the submitted ones, with a digest of their data) and the config; later screens reuse
@@ -485,9 +487,13 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
     if ref.key() != run_snap.key():
         raise IncompatibleCheckpoint(f"run {run_id} reads snapshot {run_snap.snapshot_id} ({run_snap.key()[:12]}), "
                                      f"not {ref.snapshot_id} ({ref.key()[:12]})")
+    if pool_inputs is not None and (pool is None or view is None):
+        raise ValueError("preloaded pool inputs require both pool and view")
+    if _corr_index is not None and (pool is None or view is None):
+        raise ValueError("preloaded correlation index requires both pool and view")
     cfg = load_config() if cfg is None else cfg
     fixed = run_inputs(state)
-    pool_inputs: tuple[Others, Others] | None = None
+    preloaded = pool_inputs is not None or _corr_index is not None
     if view is not None:
         if pool is None:
             raise ValueError("a pool view needs its pool")
@@ -496,7 +502,7 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                                          f"not {sorted(set(against))}")
         if fixed is not None and fixed[0] != view:
             raise IncompatibleCheckpoint(f"run {run_id} was screened with another pool view than the one given")
-        if fixed is None:
+        if fixed is None and not preloaded:
             try:
                 pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
@@ -514,13 +520,13 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
         if view is not None and view.statuses != tuple(sorted(set(against))):
             raise IncompatibleCheckpoint(f"run {run_id} compares with pool statuses {list(view.statuses)}, not "
                                          f"{sorted(set(against))}")
-        if view is not None:
+        if view is not None and not preloaded:
             try:
                 pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was screened against other pool data: {e}") from e
-    corr_index: PoolCorrIndex | None = None
-    if view is not None and pool is not None:
+    corr_index: PoolCorrIndex | None = _corr_index
+    if view is not None and pool is not None and corr_index is None:
         against_inputs, submitted_inputs = view.inputs(pool) if pool_inputs is None else pool_inputs
         corr_index = PoolCorrIndex({**against_inputs, **submitted_inputs})
     results: dict[str, ScreenResult] = {}
