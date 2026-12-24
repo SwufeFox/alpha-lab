@@ -252,3 +252,93 @@ def test_private_writers_check_links_at_the_file_level(tmp_path, writer, worktre
             writers[writer]()
         assert _tree(root) == before
         assert lake._s3.mock_calls == []
+
+
+def test_refuse_inside_git_deduplicates_parent_checks_and_catches_symlinks(tmp_path, monkeypatch):
+    from alphalab.utils import private
+
+    root = tmp_path / "d1" / "d2" / "d3" / "pool"
+    pnl = root / "pnl"
+    pnl.mkdir(parents=True)
+    files = []
+    for i in range(40):
+        f = pnl / f"P{i + 1:06d}_IS.parquet"
+        f.write_bytes(b"ok")
+        files.append(f)
+
+    resolve_calls = [0]
+    orig_resolve = Path.resolve
+
+    def count_resolve(self, *args, **kwargs):
+        resolve_calls[0] += 1
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", count_resolve)
+    private.refuse_inside_git([root, pnl, *files], "the pool")
+    # Only the first uncached directory should need Path.resolve(); the 40 sibling files skip it.
+    assert resolve_calls[0] <= 2
+
+    # Per-call cache must not persist across calls: adding a symlink or .git afterwards must be caught.
+    repo = _checkout(tmp_path, worktree=False, depth=1)
+    link_file = pnl / "P000099_OS.parquet"
+    _link(link_file, repo / "existing.txt")
+    with pytest.raises(ValueError, match=r"inside the git checkout.*it leads to"):
+        private.refuse_inside_git([root, pnl, *files, link_file], "the pool")
+    link_file.unlink()
+
+    # Broken symlink into a git checkout is still caught after verified-safe siblings.
+    broken_link = pnl / "P000100_OS.parquet"
+    _link(broken_link, repo / "does-not-exist.parquet")
+    with pytest.raises(ValueError, match=r"inside the git checkout.*it leads to"):
+        private.refuse_inside_git([root, pnl, *files, broken_link], "the pool")
+    broken_link.unlink()
+
+    # Directory symlink into a git checkout is caught.
+    link_dir = pnl / "linked_dir"
+    _link(link_dir, repo)
+    with pytest.raises(ValueError, match=r"inside the git checkout.*it leads to"):
+        private.refuse_inside_git([root, pnl, *files, link_dir], "the pool")
+    link_dir.unlink()
+
+    # Non-symlink subdirectory containing a .git marker is caught.
+    nested_repo = pnl / "nested_repo"
+    nested_repo.mkdir()
+    (nested_repo / ".git").write_text("gitdir: ../meta\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="inside the git checkout"):
+        private.refuse_inside_git([root, pnl, *files, nested_repo], "the pool")
+
+
+@settings(max_examples=8, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    worktree=st.booleans(),
+    depth=st.integers(min_value=0, max_value=3),
+    kind=st.sampled_from(["file_link", "broken_file_link", "dir_link", "nested_git_dir"]),
+)
+def test_refuse_inside_git_catches_git_entries_after_safe_siblings(tmp_path, worktree, depth, kind):
+    from alphalab.utils.private import refuse_inside_git
+
+    with tempfile.TemporaryDirectory(dir=tmp_path) as area:
+        base = Path(area)
+        repo_target = _checkout(base, worktree, depth)
+        safe_dir = base / "safe" / "pnl"
+        safe_dir.mkdir(parents=True)
+        siblings = [safe_dir / f"P{i:06d}_IS.parquet" for i in range(1, 6)]
+        for s in siblings:
+            s.write_bytes(b"ok")
+
+        bad = safe_dir / "bad_entry"
+        if kind == "file_link":
+            _link(bad, repo_target / "existing.txt")
+        elif kind == "broken_file_link":
+            _link(bad, repo_target / "missing.parquet")
+        elif kind == "dir_link":
+            _link(bad, repo_target)
+        else:
+            bad.mkdir()
+            if worktree:
+                (bad / ".git").write_text("gitdir: ../synthetic\n", encoding="utf-8")
+            else:
+                (bad / ".git").mkdir()
+
+        with pytest.raises(ValueError, match="inside the git checkout"):
+            refuse_inside_git([safe_dir, *siblings, bad], "the pool")
