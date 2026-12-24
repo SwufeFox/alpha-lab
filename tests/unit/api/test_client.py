@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from alphalab.api import AlphaLabClient
-from alphalab.api.exceptions import DataNotFoundError
+from alphalab.api.exceptions import ConfigurationError, DataNotFoundError
 
 
 @pytest.fixture
@@ -26,6 +26,22 @@ class TestClientBasics:
         """Test client as context manager."""
         with AlphaLabClient(data_path=str(test_data_dir)) as client:
             assert client is not None
+
+    def test_client_stores_max_concurrency(self, test_data_dir: Path) -> None:
+        """Test client stores default and custom max_concurrency."""
+        default_client = AlphaLabClient(data_path=str(test_data_dir))
+        assert default_client._max_concurrency == 10
+
+        custom_client = AlphaLabClient(data_path=str(test_data_dir), max_concurrency=4)
+        assert custom_client._max_concurrency == 4
+
+    @pytest.mark.parametrize("invalid_value", [0, -1, -10, False, True])
+    def test_client_invalid_max_concurrency_raises(
+        self, test_data_dir: Path, invalid_value: int | bool
+    ) -> None:
+        """Test invalid max_concurrency raises ConfigurationError."""
+        with pytest.raises(ConfigurationError, match="max_concurrency"):
+            AlphaLabClient(data_path=str(test_data_dir), max_concurrency=invalid_value)
 
 
 class TestSecurityLookup:

@@ -605,6 +605,213 @@ class TestQueryAPI:
         assert query_res["AAPL"][0] == 150.0 + 1e6
         assert query_res["MSFT"][0] == 300.0 + 2e6
 
+    def test_query_loads_multiple_fields_concurrently(self, query_dir, query_client):
+        """Multi-field query loads fields concurrently (fails if reverted to sequential)."""
+        import threading
+
+        dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        open_df = pl.DataFrame({
+            "Date": dates,
+            "100": [149.0, 150.0, 151.0],
+            "200": [299.0, 300.0, 301.0],
+        })
+        open_df.write_ipc(str(query_dir / "data" / "features" / "open.arrow"))
+
+        barrier = threading.Barrier(3, timeout=5.0)
+        orig_get_field = query_client._get_field
+
+        def barrier_get_field(field, **kwargs):
+            # Will raise BrokenBarrierError if fields are loaded sequentially
+            barrier.wait()
+            return orig_get_field(field, **kwargs)
+
+        query_client._max_concurrency = 4
+        with patch.object(query_client, "_get_field", side_effect=barrier_get_field):
+            result = query_client.query(
+                "close + open + volume",
+                symbols=["AAPL", "MSFT"],
+            )
+
+        assert result.columns == ["Date", "AAPL", "MSFT"]
+        assert result["AAPL"][0] == 150.0 + 149.0 + 1e6
+        assert result["MSFT"][0] == 300.0 + 299.0 + 2e6
+
+    def test_query_caps_workers_at_min_concurrency_and_field_count(
+        self, query_dir, query_client
+    ):
+        """Worker count never exceeds min(max_concurrency, len(fields))."""
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        for extra in ("open", "high", "low"):
+            pl.DataFrame({
+                "Date": dates,
+                "100": [100.0, 101.0, 102.0],
+                "200": [200.0, 201.0, 202.0],
+            }).write_ipc(str(query_dir / "data" / "features" / f"{extra}.arrow"))
+
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        orig_get_field = query_client._get_field
+
+        def tracked_get_field(field, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                time.sleep(0.05)
+                return orig_get_field(field, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+        observed_max_workers: list[int] = []
+        orig_executor = ThreadPoolExecutor
+
+        def spy_executor(*args, **kwargs):
+            observed_max_workers.append(kwargs.get("max_workers", args[0] if args else None))
+            return orig_executor(*args, **kwargs)
+
+        # Case 1: max_concurrency (2) < len(fields) (5) -> max_workers == 2
+        query_client._max_concurrency = 2
+        with (
+            patch("alphalab.api.client.ThreadPoolExecutor", side_effect=spy_executor),
+            patch.object(query_client, "_get_field", side_effect=tracked_get_field),
+        ):
+            query_client.query("close + open + high + low + volume", symbols=["AAPL"])
+
+        assert observed_max_workers == [2]
+        assert max_active == 2
+
+        # Case 2: max_concurrency (10) > len(fields) (2) -> max_workers == 2
+        observed_max_workers.clear()
+        query_client._max_concurrency = 10
+        with patch("alphalab.api.client.ThreadPoolExecutor", side_effect=spy_executor):
+            query_client.query("close + volume", symbols=["AAPL"])
+
+        assert observed_max_workers == [2]
+
+    def test_query_skips_thread_pool_for_single_field_zero_fields_or_serial_cap(
+        self, query_client
+    ):
+        """No ThreadPoolExecutor is created for 0 fields, 1 field, or max_concurrency=1."""
+        with patch(
+            "alphalab.api.client.ThreadPoolExecutor",
+            side_effect=AssertionError("ThreadPoolExecutor should not be created"),
+        ):
+            # Single field
+            query_client._max_concurrency = 10
+            res_single = query_client.query("close + 1", symbols=["AAPL"])
+            assert res_single["AAPL"][0] == 151.0
+
+            # Multi-field with max_concurrency=1
+            query_client._max_concurrency = 1
+            res_serial = query_client.query("close + volume", symbols=["AAPL"])
+            assert res_serial["AAPL"][0] == 150.0 + 1e6
+
+            # Zero fields (constant expression)
+            query_client._max_concurrency = 10
+            with patch("alphalab.dsl.compute", return_value=pl.DataFrame({"x": [3]})) as mock_compute:
+                res_zero = query_client.query("1 + 2", symbols=["AAPL"])
+                assert res_zero["x"][0] == 3
+                mock_compute.assert_called_once_with("1 + 2")
+
+    def test_query_submits_sorted_order_and_matches_sequential_bit_for_bit(
+        self, query_dir, query_client
+    ):
+        """Concurrent query submits sorted fields and matches sequential output bit-for-bit."""
+        dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        for extra, vals in (
+            ("open", ([149.0, 150.0, 151.0], [299.0, 300.0, 301.0])),
+            ("high", ([155.0, 156.0, 157.0], [305.0, 306.0, 307.0])),
+            ("low", ([145.0, 146.0, 147.0], [295.0, 296.0, 297.0])),
+        ):
+            pl.DataFrame({
+                "Date": dates,
+                "100": vals[0],
+                "200": vals[1],
+            }).write_ipc(str(query_dir / "data" / "features" / f"{extra}.arrow"))
+
+        expr = "rank(close / open) + rank(volume) + (high - low)"
+
+        query_client._max_concurrency = 1
+        seq_result = query_client.query(expr, symbols=["AAPL", "MSFT"])
+
+        submitted_fields: list[str] = []
+        from concurrent.futures import ThreadPoolExecutor
+
+        orig_submit = ThreadPoolExecutor.submit
+
+        def spy_submit(self_exec, fn, *args, **kwargs):
+            submitted_fields.append(args[0])
+            return orig_submit(self_exec, fn, *args, **kwargs)
+
+        query_client._max_concurrency = 4
+        with patch.object(ThreadPoolExecutor, "submit", spy_submit):
+            par_result = query_client.query(expr, symbols=["AAPL", "MSFT"])
+
+        assert submitted_fields == ["close", "high", "low", "open", "volume"]
+        assert par_result.equals(seq_result)
+
+    def test_query_parallel_propagates_errors_and_cancels_pending_futures(
+        self, query_dir, query_client
+    ):
+        """Worker failure cancels queued futures and propagates the exact exception type."""
+        import threading
+        from alphalab.api.exceptions import DataNotFoundError, StorageError
+
+        # 1. Missing feature file raises StorageError
+        query_client._max_concurrency = 4
+        with pytest.raises(StorageError, match="data/features/high.arrow"):
+            query_client.query("close + high", symbols=["AAPL"])
+
+        # 2. Corrupt feature file raises StorageError
+        corrupt_path = query_dir / "data" / "features" / "low.arrow"
+        corrupt_path.write_bytes(b"corrupt arrow bytes")
+        with pytest.raises(StorageError, match="data/features/low.arrow"):
+            query_client.query("close + low", symbols=["AAPL"])
+
+        # 3. Missing symbols raises DataNotFoundError
+        with pytest.raises(DataNotFoundError):
+            query_client.query("close + volume", symbols=["ZZZZ"])
+
+        # 4. Queued futures are cancelled when an earlier worker fails
+        started: list[str] = []
+        fail_started = threading.Event()
+        release_slow = threading.Event()
+        orig_get_field = query_client._get_field
+
+        def controlled_get_field(field, **kwargs):
+            started.append(field)
+            if field == "close":
+                # Occupy worker 1 until worker 2 raises
+                fail_started.wait(timeout=5.0)
+                release_slow.wait(timeout=0.2)
+                return orig_get_field(field, **kwargs)
+            if field == "high":
+                fail_started.set()
+                raise StorageError("scan_ipc", "data/features/high.arrow")
+            return orig_get_field(field, **kwargs)
+
+        # Sorted fields: ["close", "high", "low", "open", "volume"] with 2 workers.
+        # "close" and "high" run first; "high" fails immediately, so queued fields
+        # ("low", "open", "volume") must be cancelled before starting.
+        query_client._max_concurrency = 2
+        with patch.object(query_client, "_get_field", side_effect=controlled_get_field):
+            with pytest.raises(StorageError, match="data/features/high.arrow"):
+                query_client.query(
+                    "close + high + low + open + volume",
+                    symbols=["AAPL"],
+                )
+
+        assert "close" in started
+        assert "high" in started
+        assert "volume" not in started
+
 
 class TestStorageBackendIPC:
     def test_read_ipc(self, tmp_path):
