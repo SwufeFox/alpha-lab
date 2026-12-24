@@ -210,6 +210,236 @@ class TestFeaturesAPI:
         with pytest.raises(pl.exceptions.ComputeError):
             client.get("low", symbols=["AAPL"])
 
+    def test_features_sorted_date_skips_sort_and_scans_once(self, client):
+        """Sorted pl.Date table slices via search_sorted without calling LazyFrame.sort."""
+        orig_sort = pl.LazyFrame.sort
+        with (
+            patch.object(
+                pl.LazyFrame, "sort", autospec=True, side_effect=orig_sort
+            ) as sort_spy,
+            patch.object(
+                client._storage, "scan_ipc", wraps=client._storage.scan_ipc
+            ) as scan_spy,
+        ):
+            result = client.get(
+                "close",
+                symbols=["AAPL", "MSFT"],
+                start="2024-01-03",
+                end="2024-01-04",
+            )
+
+        assert sort_spy.call_count == 0
+        assert scan_spy.call_count == 1
+        assert result.columns == ["Date", "AAPL", "MSFT"]
+        assert result["Date"].to_list() == [date(2024, 1, 3), date(2024, 1, 4)]
+        assert result["AAPL"].to_list() == [151.0, 152.0]
+        assert result["MSFT"].to_list() == [301.0, 302.0]
+
+    def test_features_sorted_string_date_skips_sort_and_casts(self, features_dir, client):
+        """Sorted pl.String Date table casts to pl.Date, slices without sort, and scans once."""
+        feat_dir = features_dir / "data" / "features"
+        pl.DataFrame({
+            "Date": ["2024-01-02", "2024-01-03", "2024-01-04"],
+            "100": [150.0, 151.0, 152.0],
+            "200": [300.0, 301.0, 302.0],
+        }).write_ipc(str(feat_dir / "open.arrow"))
+
+        orig_sort = pl.LazyFrame.sort
+        with (
+            patch.object(
+                pl.LazyFrame, "sort", autospec=True, side_effect=orig_sort
+            ) as sort_spy,
+            patch.object(
+                client._storage, "scan_ipc", wraps=client._storage.scan_ipc
+            ) as scan_spy,
+        ):
+            result = client.get(
+                "open",
+                symbols=["AAPL"],
+                start="2024-01-03",
+                end="2024-01-04",
+            )
+
+        assert sort_spy.call_count == 0
+        assert scan_spy.call_count == 1
+        assert result.schema["Date"] == pl.Date
+        assert result.columns == ["Date", "AAPL"]
+        assert result["Date"].to_list() == [date(2024, 1, 3), date(2024, 1, 4)]
+        assert result["AAPL"].to_list() == [151.0, 152.0]
+
+    def test_features_unsorted_date_falls_back_to_filter_and_sort(self, features_dir, client):
+        """Unsorted pl.Date table falls back to filter and sort('Date')."""
+        feat_dir = features_dir / "data" / "features"
+        pl.DataFrame({
+            "Date": [date(2024, 1, 4), date(2024, 1, 2), date(2024, 1, 3)],
+            "100": [152.0, 150.0, 151.0],
+        }).write_ipc(str(feat_dir / "open.arrow"))
+
+        orig_sort = pl.LazyFrame.sort
+        with patch.object(
+            pl.LazyFrame, "sort", autospec=True, side_effect=orig_sort
+        ) as sort_spy:
+            result = client.get(
+                "open",
+                symbols=["AAPL"],
+                start="2024-01-02",
+                end="2024-01-03",
+            )
+
+        assert sort_spy.call_count == 1
+        assert result["Date"].to_list() == [date(2024, 1, 2), date(2024, 1, 3)]
+        assert result["AAPL"].to_list() == [150.0, 151.0]
+
+    def test_features_null_date_rows_fall_back_and_exclude_nulls(self, features_dir, client):
+        """Tables with null Date entries fall back to filter/sort and exclude null rows."""
+        feat_dir = features_dir / "data" / "features"
+        pl.DataFrame({
+            "Date": [None, date(2024, 1, 2), date(2024, 1, 3), None],
+            "100": [999.0, 150.0, 151.0, 888.0],
+        }).write_ipc(str(feat_dir / "open.arrow"))
+
+        orig_sort = pl.LazyFrame.sort
+        with patch.object(
+            pl.LazyFrame, "sort", autospec=True, side_effect=orig_sort
+        ) as sort_spy:
+            result = client.get(
+                "open",
+                symbols=["AAPL"],
+                start="2024-01-02",
+                end="2024-01-04",
+            )
+
+        assert sort_spy.call_count == 1
+        assert result["Date"].to_list() == [date(2024, 1, 2), date(2024, 1, 3)]
+        assert result["AAPL"].to_list() == [150.0, 151.0]
+
+    def test_features_duplicate_dates_preserved_on_sorted_table(self, features_dir, client):
+        """Duplicate dates on a sorted table are preserved via left/right search_sorted bounds."""
+        feat_dir = features_dir / "data" / "features"
+        pl.DataFrame({
+            "Date": [
+                date(2024, 1, 2),
+                date(2024, 1, 3),
+                date(2024, 1, 3),
+                date(2024, 1, 4),
+            ],
+            "100": [150.0, 151.0, 151.5, 152.0],
+        }).write_ipc(str(feat_dir / "open.arrow"))
+
+        orig_sort = pl.LazyFrame.sort
+        with patch.object(
+            pl.LazyFrame, "sort", autospec=True, side_effect=orig_sort
+        ) as sort_spy:
+            result = client.get(
+                "open",
+                symbols=["AAPL"],
+                start="2024-01-03",
+                end="2024-01-03",
+            )
+
+        assert sort_spy.call_count == 0
+        assert result["Date"].to_list() == [date(2024, 1, 3), date(2024, 1, 3)]
+        assert result["AAPL"].to_list() == [151.0, 151.5]
+
+    @pytest.mark.parametrize(
+        "start,end",
+        [
+            ("2024-01-04", "2024-01-02"),  # inverted bounds
+            ("2023-12-01", "2024-01-01"),  # before first row
+            ("2024-01-05", "2024-01-10"),  # after last row
+        ],
+    )
+    def test_features_empty_windows_return_empty_with_schema(self, client, start, end):
+        """Inverted or out-of-range windows return an empty DataFrame with expected schema."""
+        result = client.get("close", symbols=["AAPL", "MSFT"], start=start, end=end)
+        assert len(result) == 0
+        assert result.schema == {"Date": pl.Date, "AAPL": pl.Float64, "MSFT": pl.Float64}
+
+    @pytest.mark.parametrize("date_dtype", [pl.Date, pl.String])
+    def test_features_empty_table_returns_empty_with_schema(self, features_dir, client, date_dtype):
+        """Empty feature tables return an empty DataFrame with pl.Date schema."""
+        feat_dir = features_dir / "data" / "features"
+        pl.DataFrame(
+            schema={"Date": date_dtype, "100": pl.Float64, "200": pl.Float64}
+        ).write_ipc(str(feat_dir / "open.arrow"))
+
+        result = client.get(
+            "open",
+            symbols=["AAPL"],
+            start="2024-01-01",
+            end="2024-01-10",
+        )
+        assert len(result) == 0
+        assert result.schema == {"Date": pl.Date, "AAPL": pl.Float64}
+
+    def test_features_sorted_slice_matches_fallback_property(self, tmp_path):
+        """Property test: sorted slice path matches filter+sort fallback for arbitrary dates and bounds."""
+        from hypothesis import given, settings, strategies as st
+        from alphalab.api.backend import StorageBackend
+        from alphalab.api.client import AlphaLabClient
+        from alphalab.api.types import SecurityInfo
+
+        feat_dir = tmp_path / "data" / "features"
+        feat_dir.mkdir(parents=True)
+
+        with patch.object(AlphaLabClient, "__init__", lambda self, **kw: None):
+            client = AlphaLabClient.__new__(AlphaLabClient)
+        client._storage = StorageBackend(str(tmp_path))
+        mock_sm = Mock()
+        mock_sm.resolve = lambda ident, as_of=None: (
+            SecurityInfo(
+                security_id="100",
+                symbol="AAPL",
+                company="Apple",
+                cik=None,
+                start_date=date(2000, 1, 1),
+                end_date=None,
+            )
+            if ident == "AAPL"
+            else None
+        )
+        client._security_master = mock_sm
+        client._calendar_master = Mock()
+
+        date_st = st.dates(min_value=date(2024, 1, 1), max_value=date(2024, 1, 15))
+
+        @settings(max_examples=40, deadline=None)
+        @given(
+            dates=st.lists(date_st, min_size=0, max_size=20),
+            start=date_st,
+            end=date_st,
+            as_string=st.booleans(),
+        )
+        def check(dates, start, end, as_string):
+            sorted_dates = sorted(dates)
+            vals = [float(i) for i in range(len(sorted_dates))]
+            date_col = (
+                pl.Series("Date", [d.isoformat() for d in sorted_dates], dtype=pl.String)
+                if as_string
+                else pl.Series("Date", sorted_dates, dtype=pl.Date)
+            )
+            df = pl.DataFrame(
+                {"Date": date_col, "100": pl.Series("100", vals, dtype=pl.Float64)}
+            )
+            df.write_ipc(str(feat_dir / "close.arrow"))
+
+            actual = client.get("close", symbols=["AAPL"], start=start, end=end)
+
+            # Reference: filter + sort path
+            ref = df
+            if as_string:
+                ref = ref.with_columns(pl.col("Date").str.to_date())
+            expected = (
+                ref.filter((pl.col("Date") >= start) & (pl.col("Date") <= end))
+                .rename({"100": "AAPL"})
+                .sort("Date")
+            )
+
+            assert actual.schema == expected.schema
+            assert actual.equals(expected)
+
+        check()
+
 
 
 class TestQueryAPI:

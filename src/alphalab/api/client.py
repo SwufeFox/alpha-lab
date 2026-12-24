@@ -134,19 +134,37 @@ class AlphaLabClient:
             lf = lf.select("Date", *sid_cols)
             rename_map = {sid: sid_to_symbol[sid] for sid in sid_cols}
 
-        # Cast date if needed and push down date filter into lazy scan
-        if schema["Date"] == pl.String:
-            lf = lf.with_columns(pl.col("Date").str.to_date())
-        lf = lf.filter(
-            (pl.col("Date") >= start) & (pl.col("Date") <= end)
-        )
-
-        if rename_map is not None:
-            lf = lf.rename(rename_map)
-
-        lf = lf.sort("Date")
-
+        # Inspect Date column first to slice sorted tables without full-width filter/sort
         try:
+            date_expr = (
+                pl.col("Date").str.to_date()
+                if schema["Date"] == pl.String
+                else pl.col("Date")
+            )
+            date_col = lf.select(date_expr).collect().to_series()
+
+            if (
+                date_col.dtype == pl.Date
+                and date_col.null_count() == 0
+                and date_col.is_sorted()
+            ):
+                lo = int(date_col.search_sorted(start, side="left"))
+                hi = int(date_col.search_sorted(end, side="right"))
+                lf = lf.slice(lo, max(0, hi - lo))
+                if schema["Date"] == pl.String:
+                    lf = lf.with_columns(pl.col("Date").str.to_date())
+                if rename_map is not None:
+                    lf = lf.rename(rename_map)
+            else:
+                if schema["Date"] == pl.String:
+                    lf = lf.with_columns(pl.col("Date").str.to_date())
+                lf = lf.filter(
+                    (pl.col("Date") >= start) & (pl.col("Date") <= end)
+                )
+                if rename_map is not None:
+                    lf = lf.rename(rename_map)
+                lf = lf.sort("Date")
+
             return lf.collect()
         except (
             pl.exceptions.ColumnNotFoundError,
