@@ -19,7 +19,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from alphalab.brain.journal.correlation import SubmittedCorrelationIndex
 from alphalab.brain.journal.models import Alpha, Correlation, Version
-from alphalab.brain.journal.repository import AlphaRepository
+from alphalab.brain.journal.repository import AlphaRepository, SubmittedFingerprint
 from alphalab.dashboard.models import (
     AlphaCreate,
     AlphaPatch,
@@ -43,7 +43,7 @@ class SubmittedCorrelationCache:
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._fingerprint: tuple[tuple[str, str, float | None, str | None, int | None], ...] | None = None
+        self._fingerprint: SubmittedFingerprint | None = None
         self._index: SubmittedCorrelationIndex | None = None
         self._gen = 0
 
@@ -82,7 +82,7 @@ def _correlations_for_series(
     )
     check = index.check(pnl, sharpe, dates, exclude_alpha_id=alpha_id)
     by_version = index.version_to_alpha
-    names = {alpha.id: alpha.name for alpha in repo.list_alphas()} if check.details else {}
+    names = repo.get_alpha_names() if check.details else {}
     response = [
         CorrelationResponse(
             id=c.exist_alpha_id, name=names.get(by_version[c.exist_alpha_id], by_version[c.exist_alpha_id]),

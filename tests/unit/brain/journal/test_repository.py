@@ -167,7 +167,7 @@ def test_get_submitted_pnl_returns_lightweight_submitted_records(repo):
 
 
 def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, monkeypatch):
-    """get_submitted_fingerprint avoids parsing pnl_data JSON and changes on mutations."""
+    """get_submitted_fingerprint uses monotonic SQLite revision counter without parsing pnl_data."""
     from types import SimpleNamespace
     import alphalab.brain.journal.repository as repo_module
     from alphalab.brain.journal.models import Alpha, Version
@@ -194,13 +194,9 @@ def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, mo
 
     fp1 = repo.get_submitted_fingerprint()
     assert loads_calls == 0
-    assert len(fp1) == 1
-    assert fp1[0][0] == "a-v1"
-    assert fp1[0][1] == "a"
-    assert fp1[0][2] == 1.2
-    assert isinstance(fp1[0][4], int) and fp1[0][4] > 0
+    assert isinstance(fp1, int) and fp1 > 0
 
-    # Adding another submitted alpha changes the fingerprint
+    # Adding another submitted alpha increments the monotonic revision
     repo.create_alpha(Alpha(id="b", name="B", status="submitted"))
     repo.create_version(Version(
         "b-v1", "b", 1, "-close", sharpe=1.5,
@@ -208,15 +204,15 @@ def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, mo
     ))
     fp2 = repo.get_submitted_fingerprint()
     assert loads_calls == 0
-    assert fp2 != fp1
+    assert fp2 > fp1
 
-    # Deleting a submitted alpha changes the fingerprint
+    # Deleting a submitted alpha increments the monotonic revision
     repo.delete_alpha("b")
     fp3 = repo.get_submitted_fingerprint()
     assert loads_calls == 0
-    assert fp3 == fp1
+    assert fp3 > fp2
 
-    # Updating sharpe or pnl_data length changes the fingerprint
+    # Updating sharpe or pnl_data via direct SQL increments the revision
     repo._conn.execute(
         "UPDATE versions SET sharpe = ?, pnl_data = ? WHERE id = ?",
         (2.5, json.dumps([{"date": "2024-01-02", "ret": 0.01}, {"date": "2024-01-03", "ret": 0.02}]), "a-v1"),
@@ -224,9 +220,9 @@ def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, mo
     repo._conn.commit()
     fp4 = repo.get_submitted_fingerprint()
     assert loads_calls == 0
-    assert fp4 != fp1
+    assert fp4 > fp3
 
-    # Same-second equal-length pnl_data edit still changes the content digest
+    # Same-second equal-length pnl_data edit still increments the revision
     repo._conn.execute(
         "UPDATE versions SET pnl_data = ? WHERE id = ?",
         (json.dumps([{"date": "2024-01-02", "ret": 0.09}, {"date": "2024-01-03", "ret": 0.02}]), "a-v1"),
@@ -234,15 +230,122 @@ def test_get_submitted_fingerprint_skips_json_loads_and_detects_changes(repo, mo
     repo._conn.commit()
     fp5 = repo.get_submitted_fingerprint()
     assert loads_calls == 0
-    assert fp5[0][4] == fp4[0][4]
-    assert fp5 != fp4
+    assert fp5 > fp4
 
-    # Updating alpha metadata (name/tags) does not spuriously invalidate the PnL fingerprint
-    repo.update_metadata("a", {"name": "Renamed A", "tags": ["momentum"]})
+    # Updating alpha metadata (name/category/tags) does not spuriously invalidate the PnL revision
+    repo.update_metadata("a", {"name": "Renamed A", "category": "momentum", "tags": ["momentum"]})
     before_fp6 = loads_calls
     fp6 = repo.get_submitted_fingerprint()
     assert loads_calls == before_fp6
     assert fp6 == fp5
+
+
+def test_submitted_queries_explain_query_plan_uses_pk_and_status_index(repo):
+    """get_submitted_fingerprint does a single-row PK lookup; get_submitted_pnl uses idx_alphas_status."""
+    from alphalab.brain.journal.models import Alpha, Version
+
+    repo.create_alpha(Alpha(id="a", name="A", status="submitted"))
+    repo.create_version(Version(
+        "a-v1", "a", 1, "close", sharpe=1.2,
+        pnl_data=[{"date": "2024-01-02", "ret": 0.01}],
+    ))
+
+    # Capture SQL executed by get_submitted_fingerprint and verify its query plan
+    executed: list[str] = []
+    repo._conn.set_trace_callback(executed.append)
+    try:
+        repo.get_submitted_fingerprint()
+    finally:
+        repo._conn.set_trace_callback(None)
+
+    assert len(executed) == 1
+    fp_sql = executed[0]
+    assert "pnl_data" not in fp_sql.lower()
+    assert "versions" not in fp_sql.lower()
+
+    fp_plan = [
+        row["detail"]
+        for row in repo._conn.execute(f"EXPLAIN QUERY PLAN {fp_sql}").fetchall()
+    ]
+    assert any(
+        "SEARCH journal_state USING INTEGER PRIMARY KEY" in step for step in fp_plan
+    ), f"Unexpected fingerprint query plan: {fp_plan}"
+    assert not any("SCAN" in step or "versions" in step for step in fp_plan), (
+        f"Fingerprint query must not scan tables or touch versions: {fp_plan}"
+    )
+
+    # Verify get_submitted_pnl uses idx_alphas_status rather than scanning versions
+    pnl_executed: list[str] = []
+    repo._conn.set_trace_callback(pnl_executed.append)
+    try:
+        repo.get_submitted_pnl()
+    finally:
+        repo._conn.set_trace_callback(None)
+
+    assert len(pnl_executed) == 1
+    pnl_plan = [
+        row["detail"]
+        for row in repo._conn.execute(f"EXPLAIN QUERY PLAN {pnl_executed[0]}").fetchall()
+    ]
+    assert any("idx_alphas_status" in step for step in pnl_plan), (
+        f"Expected idx_alphas_status in get_submitted_pnl plan: {pnl_plan}"
+    )
+    assert not any("SCAN v" in step or "SCAN versions" in step for step in pnl_plan), (
+        f"get_submitted_pnl should not full-scan versions: {pnl_plan}"
+    )
+
+
+def test_revision_ignores_draft_mutations_and_tracks_submitted_transitions(repo):
+    """Draft edits do not bump submitted revision; submitting or changing submitted_version_id does."""
+    from alphalab.brain.journal.models import Alpha, Version
+
+    rev0 = repo.get_submitted_fingerprint()
+
+    # Creating, versioning, editing metadata, and deleting a draft alpha do not bump revision
+    repo.create_alpha(Alpha(id="draft1", name="Draft 1", status="draft"))
+    repo.create_version(Version(
+        "draft1-v1", "draft1", 1, "close", sharpe=1.0,
+        pnl_data=[{"date": "2024-01-02", "ret": 0.01}],
+    ))
+    repo.update_metadata("draft1", {"name": "Draft 1 Renamed", "tags": ["x"]})
+    repo.delete_alpha("draft1")
+    assert repo.get_submitted_fingerprint() == rev0
+
+    # Submitting a draft alpha bumps revision
+    repo.create_alpha(Alpha(id="a", name="Alpha A", status="draft"))
+    v1 = Version("a-v1", "a", 1, "close", sharpe=1.5, pnl_data=[{"date": "2024-01-02", "ret": 0.01}])
+    repo.create_version(v1)
+    assert repo.get_submitted_fingerprint() == rev0
+
+    with repo.writing():
+        repo.record_submission(v1, [])
+    rev1 = repo.get_submitted_fingerprint()
+    assert rev1 > rev0
+
+    # Appending a new unsubmitted version to an already-submitted alpha with submitted_version_id set
+    # does not bump revision until it is actually submitted
+    v2 = Version("a-v2", "a", 2, "-close", sharpe=1.8, pnl_data=[{"date": "2024-01-02", "ret": -0.01}])
+    repo.create_version(v2)
+    assert repo.get_submitted_fingerprint() == rev1
+
+    # Re-submitting with v2 updates submitted_version_id and bumps revision
+    with repo.writing():
+        repo.record_submission(v2, [])
+    rev2 = repo.get_submitted_fingerprint()
+    assert rev2 > rev1
+
+
+def test_get_alpha_names_returns_lightweight_id_name_map(repo):
+    """get_alpha_names returns {id: name} and reflects metadata renames."""
+    from alphalab.brain.journal.models import Alpha
+
+    repo.create_alpha(Alpha(id="a1", name="First", tags=["t1"]))
+    repo.create_alpha(Alpha(id="a2", name="Second", category="momentum"))
+    assert repo.get_alpha_names() == {"a1": "First", "a2": "Second"}
+
+    repo.update_metadata("a1", {"name": "First Renamed"})
+    assert repo.get_alpha_names() == {"a1": "First Renamed", "a2": "Second"}
+
 
 
 
