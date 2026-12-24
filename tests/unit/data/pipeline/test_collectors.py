@@ -1133,8 +1133,7 @@ class TestFundamentalDataCollectorCaching:
 
     def test_fundamental_collector_shares_single_sec_client(self):
         """FundamentalDataCollector creates one SECClient and passes it to every Fundamental."""
-        from alphalab.data.pipeline import FundamentalDataCollector
-        from alphalab.data.fundamental.client import SECClient
+        from alphalab.data.pipeline.collectors import FundamentalDataCollector, SECClient
 
         mock_rate_limiter = Mock()
         collector = FundamentalDataCollector(
