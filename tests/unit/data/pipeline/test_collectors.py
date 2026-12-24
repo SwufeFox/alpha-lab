@@ -1131,3 +1131,202 @@ class TestFundamentalDataCollectorCaching:
         assert result == mock_fundamental
         MockFundamental.assert_not_called()
 
+    def test_fundamental_collector_shares_single_sec_client(self):
+        """FundamentalDataCollector creates one SECClient and passes it to every Fundamental."""
+        from alphalab.data.pipeline import FundamentalDataCollector
+        from alphalab.data.fundamental.client import SECClient
+
+        mock_rate_limiter = Mock()
+        collector = FundamentalDataCollector(
+            logger=Mock(spec=logging.Logger),
+            sec_rate_limiter=mock_rate_limiter,
+            fundamental_cache_size=8,
+        )
+        try:
+            assert isinstance(collector._sec_client, SECClient)
+            assert collector._sec_client.rate_limiter is mock_rate_limiter
+
+            with patch('alphalab.data.pipeline.collectors.Fundamental') as mock_fundamental:
+                mock_fundamental.side_effect = [Mock(), Mock()]
+                collector._get_or_create_fundamental('0000000001', 'AAA')
+                collector._get_or_create_fundamental('0000000002', 'BBB')
+
+            assert mock_fundamental.call_count == 2
+            for call_args in mock_fundamental.call_args_list:
+                assert call_args.kwargs['client'] is collector._sec_client
+        finally:
+            collector.close()
+
+    def test_fundamental_collector_reuses_keep_alive_connections(self):
+        """100 requests against a local HTTP/1.1 keep-alive server open at most 1 TCP connection per worker."""
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import requests
+        from alphalab.data.pipeline import FundamentalDataCollector
+
+        payload = json.dumps({"cik": 1, "facts": {}}).encode("utf-8")
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        class CountingServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+            def __init__(self, server_address, handler_class):
+                self.connection_count = 0
+                self._conn_lock = threading.Lock()
+                super().__init__(server_address, handler_class)
+
+            def get_request(self):
+                conn, addr = super().get_request()
+                with self._conn_lock:
+                    self.connection_count += 1
+                return conn, addr
+
+        server = CountingServer(("127.0.0.1", 0), KeepAliveHandler)
+        port = server.server_address[1]
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        orig_get = requests.Session.get
+
+        def redirected_get(self, url, *args, **kwargs):
+            local_url = url.replace("https://data.sec.gov", f"http://127.0.0.1:{port}")
+            return orig_get(self, local_url, *args, **kwargs)
+
+        collector = FundamentalDataCollector(
+            logger=Mock(spec=logging.Logger),
+            fundamental_cache_size=0,
+        )
+        try:
+            with patch.object(requests.Session, "get", new=redirected_get):
+                # 100 sequential requests should reuse 1 TCP connection
+                for i in range(100):
+                    collector._get_or_create_fundamental(f"{i:010d}")
+                assert server.connection_count == 1
+
+                # Reset counter and run 100 requests across 4 worker threads
+                server.connection_count = 0
+                collector.close()
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    list(executor.map(lambda i: collector._get_or_create_fundamental(f"{i:010d}"), range(100)))
+                assert 1 <= server.connection_count <= 4
+        finally:
+            collector.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_publish_fundamental_throughput_and_zero_cache_hit_acquires(self):
+        """20 uncached CIKs across 4 workers with RateLimiter(9.5) acquire once per CIK (~9.5/s) and 0 on cache hits."""
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        import requests
+        from alphalab.data._utils import RateLimiter
+        from alphalab.data.pipeline import DataPublishers, FundamentalDataCollector
+
+        limiter = RateLimiter(max_rate=9.5)
+        acquire_count = 0
+        acquire_lock = threading.Lock()
+        orig_acquire = limiter.acquire
+
+        def tracked_acquire():
+            nonlocal acquire_count
+            with acquire_lock:
+                acquire_count += 1
+            return orig_acquire()
+
+        limiter.acquire = tracked_acquire
+
+        collector = FundamentalDataCollector(
+            logger=Mock(spec=logging.Logger),
+            sec_rate_limiter=limiter,
+            fundamental_cache_size=64,
+        )
+        storage_client = Mock()
+        storage_client.base_path = Mock()
+        publisher = DataPublishers(
+            storage_client=storage_client,
+            logger=Mock(),
+            data_collectors=collector,
+            security_master=Mock(),
+        )
+        publisher.upload_fileobj = Mock()
+
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "cik": 1,
+            "facts": {
+                "us-gaap": {
+                    "Revenues": {
+                        "label": "Revenues",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 100.0,
+                                    "start": "2024-01-01",
+                                    "end": "2024-03-31",
+                                    "filed": "2024-04-15",
+                                    "frame": "CY2024Q1",
+                                    "form": "10-Q",
+                                    "accn": "0001",
+                                }
+                            ]
+                        },
+                    }
+                }
+            },
+        }
+
+        ciks = [f"{i:010d}" for i in range(1, 21)]
+
+        def run_one(idx_cik):
+            idx, cik = idx_cik
+            return publisher.publish_fundamental(
+                sym=f"SYM{idx}",
+                start_date="2024-01-01",
+                end_date="2024-12-31",
+                cik=cik,
+                security_id=idx,
+                sec_rate_limiter=limiter,
+                concepts=["sales"],
+            )
+
+        try:
+            with patch.object(requests.Session, "get", return_value=mock_response):
+                # Uncached pass: 20 CIKs across 4 workers -> 20 acquires, ~2.0s (~9.5 CIK/s)
+                start = time.perf_counter()
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    results = list(executor.map(run_one, enumerate(ciks, start=1)))
+                elapsed = time.perf_counter() - start
+
+                assert all(r["status"] == "success" for r in results)
+                assert acquire_count == 20
+                rate = len(ciks) / elapsed
+                assert rate >= 7.5, f"Expected near 9.5 CIK/s (single acquire), got {rate:.2f} CIK/s ({elapsed:.3f}s)"
+
+                # Cached pass: 20 hits -> 0 additional acquires and no rate-limit stall
+                hit_start = time.perf_counter()
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    hit_results = list(executor.map(run_one, enumerate(ciks, start=1)))
+                hit_elapsed = time.perf_counter() - hit_start
+
+                assert all(r["status"] == "success" for r in hit_results)
+                assert acquire_count == 20
+                assert hit_elapsed < 0.5, f"Cache hits stalled: {hit_elapsed:.3f}s"
+        finally:
+            collector.close()
+
+

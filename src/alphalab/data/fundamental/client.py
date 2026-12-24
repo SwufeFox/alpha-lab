@@ -10,6 +10,7 @@ from collections import defaultdict
 import json
 import yaml
 import os
+import threading
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -133,8 +134,18 @@ class SECClient:
         self.header = header or HEADER
         self.rate_limiter = rate_limiter
 
-        # Session with retry and timeout configuration
-        self.session = requests.Session()
+        # Thread-local sessions so each worker thread reuses its own connection pool safely
+        self._local = threading.local()
+        self._sessions: List[requests.Session] = []
+        self._sessions_lock = threading.Lock()
+        self._session_generation = 0
+
+        # Timeouts: (connect_timeout, read_timeout)
+        self.timeout = (10, 30)
+
+    def _create_session(self) -> requests.Session:
+        """Create a configured requests.Session with retry and connection pooling."""
+        session = requests.Session()
 
         retry_strategy = Retry(
             total=3,
@@ -151,11 +162,36 @@ class SECClient:
             pool_block=False
         )
 
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        return session
 
-        # Timeouts: (connect_timeout, read_timeout)
-        self.timeout = (10, 30)
+    @property
+    def session(self) -> requests.Session:
+        """Return the current thread's pooled requests.Session, creating it lazily."""
+        session = getattr(self._local, "session", None)
+        generation = getattr(self._local, "generation", None)
+        if session is None or generation != self._session_generation:
+            session = self._create_session()
+            with self._sessions_lock:
+                current_gen = self._session_generation
+                self._sessions.append(session)
+            self._local.session = session
+            self._local.generation = current_gen
+        return session
+
+    def close(self) -> None:
+        """Close all tracked thread-local HTTP sessions."""
+        with self._sessions_lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+            self._session_generation += 1
+        for session in sessions:
+            session.close()
+        if hasattr(self._local, "session"):
+            del self._local.session
+        if hasattr(self._local, "generation"):
+            del self._local.generation
 
     def fetch_company_facts(self, cik: str) -> dict:
         """
@@ -432,7 +468,8 @@ class Fundamental:
         self,
         cik: str,
         symbol: Optional[str] = None,
-        rate_limiter=None
+        rate_limiter=None,
+        client: Optional[SECClient] = None
     ) -> None:
         self.cik = cik
         self.symbol = symbol
@@ -441,8 +478,8 @@ class Fundamental:
         self.output_dir = Path("data/fundamental")
         self.fields_df = None
 
-        # Create service instances
-        self.client = SECClient(rate_limiter=rate_limiter)
+        # Reuse shared SECClient when provided, otherwise create a fallback client
+        self.client = client if client is not None else SECClient(rate_limiter=rate_limiter)
         self.extractor = FundamentalExtractor()
 
         # Mkdir

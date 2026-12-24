@@ -175,7 +175,7 @@ class DataPublishers:
         end_date: str,
         cik: Optional[str],
         security_id: int,
-        sec_rate_limiter,
+        sec_rate_limiter=None,
         concepts: Optional[List[str]] = None,
         config_path: Optional[Path] = None
     ) -> Dict[str, Optional[str]]:
@@ -189,7 +189,7 @@ class DataPublishers:
         :param end_date: End date (YYYY-MM-DD) for filing date filter
         :param cik: CIK string (needed for SEC EDGAR API calls)
         :param security_id: Security ID (used for storage path)
-        :param sec_rate_limiter: Rate limiter for SEC API
+        :param sec_rate_limiter: Optional rate limiter (unused; rate limiting is enforced by SECClient)
         :param concepts: Optional list of concepts to fetch
         :param config_path: Optional path to sec_mapping.yaml
         :return: Dict with status info
@@ -203,9 +203,6 @@ class DataPublishers:
                     'error': f'No CIK found for {sym} from {start_date} to {end_date}',
                     'cik': None
                 }
-
-            # Rate limit before making SEC API request
-            sec_rate_limiter.acquire()
 
             combined_df = self.data_collectors.collect_fundamental_long(
                 cik=cik,
