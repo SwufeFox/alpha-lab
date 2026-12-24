@@ -17,7 +17,7 @@ import yaml
 import polars as pl
 
 from alphalab.models import DataCollector
-from alphalab.data.fundamental.client import FIELD_CONFIG_PATH, Fundamental
+from alphalab.data.fundamental.client import FIELD_CONFIG_PATH, Fundamental, SECClient
 from alphalab.data.universe.current import fetch_all_stocks
 from alphalab.utils.logger import setup_logger
 
@@ -211,6 +211,7 @@ class FundamentalDataCollector(DataCollector):
             )
         super().__init__(logger=logger)
         self.sec_rate_limiter = sec_rate_limiter
+        self._sec_client = SECClient(rate_limiter=self.sec_rate_limiter)
 
         # Use shared cache or create new one
         if fundamental_cache is not None and fundamental_cache_lock is not None:
@@ -252,7 +253,8 @@ class FundamentalDataCollector(DataCollector):
             return Fundamental(
                 cik=cik,
                 symbol=symbol,
-                rate_limiter=self.sec_rate_limiter
+                rate_limiter=self.sec_rate_limiter,
+                client=self._sec_client
             )
 
         with self._fundamental_cache_lock:
@@ -264,7 +266,8 @@ class FundamentalDataCollector(DataCollector):
         created = Fundamental(
             cik=cik,
             symbol=symbol,
-            rate_limiter=self.sec_rate_limiter
+            rate_limiter=self.sec_rate_limiter,
+            client=self._sec_client
         )
 
         with self._fundamental_cache_lock:
@@ -356,6 +359,10 @@ class FundamentalDataCollector(DataCollector):
                 f"from {start_date} to {end_date}: {e}"
             )
             return pl.DataFrame()
+
+    def close(self) -> None:
+        """Close the shared SEC client and its thread-local HTTP sessions."""
+        self._sec_client.close()
 
 
 
@@ -476,4 +483,8 @@ class DataCollectors:
         sleep_time: float = 0.2
     ) -> Dict[str, pl.DataFrame]:
         return self.ticks_collector.collect_daily_ticks_month_bulk(symbols, year, month, sleep_time)
+
+    def close(self) -> None:
+        """Close underlying collector resources."""
+        self.fundamental_collector.close()
 

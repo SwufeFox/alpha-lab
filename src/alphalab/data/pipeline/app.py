@@ -292,3 +292,5 @@ class UploadApp:
         """Clean up resources."""
         if hasattr(self, 'security_master') and self.security_master:
             self.security_master.close()
+        if hasattr(self, 'data_collectors') and self.data_collectors:
+            self.data_collectors.close()

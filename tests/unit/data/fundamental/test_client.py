@@ -203,6 +203,55 @@ class TestSECClient:
 
         assert client.rate_limiter == mock_rate_limiter
 
+    def test_sec_client_thread_local_sessions_and_close(self):
+        """Each worker thread gets its own pooled Session, and close() closes all tracked sessions."""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from alphalab.data.fundamental.client import SECClient
+
+        client = SECClient()
+        main_session = client.session
+        assert client.session is main_session
+
+        num_workers = 4
+        barrier = threading.Barrier(num_workers)
+
+        def get_worker_session():
+            s1 = client.session
+            s2 = client.session
+            assert s1 is s2
+            barrier.wait(timeout=5)
+            return s1
+
+        with ThreadPoolExecutor(max_workers=num_workers) as executor:
+            worker_sessions = list(executor.map(lambda _: get_worker_session(), range(num_workers)))
+
+        all_sessions = [main_session, *worker_sessions]
+        assert len({id(s) for s in all_sessions}) == num_workers + 1
+        assert len(client._sessions) == num_workers + 1
+
+        closed_ids = []
+        for s in all_sessions:
+            orig_close = s.close
+            def _make_close(sess, orig):
+                def _wrapped():
+                    closed_ids.append(id(sess))
+                    return orig()
+                return _wrapped
+            s.close = _make_close(s, orig_close)
+
+        client.close()
+        assert set(closed_ids) == {id(s) for s in all_sessions}
+        assert client._sessions == []
+
+        # Calling close() again is idempotent and does not raise
+        client.close()
+
+        # Accessing session after close() lazily allocates a new session
+        new_session = client.session
+        assert new_session is not main_session
+        client.close()
+
 
 class TestFundamentalExtractor:
     """Test FundamentalExtractor class"""
@@ -1141,6 +1190,20 @@ class TestFundamental:
         call_kwargs = mock_sec_client_class.call_args[1]
         assert 'rate_limiter' in call_kwargs
         assert call_kwargs['rate_limiter'] == mock_rate_limiter
+
+    @patch('alphalab.data.fundamental.client.SECClient')
+    def test_fundamental_reuses_provided_client(self, mock_sec_client_class):
+        """Fundamental reuses injected SECClient without constructing a new one."""
+        from alphalab.data.fundamental.client import Fundamental
+
+        shared_client = Mock()
+        shared_client.fetch_company_facts.return_value = {'facts': {}}
+
+        fund = Fundamental(cik='320193', client=shared_client)
+
+        mock_sec_client_class.assert_not_called()
+        assert fund.client is shared_client
+        shared_client.fetch_company_facts.assert_called_once_with('320193')
 
 
 class TestSECClientRateLimiter:
