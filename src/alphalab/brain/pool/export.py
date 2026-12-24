@@ -17,7 +17,7 @@ from datetime import date
 import polars as pl
 
 from alphalab.brain.checks import CheckReport, CorrResult, load_config, run_checks
-from alphalab.brain.pool.admission import DEFAULT_AGAINST, admit, correlation_check, pool_pnls
+from alphalab.brain.pool.admission import DEFAULT_AGAINST, PoolCorrIndex, admit, correlation_check, pool_pnls
 from alphalab.brain.pool.registry import Pool, PoolEntry
 from alphalab.sim.engine import simulate
 from alphalab.sim.expr import referenced_fields
@@ -42,18 +42,27 @@ def score(e: PoolEntry, max_corr_submitted: float | None) -> float:
 
 def max_corr_to_submitted(
     pool: Pool, e: PoolEntry,
-    submitted: Mapping[str, tuple[pl.DataFrame, float]] | None = None,
+    submitted: Mapping[str, tuple[pl.DataFrame, float]] | PoolCorrIndex | None = None,
 ) -> float | None:
     """Max IS-PnL correlation of ``e`` with the submitted alphas (None when there are none to compare with)."""
     if submitted is None:
-        others = pool_pnls(pool, {"submitted"}, e.pool_id)
-    elif e.pool_id in submitted:
+        others: Mapping[str, tuple[pl.DataFrame, float]] | PoolCorrIndex = pool_pnls(pool, {"submitted"}, e.pool_id)
+        if not others:
+            return None
+        return correlation_check(pool.pnl(e.pool_id, "IS"), e.is_metrics.sharpe, others).max_corr
+    if isinstance(submitted, PoolCorrIndex):
+        if len(submitted) == 0 or (len(submitted) == 1 and e.pool_id in submitted):
+            return None
+        e_pnl = submitted.raw_pnl(e.pool_id) if e.pool_id in submitted else pool.pnl(e.pool_id, "IS")
+        exclude = e.pool_id if e.pool_id in submitted else None
+        return correlation_check(e_pnl, e.is_metrics.sharpe, submitted, exclude=exclude).max_corr
+    if e.pool_id in submitted:
         others = {pid: val for pid, val in submitted.items() if pid != e.pool_id}
     else:
         others = submitted
     if not others:
         return None
-    e_pnl = submitted[e.pool_id][0] if submitted is not None and e.pool_id in submitted else pool.pnl(e.pool_id, "IS")
+    e_pnl = submitted[e.pool_id][0] if e.pool_id in submitted else pool.pnl(e.pool_id, "IS")
     return correlation_check(e_pnl, e.is_metrics.sharpe, others).max_corr
 
 
@@ -71,7 +80,7 @@ def today_scored(pool: Pool, n: int = 5) -> list[tuple[PoolEntry, float | None]]
         journal = RepairJournal(lake_root)
         totals = {card_id: journal.usage(card_id)[0] for card_id in cards}
         entries = [replace(e, trial_count=max(e.trial_count, totals.get(e.card_id, 0))) for e in entries]
-    submitted = pool_pnls(pool, {"submitted"})
+    submitted = PoolCorrIndex(pool_pnls(pool, {"submitted"}))
     ranked = []
     for e in entries:
         corr = max_corr_to_submitted(pool, e, submitted=submitted)
@@ -134,7 +143,7 @@ def evaluate_and_add(
     os_res = simulate(expr, os_s, store, conv, include_next_session=False, keep_weights=False)
     os_m = metrics(os_res, extended=False)
 
-    others = pool_pnls(pool, against)
+    others = PoolCorrIndex(pool_pnls(pool, against))
     corr = correlation_check(is_res.pnl, is_m.sharpe, others)
     report = run_checks(is_res, is_m, sub, corr, load_config())
 

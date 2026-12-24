@@ -988,6 +988,50 @@ def test_screen_generation_reuses_single_corr_index_across_candidates(snap, tmp_
     assert corrs_count == 3  # one pass per candidate (no duplicate submitted pass)
 
 
+def test_screen_generation_skips_reload_when_preloaded_and_still_checks_mismatches(snap, tmp_path, monkeypatch):
+    from alphalab.brain.pool.admission import PoolCorrIndex
+
+    monkeypatch.setattr(SearchSnapshot, "simulate", _fake_simulate())
+    pool = Pool(tmp_path / "pool")
+    add_member(pool, _series(_pnl(2.0, 31)), status="pooled")
+    add_member(pool, _series(_pnl(2.2, 32)), status="submitted")
+
+    view = PoolView.of(pool)
+    pool_inputs = view.inputs(pool)
+    shared_index = PoolCorrIndex({**pool_inputs[0], **pool_inputs[1]})
+
+    inputs_calls = [0]
+    init_calls = [0]
+    orig_inputs, orig_init = PoolView.inputs, PoolCorrIndex.__init__
+    monkeypatch.setattr(PoolView, "inputs", lambda self, p: inputs_calls.__setitem__(0, inputs_calls[0] + 1) or orig_inputs(self, p))
+    monkeypatch.setattr(PoolCorrIndex, "__init__", lambda self, o: init_calls.__setitem__(0, init_calls[0] + 1) or orig_init(self, o))
+
+    g1 = _snap_gen(snap, limit=2)
+    out1 = screen_generation(_run(snap, tmp_path), g1, snap, pool, cfg=CFG, view=view,
+                             pool_inputs=pool_inputs, _corr_index=shared_index)
+    assert len(out1.results) == 2
+    assert inputs_calls[0] == 0
+    assert init_calls[0] == 0
+
+    # Second generation on same run also skips reload and index build
+    g2 = _snap_gen(snap, limit=4)
+    out2 = screen_generation(_run(snap, tmp_path), g2, snap, pool, cfg=CFG, view=view,
+                             pool_inputs=pool_inputs, _corr_index=shared_index)
+    assert len(out2.results) == 4
+    assert inputs_calls[0] == 0
+    assert init_calls[0] == 0
+
+    # Still raises IncompatibleCheckpoint when config or view mismatches
+    with pytest.raises(IncompatibleCheckpoint, match="config differs"):
+        screen_generation(_run(snap, tmp_path), g2, snap, pool, cfg={**CFG, "fitness_min": 1.1},
+                          view=view, pool_inputs=pool_inputs, _corr_index=shared_index)
+    other_view = PoolView(view.statuses, (), (), "deadbeef")
+    with pytest.raises(IncompatibleCheckpoint, match="another pool view"):
+        screen_generation(_run(snap, tmp_path), g2, snap, pool, cfg=CFG, view=other_view,
+                          pool_inputs=pool_inputs, _corr_index=shared_index)
+
+
+
 def test_screen_skips_weights_and_preserves_check_report(snap, monkeypatch):
     orig_sim = SearchSnapshot.simulate
     seen: list[tuple[bool, list[str]]] = []

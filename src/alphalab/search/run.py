@@ -83,7 +83,7 @@ from pathlib import Path
 from typing import Any
 
 from alphalab.brain.checks import load_config
-from alphalab.brain.pool.admission import DEFAULT_AGAINST
+from alphalab.brain.pool.admission import DEFAULT_AGAINST, PoolCorrIndex
 from alphalab.lake.client import InputChanged
 from alphalab.search.generation import (
     MAX_CANDIDATES,
@@ -97,6 +97,7 @@ from alphalab.search.holdout import frozen_record, ranked, select
 from alphalab.search.providers import ProviderError, ProvidersExhausted
 from alphalab.search.run_state import Hypothesis, IncompatibleCheckpoint, RunConfig, RunState, RunStateError
 from alphalab.search.screening import (
+    Others,
     PoolMismatch,
     PoolView,
     Ranked,
@@ -442,9 +443,16 @@ class _Unanswered(Exception):
 
 class _Search:
     def __init__(self, state: RunState, snapshot: Any, router: Any, plan: SearchPlan, pool: Any,
-                 view: PoolView | None, cfg: Mapping[str, Any], progress: Callable[[str], None]):
+                 view: PoolView | None, cfg: Mapping[str, Any], progress: Callable[[str], None],
+                 pool_inputs: tuple[Others, Others] | None = None):
         self.state, self.snapshot, self.router, self.plan = state, _Simulating(snapshot), router, plan
         self.pool, self.view, self.cfg, self.progress = pool, view, cfg, progress
+        self.pool_inputs = pool_inputs
+        self.corr_index: PoolCorrIndex | None = (
+            PoolCorrIndex({**pool_inputs[0], **pool_inputs[1]})
+            if view is not None and pool is not None and pool_inputs is not None
+            else None
+        )
         self.cards = {hid: _Card(state.config.hypothesis(hid)) for hid in plan.order}
 
     def charged(self, hid: str) -> int:
@@ -457,7 +465,8 @@ class _Search:
         while True:
             try:
                 return screen_generation(self.state, gen, self.snapshot, self.pool, cfg=self.cfg,
-                                         against=self.plan.against, view=self.view)
+                                         against=self.plan.against, view=self.view,
+                                         pool_inputs=self.pool_inputs, _corr_index=self.corr_index)
             except _SimulationFailed as e:  # the candidate's simulation failed: record it, never simulate it again
                 key = _raised(self.state, gen)
                 if key is None:
@@ -602,34 +611,46 @@ class _Search:
                 "empty": not selected, "reason": reason, "hypotheses": hyps}
 
 
-def setup_records(plan: SearchPlan, pool: Any = None, cfg: Mapping[str, Any] | None = None) -> dict[str, dict]:
-    """The records a run is set up with (``RunState.open(..., records=...)`` writes them with its creation): the
-    plan, and the screening inputs, the pool view of ``pool`` (None without one) and the key of ``cfg`` (the
-    consultant-test config, default ``load_config()``)."""
+def _setup_records(
+    plan: SearchPlan, pool: Any = None, cfg: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, dict], PoolView | None, tuple[Others, Others] | None]:
     if plan.pool != (pool is not None):
         raise ValueError(f"the plan screens {'with' if plan.pool else 'without'} the factor pool; "
                          f"{'give' if plan.pool else 'do not give'} one")
     cfg = load_config() if cfg is None else cfg
-    view = None if pool is None else PoolView.of(pool, plan.against)
-    return {PLAN: plan.to_dict(),
-            SCREENING: {"pool_view": None if view is None else view.to_dict(), "config_key": config_key(cfg)}}
+    if pool is None:
+        view, pool_inputs = None, None
+    else:
+        view, pool_inputs = PoolView._load(pool, plan.against)
+    records = {PLAN: plan.to_dict(),
+               SCREENING: {"pool_view": None if view is None else view.to_dict(), "config_key": config_key(cfg)}}
+    return records, view, pool_inputs
 
 
-def _screening_view(state: RunState, saved: Mapping[str, Any], pool: Any, cfg: Mapping[str, Any]) -> PoolView | None:
-    """The pool view the run was set up with, once ``pool`` and ``cfg`` are shown to match its screening inputs
-    (else ``IncompatibleCheckpoint``)."""
+def setup_records(plan: SearchPlan, pool: Any = None, cfg: Mapping[str, Any] | None = None) -> dict[str, dict]:
+    """The records a run is set up with (``RunState.open(..., records=...)`` writes them with its creation): the
+    plan, and the screening inputs, the pool view of ``pool`` (None without one) and the key of ``cfg`` (the
+    consultant-test config, default ``load_config()``)."""
+    return _setup_records(plan, pool, cfg)[0]
+
+
+def _screening_view(
+    state: RunState, saved: Mapping[str, Any], pool: Any, cfg: Mapping[str, Any],
+) -> tuple[PoolView | None, tuple[Others, Others] | None]:
+    """The pool view and its validated inputs the run was set up with, once ``pool`` and ``cfg`` are shown to match
+    its screening inputs (else ``IncompatibleCheckpoint``)."""
     run_id = state.config.run_id
     if saved["config_key"] != config_key(cfg):
         raise IncompatibleCheckpoint(f"the consultant-test config differs from the one run {run_id} was set up with")
     if saved["pool_view"] is None:
-        return None
+        return None, None
     view = PoolView.from_dict(saved["pool_view"])
     try:
-        view.inputs(pool)
+        pool_inputs = view.inputs(pool)
     except PoolMismatch as e:
         raise IncompatibleCheckpoint(f"run {run_id} was set up against other pool data ({e}); resume it with the "
                                      f"pool it was set up with") from e
-    return view
+    return view, pool_inputs
 
 
 def run_search(state: RunState, snapshot: Any, router: Any, plan: SearchPlan, *, pool: Any = None,
@@ -659,12 +680,15 @@ def run_search(state: RunState, snapshot: Any, router: Any, plan: SearchPlan, *,
             return SearchOutcome("finished", "", frozen)
         cfg = load_config() if cfg is None else cfg
         if saved is None:
-            state.save_records(setup_records(plan, pool, cfg))
-        inputs = state.record(SCREENING)
-        if inputs is None:
-            raise RunStateError(f"run {state.config.run_id} has a plan but no screening inputs; start it again")
-        view = _screening_view(state, inputs, pool, cfg)
-        return _Search(state, snapshot, router, plan, pool, view, cfg, progress or (lambda line: None)).run()
+            records, view, pool_inputs = _setup_records(plan, pool, cfg)
+            state.save_records(records)
+        else:
+            inputs = state.record(SCREENING)
+            if inputs is None:
+                raise RunStateError(f"run {state.config.run_id} has a plan but no screening inputs; start it again")
+            view, pool_inputs = _screening_view(state, inputs, pool, cfg)
+        return _Search(state, snapshot, router, plan, pool, view, cfg, progress or (lambda line: None),
+                       pool_inputs=pool_inputs).run()
     except BaseException:  # interrupted or refused: the run is not running any more (a no-op once finished)
         with contextlib.suppress(Exception):
             state.stop()

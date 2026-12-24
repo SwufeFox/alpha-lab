@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from alphalab.brain.pool.admission import pool_pnls
+from alphalab.brain.pool.admission import PoolCorrIndex, pool_pnls
 from alphalab.brain.pool.export import fmt, fmt_pct, format_entry, max_corr_to_submitted
 from alphalab.search.holdout import MIN_SESSIONS, HoldoutResult, Shortlisted, check_pool, ranked, results, shortlist
 from alphalab.search.run import REPORT, _failure
@@ -84,7 +84,7 @@ def _held_out(r: HoldoutResult | None) -> dict | None:
 
 
 def _pool(r: HoldoutResult | None, pool: Any,
-          submitted: Mapping[str, tuple[Any, float]] | None = None) -> tuple[dict | None, str | None]:
+          submitted: Mapping[str, tuple[Any, float]] | PoolCorrIndex | None = None) -> tuple[dict | None, str | None]:
     """The survivor's pool entry (None before it is measured) and its copy-paste block (None without ``pool``, the
     pool the run was measured into: ``build`` checks first that it holds each survivor's alpha under its id)."""
     if r is None:
@@ -109,7 +109,7 @@ def _reason(e: Shortlisted, eligible_variants: int, eligible: int) -> str:
 
 
 def _survivor(state: RunState, e: Shortlisted, r: HoldoutResult | None, pool: Any, eligible_variants: int,
-              eligible: int, submitted: Mapping[str, tuple[Any, float]] | None = None) -> dict:
+              eligible: int, submitted: Mapping[str, tuple[Any, float]] | PoolCorrIndex | None = None) -> dict:
     c, s = e.candidate, e.screen
     h = state.config.hypothesis(c.hypothesis_id)
     entry, block = _pool(r, pool, submitted=submitted)
@@ -153,7 +153,7 @@ def build(state: RunState, pool: Any = None, *, written_at: str | None = None) -
     on_list = {e.candidate.hypothesis_id for e in frozen.entries}
     screened = sum(r.result is not None for r in rows)
 
-    submitted = (pool_pnls(pool, {"submitted"})
+    submitted = (PoolCorrIndex(pool_pnls(pool, {"submitted"}))
                  if pool is not None and any(e.trial_key in measured for e in frozen.entries)
                  else None)
     survivors = [_survivor(state, e, measured.get(e.trial_key), pool, per_hyp[e.candidate.hypothesis_id],
