@@ -16,7 +16,7 @@ import numpy as np
 import polars as pl
 
 from alphalab.dsl.operators import _numba_kernels as kernels
-from alphalab.dsl.operators._elementwise import binary_power
+from alphalab.dsl.operators._elementwise import binary_power, multi_extreme
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
@@ -223,22 +223,7 @@ def extreme(args: tuple[Any, ...], largest: bool) -> pl.DataFrame:
     Null where any operand is null or NaN, so the result does not depend on argument order. Columns and dates follow
     the first DataFrame.
     """
-    template = next(a for a in args if isinstance(a, pl.DataFrame))
-    cols = _get_value_cols(template)
-    reduce = np.maximum if largest else np.minimum
-
-    # Operands as float64 with nulls -> NaN; np.minimum/maximum propagate NaN.
-    acc: Any = None
-    for a in args:
-        if isinstance(a, pl.DataFrame):
-            op = a.select(cols).cast(pl.Float64).to_numpy()
-        else:
-            op = np.float64(a)
-        acc = op if acc is None else reduce(acc, op)
-
-    out = pl.from_numpy(np.ascontiguousarray(acc), schema=cols, orient="row")
-    out = out.select(pl.all().fill_nan(None).cast(pl.Float64)) if cols else out
-    return out.insert_column(0, template[template.columns[0]])
+    return multi_extreme(args, largest=largest)
 
 
 def max(*args: Any, **kwargs: Any) -> Any:

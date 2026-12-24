@@ -10,7 +10,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from alphalab.dsl import Alpha, ColumnMismatchError, DateMismatchError
+from alphalab.dsl import Alpha, ColumnMismatchError, DateMismatchError, compute
 from alphalab.dsl import operators as ops
 
 
@@ -111,6 +111,21 @@ def _ref_if_else(cond: pl.DataFrame, then_, else_) -> pl.DataFrame:
 def _ref_power(x: pl.DataFrame, y: pl.DataFrame) -> pl.DataFrame:
     date_col, *cols = x.columns
     return x.select(pl.col(date_col), *[(pl.col(c).pow(y[c])).alias(c) for c in cols])
+
+
+def _ref_extreme(args: tuple[object, ...], *, largest: bool) -> pl.DataFrame:
+    template = next(a for a in args if isinstance(a, pl.DataFrame))
+    cols = template.columns[1:]
+    if not cols:
+        return template.select(template.columns[0])
+    reduce = np.maximum if largest else np.minimum
+    acc: object = None
+    for a in args:
+        op = a.select(cols).cast(pl.Float64).to_numpy() if isinstance(a, pl.DataFrame) else np.float64(a)
+        acc = op if acc is None else reduce(acc, op)
+    out = pl.from_numpy(np.ascontiguousarray(acc), schema=cols, orient="row")
+    out = out.select(pl.all().fill_nan(None).cast(pl.Float64))
+    return out.insert_column(0, template[template.columns[0]])
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +295,75 @@ class TestBitExactParity:
         _assert_frame_bit_exact(ops.or_(b1[1:], b2[1:]), _ref_logical(operator.or_, [b1[1:], b2[1:]]))
         _assert_frame_bit_exact(ops.not_(b1[1:]), _ref_logical(operator.invert, [b1[1:]]))
 
+    @pytest.mark.parametrize(
+        "op_fn,dsl_name,largest",
+        [
+            (ops.min, "min", False),
+            (ops.max, "max", True),
+        ],
+    )
+    def test_extreme_special_floats_and_dsl(self, special_float_pair, op_fn, dsl_name, largest) -> None:
+        df1, df2 = special_float_pair
+        df1_orig = df1.clone()
+        df2_orig = df2.clone()
+
+        # 2-arg DataFrame parity (ops and DSL)
+        expected = _ref_extreme((df1, df2), largest=largest)
+        _assert_frame_bit_exact(op_fn(df1, df2), expected)
+        _assert_frame_bit_exact(compute(f"{dsl_name}(x, y)", x=df1, y=df2), expected)
+
+        # 3-arg DataFrame parity (ops and DSL)
+        df3 = df1.select(
+            pl.col("Date"),
+            pl.col("B").alias("A"),
+            pl.col("A").alias("B"),
+        )
+        expected3 = _ref_extreme((df1, df2, df3), largest=largest)
+        _assert_frame_bit_exact(op_fn(df1, df2, df3), expected3)
+        _assert_frame_bit_exact(compute(f"{dsl_name}(x, y, z)", x=df1, y=df2, z=df3), expected3)
+
+        # Scalar broadcasting (finite, inf, -inf, -0.0, 0.0, NaN, None, multiple scalars, scalar-first)
+        for scalar in (0.0, -0.0, 1.5, -1.5, float("inf"), float("-inf"), float("nan"), None):
+            _assert_frame_bit_exact(op_fn(df1, scalar), _ref_extreme((df1, scalar), largest=largest))
+            _assert_frame_bit_exact(op_fn(df1, df2, scalar), _ref_extreme((df1, df2, scalar), largest=largest))
+            if scalar is not None and not math.isnan(scalar) and scalar != 0.0:
+                _assert_frame_bit_exact(op_fn(scalar, df1), _ref_extreme((scalar, df1), largest=largest))
+
+        # Multiple scalars folded with DataFrames
+        _assert_frame_bit_exact(
+            op_fn(df1, 1.5, -0.5, 0.25),
+            _ref_extreme((df1, 1.5, -0.5, 0.25), largest=largest),
+        )
+        _assert_frame_bit_exact(
+            compute(f"{dsl_name}(x, 0.5)", x=df1),
+            _ref_extreme((df1, 0.5), largest=largest),
+        )
+        _assert_frame_bit_exact(
+            compute(f"{dsl_name}(x, y, 0.5)", x=df1, y=df2),
+            _ref_extreme((df1, df2, 0.5), largest=largest),
+        )
+
+        # Aliased inputs and immutability
+        _assert_frame_bit_exact(op_fn(df1, df1), _ref_extreme((df1, df1), largest=largest))
+        _assert_frame_bit_exact(op_fn(df1, df2, df1), _ref_extreme((df1, df2, df1), largest=largest))
+        assert df1.equals(df1_orig)
+        assert df2.equals(df2_orig)
+
+    def test_extreme_mixed_numeric_dtypes_and_builtins(self) -> None:
+        dates = _make_dates(5)
+        df_i = pl.DataFrame({"Date": dates, "A": [1, -2, None, 4, 0], "B": [5, 0, -3, None, 2]})
+        df_f = pl.DataFrame({"Date": dates, "A": [1.5, -3.0, 2.0, float("nan"), -0.0], "B": [None, 1.0, -3.0, 2.5, 1.5]})
+        _assert_frame_bit_exact(ops.min(df_i, df_f), _ref_extreme((df_i, df_f), largest=False))
+        _assert_frame_bit_exact(ops.max(df_i, df_f), _ref_extreme((df_i, df_f), largest=True))
+        _assert_frame_bit_exact(ops.min(df_i, 0), _ref_extreme((df_i, 0), largest=False))
+        _assert_frame_bit_exact(ops.max(df_i, 0), _ref_extreme((df_i, 0), largest=True))
+
+        # Built-in Python fallbacks remain unchanged
+        assert ops.min(3, 1, 2) == 1
+        assert ops.max(3, 1, 2) == 3
+        assert ops.min(["aa", "b"], key=len) == "b"
+        assert ops.max(["aa", "b"], key=len) == "aa"
+
 
 # ---------------------------------------------------------------------------
 # Explicit regression tests required by acceptance criteria
@@ -373,6 +457,8 @@ class TestRegressionSemantics:
         _assert_frame_bit_exact(ops.lt(x, y_reordered), _ref_compare(x, y_reordered, operator.lt, as_float=False))
         _assert_frame_bit_exact(ops.if_else(x, x, y_reordered), _ref_if_else(x, x, y_reordered))
         _assert_frame_bit_exact(ops.power(x, y_reordered), _ref_power(x, y_reordered))
+        _assert_frame_bit_exact(ops.min(x, y_reordered), _ref_extreme((x, y_reordered), largest=False))
+        _assert_frame_bit_exact(ops.max(x, y_reordered), _ref_extreme((x, y_reordered), largest=True))
 
         # Alpha still enforces strict column order via ColumnMismatchError
         with pytest.raises(ColumnMismatchError):
@@ -399,6 +485,10 @@ class TestRegressionSemantics:
             ops.lt(date_only, date_only),
             ops.if_else(date_only, date_only, date_only),
             ops.power(date_only, date_only),
+            ops.min(date_only, date_only),
+            ops.max(date_only, date_only),
+            ops.min(date_only, 0.0),
+            ops.max(date_only, float("nan")),
             (Alpha(date_only) & Alpha(date_only)).data,
             (Alpha(date_only) < Alpha(date_only)).data,
             (Alpha(date_only) ** Alpha(date_only)).data,
@@ -414,6 +504,10 @@ class TestRegressionSemantics:
         assert ops.lt(empty_f, empty_f).schema == {"Date": pl.Date, "A": pl.Boolean, "B": pl.Boolean}
         assert ops.if_else(empty_f, empty_f, empty_f).schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
         assert ops.power(empty_f, empty_f).schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
+        assert ops.min(empty_f, empty_f).schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
+        assert ops.max(empty_f, empty_f).schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
+        assert ops.min(empty_f, 1.0).schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
+        assert ops.max(empty_f, float("nan")).schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
         assert (Alpha(empty_f) & Alpha(empty_f)).data.schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
         assert (Alpha(empty_f) < Alpha(empty_f)).data.schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
         assert (Alpha(empty_f) ** Alpha(empty_f)).data.schema == {"Date": pl.Date, "A": pl.Float64, "B": pl.Float64}
@@ -436,6 +530,10 @@ class TestRegressionSemantics:
         _assert_frame_bit_exact((Alpha(df1) < Alpha(df2)).data, _ref_compare(df1, df2, operator.lt, as_float=True))
         _assert_frame_bit_exact(ops.if_else(df1, df1, df2), _ref_if_else(df1, df1, df2))
         _assert_frame_bit_exact(ops.power(df1, df2), _ref_power(df1, df2))
+        _assert_frame_bit_exact(ops.min(df1, df2), _ref_extreme((df1, df2), largest=False))
+        _assert_frame_bit_exact(ops.max(df1, df2), _ref_extreme((df1, df2), largest=True))
+        _assert_frame_bit_exact(ops.min(df1, 0.0), _ref_extreme((df1, 0.0), largest=False))
+        _assert_frame_bit_exact(ops.max(df1, 0.0), _ref_extreme((df1, 0.0), largest=True))
         assert df1.equals(df1_orig)
 
     def test_mismatched_heights_raise_instead_of_oob_read(self) -> None:
@@ -455,6 +553,10 @@ class TestRegressionSemantics:
             lambda: ops.if_else(df5, df2, 0.0),
             lambda: ops.if_else(df5, 1.0, df2),
             lambda: ops.power(df5, df2),
+            lambda: ops.min(df5, df2),
+            lambda: ops.max(df5, df2),
+            lambda: ops.min(df5, df5, df2),
+            lambda: ops.max(df5, 0.0, df2),
         ):
             with pytest.raises(ValueError, match="same number of rows"):
                 call()
@@ -519,4 +621,10 @@ def test_elementwise_kernels_property_matches_polars(n_rows: int, n_cols: int, s
     _assert_frame_bit_exact(ops.lt(a, b), _ref_compare(a, b, operator.lt, as_float=False))
     _assert_frame_bit_exact(ops.if_else(a, b, c), _ref_if_else(a, b, c))
     _assert_frame_bit_exact(ops.power(a, b), _ref_power(a, b))
+    _assert_frame_bit_exact(ops.min(a, b), _ref_extreme((a, b), largest=False))
+    _assert_frame_bit_exact(ops.max(a, b), _ref_extreme((a, b), largest=True))
+    _assert_frame_bit_exact(ops.min(a, b, c), _ref_extreme((a, b, c), largest=False))
+    _assert_frame_bit_exact(ops.max(a, b, c), _ref_extreme((a, b, c), largest=True))
+    _assert_frame_bit_exact(ops.min(a, 0.25), _ref_extreme((a, 0.25), largest=False))
+    _assert_frame_bit_exact(ops.max(a, 0.25), _ref_extreme((a, 0.25), largest=True))
 

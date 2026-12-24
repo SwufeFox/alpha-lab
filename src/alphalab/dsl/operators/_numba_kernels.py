@@ -3527,3 +3527,178 @@ def elementwise_power_f64_with_nulls(
 
     return valid, null_counts
 
+
+@njit(parallel=True, cache=True)
+def elementwise_extreme_accum_f64(
+    a: np.ndarray,
+    b: np.ndarray,
+    out: np.ndarray,
+    largest: bool,
+) -> None:
+    """Parallel elementwise min/max accumulation propagating NaN into ``out``."""
+    n_cols, n_rows = a.shape
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        oj = out[j]
+        if largest:
+            for i in range(n_rows):
+                x = aj[i]
+                y = bj[i]
+                if x == x and y == y:
+                    oj[i] = x if x > y else y
+                else:
+                    oj[i] = np.nan
+        else:
+            for i in range(n_rows):
+                x = aj[i]
+                y = bj[i]
+                if x == x and y == y:
+                    oj[i] = x if x < y else y
+                else:
+                    oj[i] = np.nan
+
+
+@njit(parallel=True, cache=True)
+def elementwise_extreme_binary_f64(
+    a: np.ndarray,
+    b: np.ndarray,
+    out: np.ndarray,
+    largest: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel elementwise min/max of two Float64 arrays with Arrow validity packing."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+
+    for j in prange(n_cols):
+        aj = a[j]
+        bj = b[j]
+        oj = out[j]
+        nc = 0
+        if largest:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = x if x > y else y
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        else:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    y = bj[i + k]
+                    if x == x and y == y:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = x if x < y else y
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+
+        if full_bytes < n_bytes:
+            vmask = np.uint8(0)
+            base = full_bytes << 3
+            for k in range(n_rows - base):
+                x = aj[base + k]
+                y = bj[base + k]
+                if x == x and y == y:
+                    vmask |= np.uint8(1 << k)
+                    if largest:
+                        oj[base + k] = x if x > y else y
+                    else:
+                        oj[base + k] = x if x < y else y
+                else:
+                    nc += 1
+                    oj[base + k] = 0.0
+            valid[j, full_bytes] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
+
+@njit(parallel=True, cache=True)
+def elementwise_extreme_scalar_f64(
+    a: np.ndarray,
+    scalar: float,
+    out: np.ndarray,
+    largest: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parallel elementwise min/max of a Float64 array and scalar with Arrow validity packing."""
+    n_cols, n_rows = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+    scalar_valid = scalar == scalar
+
+    for j in prange(n_cols):
+        aj = a[j]
+        oj = out[j]
+        nc = 0
+        if not scalar_valid:
+            for byte_idx in range(n_bytes):
+                valid[j, byte_idx] = np.uint8(0)
+            for i in range(n_rows):
+                oj[i] = 0.0
+            null_counts[j] = n_rows
+            continue
+
+        if largest:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    if x == x:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = x if x > scalar else scalar
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+        else:
+            for byte_idx in range(full_bytes):
+                i = byte_idx << 3
+                vmask = np.uint8(0)
+                for k in range(8):
+                    x = aj[i + k]
+                    if x == x:
+                        vmask |= np.uint8(1 << k)
+                        oj[i + k] = x if x < scalar else scalar
+                    else:
+                        nc += 1
+                        oj[i + k] = 0.0
+                valid[j, byte_idx] = vmask
+
+        if full_bytes < n_bytes:
+            vmask = np.uint8(0)
+            base = full_bytes << 3
+            for k in range(n_rows - base):
+                x = aj[base + k]
+                if x == x:
+                    vmask |= np.uint8(1 << k)
+                    if largest:
+                        oj[base + k] = x if x > scalar else scalar
+                    else:
+                        oj[base + k] = x if x < scalar else scalar
+                else:
+                    nc += 1
+                    oj[base + k] = 0.0
+            valid[j, full_bytes] = vmask
+        null_counts[j] = nc
+
+    return valid, null_counts
+
+
