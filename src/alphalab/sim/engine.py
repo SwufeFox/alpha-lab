@@ -386,44 +386,192 @@ def _group_codes(
     return store.derived(("group_codes", group, delay, lo, hi), encode)
 
 
-def _neutralize(a: np.ndarray, groups: tuple[np.ndarray, int] | None) -> np.ndarray:
-    """Subtract the mean of the non-null values of each row, or of each (row, group) when ``groups`` is given."""
-    ok = ~np.isnan(a)
-    if groups is None:
-        cnt = ok.sum(axis=1)
-        mean = np.divide(np.where(ok, a, 0.0).sum(axis=1), cnt, out=np.full(len(a), np.nan), where=cnt > 0)
-        return a - mean[:, None]
-    codes, n_groups = groups
-    ok &= codes >= 0
-    vals = a[ok]
-    key = np.repeat(np.arange(len(a), dtype=np.intp) * n_groups, ok.sum(axis=1)) + codes[ok]  # (row, group) cell id
-    size = len(a) * n_groups
-    mean = np.bincount(key, weights=vals, minlength=size) / np.maximum(np.bincount(key, minlength=size), 1)
-    out = np.full_like(a, np.nan)
-    out[ok] = vals - mean[key]
+@njit(parallel=True, cache=True, nogil=True)
+def _neutralize_market_kernel(a: np.ndarray) -> np.ndarray:  # pragma: no cover
+    n_rows, n_cols = a.shape
+    out = np.empty((n_rows, n_cols), dtype=np.float64)
+    for i in prange(n_rows):
+        total = 0.0
+        cnt = 0
+        for j in range(n_cols):
+            val = a[i, j]
+            if not np.isnan(val):
+                total += val
+                cnt += 1
+        if cnt == 0:
+            for j in range(n_cols):
+                out[i, j] = np.nan
+        else:
+            mean = total / cnt
+            for j in range(n_cols):
+                out[i, j] = a[i, j] - mean
     return out
 
 
-def _scale(a: np.ndarray, booksize: float) -> np.ndarray:
-    gross = np.nansum(np.abs(a), axis=1)
-    return a * np.divide(booksize, gross, out=np.zeros_like(gross), where=gross > 0)[:, None]
+@njit(parallel=True, cache=True, nogil=True)
+def _neutralize_group_kernel(a: np.ndarray, codes: np.ndarray, n_groups: int) -> np.ndarray:  # pragma: no cover
+    n_rows, n_cols = a.shape
+    out = np.empty((n_rows, n_cols), dtype=np.float64)
+    chunk_size = 64
+    n_chunks = (n_rows + chunk_size - 1) // chunk_size
+    for chunk in prange(n_chunks):
+        start = chunk * chunk_size
+        end = start + chunk_size
+        if end > n_rows:
+            end = n_rows
+        g_sum = np.zeros(n_groups, dtype=np.float64)
+        g_cnt = np.zeros(n_groups, dtype=np.int64)
+        for i in range(start, end):
+            for j in range(n_cols):
+                g = codes[i, j]
+                if 0 <= g < n_groups:
+                    val = a[i, j]
+                    if not np.isnan(val):
+                        g_sum[g] += val
+                        g_cnt[g] += 1
+            for g in range(n_groups):
+                c = g_cnt[g]
+                if c > 0:
+                    g_sum[g] /= c
+            for j in range(n_cols):
+                g = codes[i, j]
+                if 0 <= g < n_groups:
+                    val = a[i, j]
+                    if not np.isnan(val):
+                        out[i, j] = val - g_sum[g]
+                    else:
+                        out[i, j] = np.nan
+                else:
+                    out[i, j] = np.nan
+            if n_groups <= n_cols:
+                for g in range(n_groups):
+                    g_sum[g] = 0.0
+                    g_cnt[g] = 0
+            else:
+                for j in range(n_cols):
+                    g = codes[i, j]
+                    if 0 <= g < n_groups:
+                        g_sum[g] = 0.0
+                        g_cnt[g] = 0
+    return out
+
+
+def _neutralize(a: np.ndarray, groups: tuple[np.ndarray, int] | None) -> np.ndarray:
+    """Subtract the mean of the non-null values of each row, or of each (row, group) when ``groups`` is given."""
+    arr = np.ascontiguousarray(a, dtype=np.float64)
+    if arr.shape[0] == 0 or arr.shape[1] == 0:
+        return np.empty_like(arr)
+    if groups is None:
+        return _neutralize_market_kernel(arr)
+    codes, n_groups = groups
+    if n_groups <= 0:
+        return np.full(arr.shape, np.nan, dtype=np.float64)
+    codes_c = np.ascontiguousarray(codes, dtype=np.int32)
+    return _neutralize_group_kernel(arr, codes_c, int(n_groups))
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _scale_kernel(a: np.ndarray, booksize: float, zero_nan: bool) -> np.ndarray:  # pragma: no cover
+    n_rows, n_cols = a.shape
+    out = np.empty((n_rows, n_cols), dtype=np.float64)
+    for i in prange(n_rows):
+        gross = 0.0
+        for j in range(n_cols):
+            val = a[i, j]
+            if not np.isnan(val):
+                gross += abs(val)
+        if gross > 0.0:
+            factor = booksize / gross
+            if zero_nan:
+                for j in range(n_cols):
+                    val = a[i, j]
+                    out[i, j] = 0.0 if np.isnan(val) else val * factor
+            else:
+                for j in range(n_cols):
+                    out[i, j] = a[i, j] * factor
+        elif zero_nan:
+            for j in range(n_cols):
+                out[i, j] = 0.0
+        else:
+            for j in range(n_cols):
+                val = a[i, j]
+                out[i, j] = np.nan if np.isnan(val) else 0.0
+    return out
+
+
+def _scale(a: np.ndarray, booksize: float, *, zero_nan: bool = False) -> np.ndarray:
+    arr = np.ascontiguousarray(a, dtype=np.float64)
+    if arr.shape[0] == 0 or arr.shape[1] == 0:
+        return np.empty_like(arr)
+    return _scale_kernel(arr, float(booksize), bool(zero_nan))
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _truncate_kernel(
+    w: np.ndarray, cap: float, booksize: float, clip_once: bool, max_iter: int, cap_tol: float,
+) -> None:  # pragma: no cover
+    n_rows, n_cols = w.shape
+    neg_cap = -cap
+    if clip_once:
+        for i in prange(n_rows):
+            for j in range(n_cols):
+                v = w[i, j]
+                if v > cap:
+                    w[i, j] = cap
+                elif v < neg_cap:
+                    w[i, j] = neg_cap
+        return
+
+    limit = cap + cap_tol
+    for i in prange(n_rows):
+        row_max = 0.0
+        for j in range(n_cols):
+            av = abs(w[i, j])
+            if av > row_max:
+                row_max = av
+        if row_max <= limit:
+            continue
+
+        converged = False
+        for _ in range(max_iter):
+            gross = 0.0
+            for j in range(n_cols):
+                v = w[i, j]
+                if v > cap:
+                    v = cap
+                    w[i, j] = cap
+                elif v < neg_cap:
+                    v = neg_cap
+                    w[i, j] = neg_cap
+                gross += abs(v)
+            scale = booksize / gross
+            row_max = 0.0
+            for j in range(n_cols):
+                v = w[i, j] * scale
+                w[i, j] = v
+                av = abs(v)
+                if av > row_max:
+                    row_max = av
+            if row_max <= limit:
+                converged = True
+                break
+
+        if not converged:
+            for j in range(n_cols):
+                v = w[i, j]
+                if v > cap:
+                    w[i, j] = cap
+                elif v < neg_cap:
+                    w[i, j] = neg_cap
 
 
 def _truncate(w: np.ndarray, cap: float, booksize: float, mode: str) -> np.ndarray:
     """Cap |w| in place (``w`` has no NaN); see module docstring step 9."""
-    if cap <= 0:
+    if cap <= 0 or w.shape[0] == 0 or w.shape[1] == 0:
         return w
-    if mode == "clip_once":
-        return np.clip(w, -cap, cap, out=w)
-    idx = np.flatnonzero(np.abs(w).max(axis=1, initial=0.0) > cap + CAP_TOL)
-    for _ in range(MAX_TRUNCATION_ITER):
-        if idx.size == 0:
-            return w
-        sub = np.clip(w[idx], -cap, cap)
-        sub *= (booksize / np.abs(sub).sum(axis=1))[:, None]  # > 0: each active row holds a name at the cap
-        w[idx] = sub
-        idx = idx[np.abs(sub).max(axis=1) > cap + CAP_TOL]
-    w[idx] = np.clip(w[idx], -cap, cap)  # cap unreachable: leave clipped, sum|w| < booksize
+    if not w.flags.c_contiguous or w.dtype != np.float64:
+        w = np.ascontiguousarray(w, dtype=np.float64)
+    _truncate_kernel(w, float(cap), float(booksize), mode == "clip_once", MAX_TRUNCATION_ITER, CAP_TOL)
     return w
 
 
@@ -561,16 +709,16 @@ def _position_targets(
     if mode == "clip_once_pre_neutralize" or (early_clip and cap > 0):
         a = _scale(a, book)
         if cap > 0:
-            np.clip(a, -cap, cap, out=a)
+            _truncate(a, cap, book, "clip_once")
     if neut != "NONE":
         group = GROUP_FIELDS.get(neut)
         a = _neutralize(a, _group_codes(store, group, delay, lo, hi, cols) if group else None)
     if stage == "after_neutralize":
         a = _decay(a, n)
-    w = _scale(a, book)
     if stage == "after_scale" and n > 0:
-        w = _scale(_decay(w, n), book)
-    w = np.nan_to_num(w, copy=False, nan=0.0)
+        w = _scale(_decay(_scale(a, book), n), book, zero_nan=True)
+    else:
+        w = _scale(a, book, zero_nan=True)
     return _truncate(w, cap, book, conv.truncation_mode) if post_truncate and not early_clip else w
 
 
