@@ -140,3 +140,193 @@ class TestTicksEdgeCases:
         result = builder.build_direct("close", "close", trading_days, ["BAD"])
         # BAD should not be in columns since read failed
         assert "BAD" not in result.columns
+
+
+class TestTicksFeatureBuilderBatch:
+    def test_build_direct_batch_matches_build_direct(self, tmp_path, trading_days):
+        """build_direct_batch matches build_direct across normal, missing, empty, corrupted, and string-ts files."""
+        from polars.testing import assert_frame_equal
+        from alphalab.data.features.builders.ticks import TicksFeatureBuilder
+
+        # Normal security (partial dates to test null placement)
+        norm_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "SEC_B"
+        norm_dir.mkdir(parents=True)
+        pl.DataFrame({
+            "timestamp": trading_days[2:],
+            "open": [100.0 + i for i in range(8)],
+            "high": [105.0 + i for i in range(8)],
+            "low": [99.0 + i for i in range(8)],
+            "close": [102.0 + i for i in range(8)],
+            "volume": [1_000_000 + i * 100_000 for i in range(8)],
+            "vwap": [101.0 + i for i in range(8)],
+        }).write_parquet(str(norm_dir / "ticks.parquet"))
+
+        # String timestamp security
+        str_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "SEC_A"
+        str_dir.mkdir(parents=True)
+        pl.DataFrame({
+            "timestamp": [str(d) for d in trading_days],
+            "open": [50.0 + i for i in range(10)],
+            "high": [55.0 + i for i in range(10)],
+            "low": [49.0 + i for i in range(10)],
+            "close": [52.0 + i for i in range(10)],
+            "volume": [500_000 + i * 10_000 for i in range(10)],
+            "vwap": [51.0 + i for i in range(10)],
+        }).write_parquet(str(str_dir / "ticks.parquet"))
+
+        # Empty parquet security
+        empty_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "EMPTY"
+        empty_dir.mkdir(parents=True)
+        pl.DataFrame(
+            schema={
+                "timestamp": pl.Date,
+                "open": pl.Float64,
+                "high": pl.Float64,
+                "low": pl.Float64,
+                "close": pl.Float64,
+                "volume": pl.Int64,
+                "vwap": pl.Float64,
+            }
+        ).write_parquet(str(empty_dir / "ticks.parquet"))
+
+        # Corrupted parquet security
+        bad_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "BAD"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "ticks.parquet").write_text("not a parquet file")
+
+        sids = ["SEC_B", "MISSING", "EMPTY", "BAD", "SEC_A"]
+        unsorted_days = list(reversed(trading_days))
+        field_columns = [
+            ("close", "close"),
+            ("open", "open"),
+            ("high", "high"),
+            ("low", "low"),
+            ("volume", "volume"),
+            ("vwap", "vwap"),
+        ]
+
+        builder = TicksFeatureBuilder(str(tmp_path))
+        batch = builder.build_direct_batch(field_columns, unsorted_days, sids)
+
+        assert set(batch.keys()) == {f for f, _ in field_columns}
+        for field_name, col in field_columns:
+            direct = builder.build_direct(field_name, col, unsorted_days, sids)
+            assert_frame_equal(batch[field_name], direct)
+            assert batch[field_name].columns == ["Date", "SEC_A", "SEC_B"]
+            assert batch[field_name]["Date"].to_list() == sorted(trading_days)
+
+        assert batch["volume"].schema["SEC_A"] == pl.Int64
+        assert batch["close"].schema["SEC_A"] == pl.Float64
+        assert batch["close"]["SEC_B"].null_count() == 2
+
+    def test_build_direct_batch_reads_each_file_once_with_projection(
+        self, raw_data_dir, trading_days, security_ids, monkeypatch
+    ):
+        """build_direct_batch opens each security ticks.parquet once with projected columns."""
+        from alphalab.data.features.builders.ticks import TicksFeatureBuilder
+
+        read_calls: list[tuple[str, list[str] | None]] = []
+        orig_read_parquet = pl.read_parquet
+
+        def spy_read_parquet(source, *args, **kwargs):
+            read_calls.append((str(source), kwargs.get("columns")))
+            return orig_read_parquet(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", spy_read_parquet)
+
+        builder = TicksFeatureBuilder(str(raw_data_dir))
+        field_columns = [
+            ("close", "close"),
+            ("open", "open"),
+            ("high", "high"),
+            ("low", "low"),
+            ("volume", "volume"),
+            ("vwap", "vwap"),
+        ]
+        result = builder.build_direct_batch(field_columns, trading_days, security_ids)
+
+        assert len(result) == 6
+        assert len(read_calls) == len(security_ids)
+        for _, cols in read_calls:
+            assert cols == ["timestamp", "close", "open", "high", "low", "volume", "vwap"]
+
+    def test_build_direct_batch_missing_column_preserves_other_fields(
+        self, tmp_path, trading_days
+    ):
+        """A security missing one requested column still populates other fields without crashing."""
+        from alphalab.data.features.builders.ticks import TicksFeatureBuilder
+
+        # SEC001 has all columns
+        s1_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "SEC001"
+        s1_dir.mkdir(parents=True)
+        pl.DataFrame({
+            "timestamp": trading_days,
+            "close": [100.0 + i for i in range(len(trading_days))],
+            "vwap": [101.0 + i for i in range(len(trading_days))],
+        }).write_parquet(str(s1_dir / "ticks.parquet"))
+
+        # SEC002 lacks vwap
+        s2_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "SEC002"
+        s2_dir.mkdir(parents=True)
+        pl.DataFrame({
+            "timestamp": trading_days,
+            "close": [200.0 + i for i in range(len(trading_days))],
+        }).write_parquet(str(s2_dir / "ticks.parquet"))
+
+        builder = TicksFeatureBuilder(str(tmp_path))
+        result = builder.build_direct_batch(
+            [("close", "close"), ("vwap", "vwap")],
+            trading_days,
+            ["SEC001", "SEC002"],
+        )
+
+        assert result["close"].columns == ["Date", "SEC001", "SEC002"]
+        assert result["vwap"].columns == ["Date", "SEC001"]
+        assert result["close"]["SEC002"][0] == 200.0
+
+    def test_build_direct_batch_empty_field_columns_skips_reads(
+        self, raw_data_dir, trading_days, security_ids, monkeypatch
+    ):
+        """Empty field_columns returns {} and performs zero Parquet reads."""
+        from alphalab.data.features.builders.ticks import TicksFeatureBuilder
+
+        reads = 0
+        orig_read_parquet = pl.read_parquet
+
+        def counting_read_parquet(source, *args, **kwargs):
+            nonlocal reads
+            reads += 1
+            return orig_read_parquet(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", counting_read_parquet)
+
+        builder = TicksFeatureBuilder(str(raw_data_dir))
+        assert builder.build_direct_batch([], trading_days, security_ids) == {}
+        assert reads == 0
+
+    def test_build_direct_batch_duplicate_ticks_column(
+        self, raw_data_dir, trading_days, security_ids, monkeypatch
+    ):
+        """Duplicate ticks columns are projected once and returned for every requested field name."""
+        from polars.testing import assert_frame_equal
+        from alphalab.data.features.builders.ticks import TicksFeatureBuilder
+
+        projected: list[list[str] | None] = []
+        orig_read_parquet = pl.read_parquet
+
+        def spy_read_parquet(source, *args, **kwargs):
+            projected.append(kwargs.get("columns"))
+            return orig_read_parquet(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", spy_read_parquet)
+
+        builder = TicksFeatureBuilder(str(raw_data_dir))
+        result = builder.build_direct_batch(
+            [("close", "close"), ("close_alias", "close")],
+            trading_days,
+            security_ids,
+        )
+
+        assert len(projected) == len(security_ids)
+        assert all(cols == ["timestamp", "close"] for cols in projected)
+        assert_frame_equal(result["close"], result["close_alias"])

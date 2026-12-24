@@ -188,4 +188,76 @@ class TestFeatureBuilder:
         assert ipc_reads == []
         assert builder2._built == {}
 
+    def test_build_all_reads_each_ticks_parquet_once(
+        self, raw_data_dir, trading_days, security_ids, mock_security_master, monkeypatch
+    ):
+        """Regression test: build_all reads each security's ticks.parquet once across all six direct fields."""
+        from alphalab.data.features.builder import FeatureBuilder
+
+        ticks_reads = 0
+        orig_read_parquet = pl.read_parquet
+
+        def counting_read_parquet(source, *args, **kwargs):
+            nonlocal ticks_reads
+            if str(source).endswith("ticks.parquet"):
+                ticks_reads += 1
+            return orig_read_parquet(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", counting_read_parquet)
+
+        builder = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        written = builder.build_all(trading_days, security_ids, overwrite=True)
+
+        assert ticks_reads == len(security_ids)
+        for field in ["close", "open", "high", "low", "volume", "vwap", "returns", "adv20", "cap"]:
+            assert field in written
+        assert builder._built == {}
+
+    def test_build_all_incremental_skips_ticks_parquet_reads(
+        self, raw_data_dir, trading_days, security_ids, mock_security_master, monkeypatch
+    ):
+        """overwrite=False performs zero ticks Parquet reads when all six .arrow files exist,
+        and reads only missing direct tick fields in one pass when a subset is removed."""
+        from alphalab.data.features.builder import FeatureBuilder
+
+        # Initial full build
+        builder = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        builder.build_all(trading_days, security_ids, overwrite=True)
+
+        ticks_reads = 0
+        orig_read_parquet = pl.read_parquet
+
+        def counting_read_parquet(source, *args, **kwargs):
+            nonlocal ticks_reads
+            if str(source).endswith("ticks.parquet"):
+                ticks_reads += 1
+            return orig_read_parquet(source, *args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", counting_read_parquet)
+
+        # All .arrow files exist -> zero ticks Parquet reads
+        builder2 = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        builder2.build_all(trading_days, security_ids, overwrite=False)
+        assert ticks_reads == 0
+
+        # Remove two direct tick .arrow files -> single pass for only those two
+        features_dir = raw_data_dir / "data" / "features"
+        (features_dir / "open.arrow").unlink()
+        (features_dir / "vwap.arrow").unlink()
+
+        requested_batches: list[list[tuple[str, str]]] = []
+        builder3 = FeatureBuilder(str(raw_data_dir), mock_security_master)
+        orig_batch = builder3._ticks.build_direct_batch
+
+        def spy_batch(field_columns, tdays, sids):
+            requested_batches.append(list(field_columns))
+            return orig_batch(field_columns, tdays, sids)
+
+        monkeypatch.setattr(builder3._ticks, "build_direct_batch", spy_batch)
+
+        builder3.build_all(trading_days, security_ids, overwrite=False)
+        assert ticks_reads == len(security_ids)
+        assert len(requested_batches) == 1
+        assert set(requested_batches[0]) == {("open", "open"), ("vwap", "vwap")}
+
 
