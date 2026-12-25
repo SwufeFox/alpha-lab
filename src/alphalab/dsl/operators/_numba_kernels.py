@@ -1242,6 +1242,220 @@ def densify_rows(values: np.ndarray) -> np.ndarray:
     return result
 
 
+@njit(cache=True, parallel=True, nogil=True)
+def densify_rows_f_order(values_t: np.ndarray, out: np.ndarray) -> None:
+    """Remap unique non-NaN values per row to 0..k-1 float64 codes on (n_cols, n_rows) buffers.
+
+    Uses a per-row open-addressing hash table for low-cardinality rows (<= 512 distinct values)
+    and sorts only the distinct values, falling back to ``np.argsort`` for high-cardinality rows.
+    Safe when ``out`` aliases ``values_t`` because each row-chunk buffers its own slice.
+    """
+    n_cols, n_rows = values_t.shape
+    if n_rows == 0 or n_cols == 0:
+        return
+
+    tile_r = 32
+    tile_c = 32
+    n_chunks = (n_rows + tile_r - 1) // tile_r
+
+    cap = 1024
+    max_unique = 512
+    mask = np.uint64(cap - 1)
+    empty = np.uint64(0x7FF8000000000000)  # Canonical quiet NaN: never a non-NaN float
+    neg_zero = np.uint64(0x8000000000000000)
+    zero = np.uint64(0)
+    mix = np.uint64(0xFF51AFD7ED558CCD)
+    shift33 = np.uint64(33)
+    one = np.uint64(1)
+
+    for chunk in prange(n_chunks):
+        r0 = chunk * tile_r
+        r1 = min(r0 + tile_r, n_rows)
+        h = r1 - r0
+
+        row_buf = np.empty((h, n_cols), dtype=np.float64)
+        for j0 in range(0, n_cols, tile_c):
+            j1 = min(j0 + tile_c, n_cols)
+            for j in range(j0, j1):
+                vj = values_t[j]
+                for dr in range(h):
+                    row_buf[dr, j] = vj[r0 + dr]
+
+        row_buf_bits = row_buf.view(np.uint64)
+        keys = np.full(cap, empty, dtype=np.uint64)
+        vals = np.empty(cap, dtype=np.int32)
+        uniq_vals = np.empty(max_unique, dtype=np.float64)
+        used_slots = np.empty(max_unique, dtype=np.int32)
+        rank_of_u = np.empty(max_unique, dtype=np.float64)
+        raw_codes = np.empty(n_cols, dtype=np.int32)
+        tmp_out = np.empty(n_cols, dtype=np.float64)
+
+        for dr in range(h):
+            row = row_buf[dr]
+            row_bits = row_buf_bits[dr]
+            n_uniq = 0
+            overflow = False
+
+            for j in range(n_cols):
+                v = row[j]
+                if v != v:
+                    raw_codes[j] = -1
+                    continue
+                b = row_bits[j]
+                if b == neg_zero:
+                    b = zero
+                    v = 0.0
+
+                hv = b ^ (b >> shift33)
+                hv = hv * mix
+                hv = hv ^ (hv >> shift33)
+                slot = hv & mask
+
+                while True:
+                    k = keys[slot]
+                    if k == b:
+                        raw_codes[j] = vals[slot]
+                        break
+                    if k == empty:
+                        if n_uniq >= max_unique:
+                            overflow = True
+                            break
+                        keys[slot] = b
+                        vals[slot] = n_uniq
+                        uniq_vals[n_uniq] = v
+                        used_slots[n_uniq] = np.int32(slot)
+                        raw_codes[j] = n_uniq
+                        n_uniq += 1
+                        break
+                    slot = (slot + one) & mask
+
+                if overflow:
+                    break
+
+            for u in range(n_uniq):
+                keys[used_slots[u]] = empty
+
+            if not overflow:
+                if n_uniq == 0:
+                    for j in range(n_cols):
+                        row[j] = np.nan
+                elif n_uniq == 1:
+                    for j in range(n_cols):
+                        row[j] = 0.0 if raw_codes[j] >= 0 else np.nan
+                else:
+                    order = np.argsort(uniq_vals[:n_uniq])
+                    for rank in range(n_uniq):
+                        rank_of_u[order[rank]] = float(rank)
+                    for j in range(n_cols):
+                        c = raw_codes[j]
+                        row[j] = rank_of_u[c] if c >= 0 else np.nan
+            else:
+                order = np.argsort(row)
+                code = -1.0
+                has_prev = False
+                prev = 0.0
+                for k_idx in range(n_cols):
+                    idx = order[k_idx]
+                    val = row[idx]
+                    if val != val:
+                        tmp_out[idx] = np.nan
+                    else:
+                        if not has_prev or val != prev:
+                            code += 1.0
+                            prev = val
+                            has_prev = True
+                        tmp_out[idx] = code
+                for j in range(n_cols):
+                    row[j] = tmp_out[j]
+
+        for j0 in range(0, n_cols, tile_c):
+            j1 = min(j0 + tile_c, n_cols)
+            for j in range(j0, j1):
+                oj = out[j]
+                for dr in range(h):
+                    oj[r0 + dr] = row_buf[dr, j]
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def group_cartesian_product_f_order(
+    a: np.ndarray,
+    b: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fused pair encoding, missing-value masking, column-major layout, and Arrow validity bitmap.
+
+    Args:
+        a: C-contiguous ``(n_rows, n_cols)`` ``int32`` dense codes (``-1`` for missing).
+        b: C-contiguous ``(n_rows, n_cols)`` ``int32`` dense codes (``-1`` for missing).
+
+    Returns:
+        ``(out, valid_bits, null_counts)`` where ``out`` is C-contiguous ``(n_cols, n_rows)``
+        ``int64``, ``valid_bits`` is C-contiguous ``(n_cols, (n_rows + 7) >> 3)`` ``uint8``
+        (Arrow LSB-first validity bitmap), and ``null_counts`` is ``(n_cols,)`` ``int64``.
+    """
+    n_rows, n_cols = a.shape
+    n_bytes = (n_rows + 7) >> 3
+    out = np.empty((n_cols, n_rows), dtype=np.int64)
+    valid_bits = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
+    if n_rows == 0 or n_cols == 0:
+        for j in range(n_cols):
+            null_counts[j] = 0
+        return out, valid_bits, null_counts
+
+    row_max = np.empty(n_rows, dtype=np.int32)
+    for i in prange(n_rows):
+        bi = b[i]
+        m = np.int32(-1)
+        for j in range(n_cols):
+            v = bi[j]
+            if v > m:
+                m = v
+        row_max[i] = m
+
+    max_b = np.int32(-1)
+    for i in range(n_rows):
+        if row_max[i] > max_b:
+            max_b = row_max[i]
+    stride = np.int64(max_b) + np.int64(1)
+
+    full_bytes = n_rows >> 3
+    tile_c = 32
+    n_col_tiles = (n_cols + tile_c - 1) // tile_c
+
+    for col_tile in prange(n_col_tiles):
+        j0 = col_tile * tile_c
+        j1 = min(j0 + tile_c, n_cols)
+        w = j1 - j0
+        ncs = np.zeros(w, dtype=np.int64)
+
+        for byte_idx in range(n_bytes):
+            base = byte_idx << 3
+            end = base + 8 if byte_idx < full_bytes else n_rows
+            n_k = end - base
+            for jj in range(w):
+                j = j0 + jj
+                oj = out[j]
+                vmask = np.uint8(0)
+                nc_local = 0
+                for k in range(n_k):
+                    i = base + k
+                    av = a[i, j]
+                    bv = b[i, j]
+                    if av >= 0 and bv >= 0:
+                        oj[i] = np.int64(av) * stride + np.int64(bv)
+                        vmask |= np.uint8(1 << k)
+                    else:
+                        oj[i] = 0
+                        nc_local += 1
+                valid_bits[j, byte_idx] = vmask
+                ncs[jj] += nc_local
+
+        for jj in range(w):
+            null_counts[j0 + jj] = ncs[jj]
+
+    return out, valid_bits, null_counts
+
+
 # =============================================================================
 # Group operator kernels (row-wise across symbols)
 # =============================================================================

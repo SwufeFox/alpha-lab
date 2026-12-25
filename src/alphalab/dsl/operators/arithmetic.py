@@ -16,7 +16,13 @@ import numpy as np
 import polars as pl
 
 from alphalab.dsl.operators import _numba_kernels as kernels
-from alphalab.dsl.operators._elementwise import binary_power, multi_extreme
+from alphalab.dsl.operators._elementwise import (
+    _writable_output_buffer,
+    binary_power,
+    extract_float64,
+    multi_extreme,
+    reconstruct_float64,
+)
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
@@ -434,8 +440,7 @@ def densify(x: pl.DataFrame) -> pl.DataFrame:
             {date_col: x[date_col], **{col: pl.Series([], dtype=pl.Float64) for col in columns}}
         )
 
-    values = np.ascontiguousarray(
-        x.select(columns).to_numpy(order="c").astype(np.float64, copy=False)
-    )
-    result = kernels.densify_rows(values)
-    return pl.DataFrame(result, schema=columns, orient="row").insert_column(0, x[date_col])
+    values_t, owns = extract_float64(x, columns, aligned=True)
+    out = _writable_output_buffer(values_t, owns)
+    kernels.densify_rows_f_order(values_t, out)
+    return reconstruct_float64(x[date_col], columns, out)

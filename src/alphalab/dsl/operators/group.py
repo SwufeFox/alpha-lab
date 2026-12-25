@@ -11,10 +11,12 @@ missing, like null/NaN: excluded from the group statistics and NaN where a missi
 import numpy as np
 import polars as pl
 
+from alphalab.dsl.operators._elementwise import reconstruct_int64
 from alphalab.dsl.operators.cross_sectional import finite_values
 from alphalab.dsl.operators._numba_kernels import (
     factorize_float64_bits,
     group_backfill_kernel,
+    group_cartesian_product_f_order,
     group_extreme_rows,
     group_mean_rows,
     group_neutralize_rows,
@@ -60,15 +62,11 @@ def _dense_codes(group: pl.DataFrame) -> np.ndarray:
     if group.width == 0 or group.height == 0:
         return np.empty(group.shape, dtype=np.int32)
     if any(dt in (pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum) for dt in group.dtypes):
-        # Local Polars category table encodes non-null labels to dense 0..K-1 in Rust without Python objects.
-        dtype = pl.Categorical(pl.Categories.random())
-        codes = (
-            group.select(
-                pl.all().cast(pl.Utf8).cast(dtype).to_physical().cast(pl.Int32).fill_null(-1)
-            )
-            .to_numpy(order="c")
-        )
-        return np.ascontiguousarray(codes, dtype=np.int32)
+        # Dense-rank all labels as one Series (column-major) so codes follow sorted label order and are identical
+        # on every call; a shared Categorical table filled by parallel per-column casts is thread-timing dependent.
+        flat = pl.concat([group.get_column(c).cast(pl.Utf8).alias("g") for c in group.columns], rechunk=True)
+        codes = (flat.rank("dense").cast(pl.Int64) - 1).fill_null(-1).to_numpy()
+        return np.ascontiguousarray(codes.reshape(group.shape, order="F"), dtype=np.int32)
     if all(dt == pl.Float64 for dt in group.dtypes):
         raw = group.to_numpy(order="c")
     else:
@@ -138,21 +136,23 @@ def group_max(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
 
 def group_cartesian_product(g1: pl.DataFrame, g2: pl.DataFrame) -> pl.DataFrame:
     """Encode the pair of group labels at each instrument and date."""
-    if not g1.to_series(0).equals(g2.to_series(0)):
+    date_series = g1.to_series(0)
+    if not date_series.equals(g2.to_series(0)):
         raise ValueError("group_cartesian_product requires matching dates")
     cols = _get_value_cols(g1)
     if not cols:
         return g1
-    have = set(_get_value_cols(g2))
-    second = g2.with_columns([pl.lit(None).alias(c) for c in cols if c not in have]).select(cols)
-    a, b = _dense_codes(g1.select(cols)), _dense_codes(second)
-    product = a.astype(np.int64) * (int(b.max(initial=-1)) + 1) + b
-    product[(a < 0) | (b < 0)] = -1
-    return (
-        pl.DataFrame(product, schema=cols, orient="row")
-        .with_columns(pl.when(pl.all() >= 0).then(pl.all()).otherwise(None))
-        .insert_column(0, g1.to_series(0))
-    )
+    if g1.height == 0:
+        return reconstruct_int64(date_series, cols, np.empty((len(cols), 0), dtype=np.int64))
+    g2_cols = _get_value_cols(g2)
+    if g2_cols == cols:
+        second = g2.drop(g2.columns[0])
+    else:
+        have = set(g2_cols)
+        second = g2.with_columns([pl.lit(None).alias(c) for c in cols if c not in have]).select(cols)
+    a, b = _dense_codes(g1.drop(g1.columns[0])), _dense_codes(second)
+    out, valid_bits, null_counts = group_cartesian_product_f_order(a, b)
+    return reconstruct_int64(date_series, cols, out, valid_bits, null_counts)
 
 
 def group_neutralize(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:

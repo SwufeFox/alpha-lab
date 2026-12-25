@@ -275,6 +275,91 @@ def test_no_thread_pool_executor_in_optimized_operators() -> None:
         assert "ThreadPoolExecutor" not in src
 
 
+def test_densify_low_and_high_cardinality_paths_and_boundaries() -> None:
+    """Exercise hash fast path (<=512), exact boundary (512/513), and argsort fallback (>512)."""
+    rng = np.random.default_rng(2025)
+    n_cols = 700
+    rows = [
+        # Row 0: low cardinality (10 distinct) with NaN, -0.0, +0.0, +-inf
+        np.concatenate([
+            np.array([-np.inf, -0.0, 0.0, np.inf, np.nan, np.nan]),
+            rng.integers(-3, 4, size=n_cols - 6).astype(np.float64),
+        ]),
+        # Row 1: exact fast-path threshold (512 distinct non-NaN values + duplicates + NaN)
+        np.concatenate([
+            np.arange(512, dtype=np.float64),
+            np.arange(100, dtype=np.float64),
+            np.full(n_cols - 612, np.nan),
+        ]),
+        # Row 2: 513 distinct values -> triggers argsort fallback
+        np.concatenate([
+            np.arange(513, dtype=np.float64),
+            np.array([-np.inf, np.inf, -0.0, 0.0, np.nan]),
+            np.zeros(n_cols - 518, dtype=np.float64),
+        ]),
+        # Row 3: high cardinality (all distinct continuous floats with 10% NaN)
+        rng.standard_normal(n_cols),
+        # Row 4: all NaN
+        np.full(n_cols, np.nan),
+        # Row 5: single constant value with NaNs
+        np.where(np.arange(n_cols) % 5 == 0, np.nan, -0.0),
+    ]
+    rows[3][::10] = np.nan
+    for r in rows[:3]:
+        rng.shuffle(r)
+    data = np.vstack(rows)
+
+    cols = [f"S{j:04d}" for j in range(n_cols)]
+    df = pl.DataFrame(np.asfortranarray(data), schema=cols, orient="row").insert_column(
+        0, pl.Series("Date", _make_dates(len(rows)))
+    )
+
+    actual = densify(df)
+    expected = _ref_densify(df)
+    _assert_frames_equal(actual, expected)
+
+    # Verify backward-compatible densify_rows matches densify_rows_f_order (including in-place aliasing)
+    c_in = np.ascontiguousarray(data, dtype=np.float64)
+    legacy = kernels.densify_rows(c_in)
+    f_in = np.ascontiguousarray(data.T, dtype=np.float64)
+    f_out = np.empty_like(f_in)
+    kernels.densify_rows_f_order(f_in, f_out)
+    np.testing.assert_array_equal(f_out.T, legacy)
+
+    # In-place aliasing (out is values_t)
+    f_inplace = f_in.copy()
+    kernels.densify_rows_f_order(f_inplace, f_inplace)
+    np.testing.assert_array_equal(f_inplace.T, legacy)
+
+
+def test_densify_parallel_determinism_and_no_c_order_rebuild() -> None:
+    """Verify densify is deterministic across parallel chunks and does not use orient='row'."""
+    src = inspect.getsource(densify)
+    assert 'orient="row"' not in src
+    assert "orient='row'" not in src
+
+    rng = np.random.default_rng(909)
+    n_rows, n_cols = 100, 600  # spans multiple 32-row chunks and mixed cardinalities
+    data = np.empty((n_rows, n_cols), dtype=np.float64)
+    for r in range(n_rows):
+        if r % 2 == 0:
+            data[r] = rng.integers(0, 25, size=n_cols).astype(np.float64)
+        else:
+            data[r] = rng.standard_normal(n_cols)
+    data[rng.random((n_rows, n_cols)) < 0.08] = np.nan
+
+    cols = [f"S{j:04d}" for j in range(n_cols)]
+    df = pl.DataFrame(np.asfortranarray(data), schema=cols, orient="row").insert_column(
+        0, pl.Series("Date", _make_dates(n_rows))
+    )
+
+    expected = _ref_densify(df)
+    first = densify(df)
+    _assert_frames_equal(first, expected)
+    for _ in range(5):
+        _assert_frames_equal(densify(df), first)
+
+
 @pytest.mark.parametrize(
     ("n_cols", "n_rows"),
     [
