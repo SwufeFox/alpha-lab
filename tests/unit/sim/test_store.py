@@ -1331,3 +1331,237 @@ def test_check_years_concurrent_cache_writes_preserve_all_entries(tmp_path):
     assert expected.issubset(payload["entries"])
 
 
+# --- parallel multi-year Parquet reads in FeatureStore ---
+
+
+def test_parallel_years_matches_sequential_across_dtypes_missing_years_and_lean(tmp_path, monkeypatch):
+    years = (2018, 2019, 2020, 2021, 2022, 2023)
+    days = [date(y, 6, 1) for y in years] + [date(y, 6, 2) for y in years]
+    days.sort()
+    write_calendar(tmp_path, days)
+    _universe(tmp_path, "top3000", [(d, s) for d in days for s in (1, 2, 3)])
+
+    # Float64 field with a date-only first year (2018) and a missing middle year (2020).
+    _put(tmp_path, "close", [
+        (d, s, 100.0 * s + i)
+        for i, d in enumerate(days)
+        if d.year not in (2018, 2020)
+        for s in (1, 2)
+        if not (s == 2 and d.year == 2021)
+    ])
+    pl.DataFrame({"date": [d for d in days if d.year == 2018]}).write_parquet(
+        tmp_path / "features" / "close" / "year=2018.parquet"
+    )
+
+    # Int64 field with a date-only first year (2018) so dtype must come from 2019 in ascending order.
+    sector_dir = tmp_path / "features" / "sector"
+    sector_dir.mkdir(parents=True)
+    pl.DataFrame({"date": [d for d in days if d.year == 2018]}).write_parquet(sector_dir / "year=2018.parquet")
+    for y in (2019, 2021, 2022, 2023):
+        ydays = [d for d in days if d.year == y]
+        pl.DataFrame({
+            "date": ydays,
+            "1": pl.Series([10 + y] * len(ydays), dtype=pl.Int64),
+            "2": pl.Series([20 + y] * len(ydays), dtype=pl.Int64),
+        }).write_parquet(sector_dir / f"year={y}.parquet")
+
+    # Multi-year post-window adjustment factors to exercise parallel _after.
+    _put(tmp_path, "adjfactor", [
+        (d, 1, 8.0 if d.year <= 2019 else 4.0 if d.year == 2021 else 2.0 if d.year == 2022 else 1.0)
+        for d in days if d.year != 2020
+    ])
+
+    def run_all(store: FeatureStore):
+        arr_close, dt_close = store._array("close", days[0], days[-1], keep=not store.lean)
+        arr_sec, dt_sec = store._array("sector", days[0], days[-1], keep=not store.lean)
+        frame_close = store.load("close", days[0], days[-1])
+        frame_sec = store.load("sector", days[0], days[-1])
+        # Window ends in 2019 so _after reads 2020 (missing), 2021, 2022, 2023 concurrently.
+        adj_early = store.load("close", days[0], date(2019, 12, 31), adjust="backadjusted")
+        mat_close = store.matrix("close", days[0], days[-1])
+        return arr_close, dt_close, arr_sec, dt_sec, frame_close, frame_sec, adj_early, mat_close
+
+    # Sequential reference (1 worker).
+    with monkeypatch.context() as mp:
+        mp.setattr("os.cpu_count", lambda: 1)
+        seq_store = FeatureStore(tmp_path)
+        seq = run_all(seq_store)
+
+    for lean in (False, True):
+        par_store = FeatureStore(tmp_path)
+        par_store.lean = lean
+        par = run_all(par_store)
+
+        assert np.array_equal(par[0], seq[0], equal_nan=True)
+        assert not par[0].flags["WRITEABLE"]
+        assert par[1] == seq[1] == pl.Float64
+        assert np.array_equal(par[2], seq[2], equal_nan=True)
+        assert not par[2].flags["WRITEABLE"]
+        assert par[3] == seq[3] == pl.Int64
+        assert par[4].equals(seq[4])
+        assert par[5].equals(seq[5]) and par[5].schema["1"] == pl.Int64
+        assert par[6].equals(seq[6])
+        assert np.array_equal(par[7], seq[7], equal_nan=True)
+        assert not par[7].flags["WRITEABLE"]
+
+        if lean:
+            assert len(par_store._sources.years) == 0
+        else:
+            assert list(par_store._sources.years.keys()) == list(seq_store._sources.years.keys())
+
+
+def test_parallel_years_bypasses_thread_pool_for_zero_or_one_miss(tmp_path, monkeypatch):
+    from alphalab.sim import store as store_mod
+
+    years = (2020, 2021, 2022)
+    days = [date(y, 6, 1) for y in years]
+    write_calendar(tmp_path, days)
+    _universe(tmp_path, "top3000", [(d, 1) for d in days])
+    _put(tmp_path, "close", [(d, 1, float(d.year)) for d in days])
+
+    store = FeatureStore(tmp_path)
+    # Warm 2020 and 2022 so only 2021 misses, then warm all so 0 miss.
+    store._year("close", 2020)
+    store._year("close", 2022)
+
+    def forbid_pool(*args, **kwargs):
+        raise AssertionError("ThreadPoolExecutor should not be created for <= 1 cache miss")
+
+    monkeypatch.setattr(store_mod, "ThreadPoolExecutor", forbid_pool)
+
+    # Single-year window (1 miss -> bypassed).
+    assert store.load("close", days[1], days[1])["1"].to_list() == [2021.0]
+    # All years cached (0 misses -> bypassed).
+    assert store.load("close", days[0], days[-1])["1"].to_list() == [2020.0, 2021.0, 2022.0]
+
+
+def test_parallel_years_uses_bounded_pool_and_serializes_client_mirror(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from alphalab.sim import store as store_mod
+
+    years = (2019, 2020, 2021, 2022, 2023)
+    days = [date(y, 6, 1) for y in years]
+    src = tmp_path / "src"
+    _put(src, "close", [(d, 1, float(d.year)) for d in days])
+    remote = {
+        f"alphalab/features/close/year={y}.parquet": (
+            (src / f"features/close/year={y}.parquet").read_bytes(),
+            f"e{y}",
+        )
+        for y in years
+    }
+    lake = FakeLake(tmp_path / "lake", remote)
+    root = lake.local_path("alphalab")
+    write_calendar(root, days)
+    _universe(root, "top3000", [(d, 1) for d in days])
+
+    main_tid = threading.get_ident()
+    mirror_calls: list[tuple[int, str]] = []
+    orig_mirror = lake.mirror
+
+    def tracked_mirror(prefix):
+        mirror_calls.append((threading.get_ident(), prefix))
+        return orig_mirror(prefix)
+
+    monkeypatch.setattr(lake, "mirror", tracked_mirror)
+
+    seen_max_workers: list[int] = []
+
+    class TrackingPool(ThreadPoolExecutor):
+        def __init__(self, max_workers=None, *args, **kwargs):
+            seen_max_workers.append(max_workers)
+            super().__init__(max_workers=max_workers, *args, **kwargs)
+
+    monkeypatch.setattr(store_mod, "ThreadPoolExecutor", TrackingPool)
+    monkeypatch.setattr("os.cpu_count", lambda: 8)
+
+    store = FeatureStore(root, lake)
+    df = store.load("close", days[0], days[-1])
+    assert df["1"].to_list() == [float(y) for y in years]
+    # All mirror calls happened on the calling thread in ascending year order.
+    assert [tid for tid, _ in mirror_calls] == [main_tid] * len(years)
+    assert [prefix for _, prefix in mirror_calls] == [f"alphalab/features/close/year={y}." for y in years]
+    # Pool size capped at 4 even with 5 misses and 8 CPUs.
+    assert seen_max_workers == [4]
+
+
+@pytest.mark.parametrize("with_client", [False, True])
+def test_parallel_years_raises_earliest_failing_year_deterministically(tmp_path, monkeypatch, with_client):
+    import threading
+
+    years = (2018, 2019, 2020, 2021, 2022)
+    days = [date(y, 6, 1) for y in years]
+
+    def make_store(tag: str):
+        sub = tmp_path / f"case_{with_client}_{tag}"
+        sub.mkdir(exist_ok=True)
+        if with_client:
+            src = sub / "src"
+            _put(src, "close", [(d, 1, float(d.year)) for d in days])
+            remote = {
+                f"alphalab/features/close/year={y}.parquet": (
+                    (src / f"features/close/year={y}.parquet").read_bytes(),
+                    f"e{y}",
+                )
+                for y in years
+            }
+            lake = FakeLake(sub / "lake", remote)
+            root = lake.local_path("alphalab")
+            write_calendar(root, days)
+            _universe(root, "top3000", [(d, 1) for d in days])
+            # Pre-mirror all files locally so we can corrupt/modify them deterministically.
+            for y in years:
+                lake.mirror(f"alphalab/features/close/year={y}.")
+            return FeatureStore(root, lake), root
+        root = sub / "local"
+        write_calendar(root, days)
+        _universe(root, "top3000", [(d, 1) for d in days])
+        _put(root, "close", [(d, 1, float(d.year)) for d in days])
+        return FeatureStore(root), root
+
+    # Case 1: Both 2019 and 2021 are unreadable; delay 2019 so 2021 fails first in wall-clock time.
+    store, root = make_store("unreadable")
+    (root / "features/close/year=2019.parquet").write_bytes(b"corrupt-2019")
+    (root / "features/close/year=2021.parquet").write_bytes(b"corrupt-2021")
+    later_failed = threading.Event()
+    orig_decode = store._decode_year
+
+    def delayed_decode(path: Path):
+        if path.name == "year=2019.parquet":
+            later_failed.wait(timeout=2.0)
+        try:
+            return orig_decode(path)
+        finally:
+            if path.name == "year=2021.parquet":
+                later_failed.set()
+
+    monkeypatch.setattr(store, "_decode_year", delayed_decode)
+    with pytest.raises(UnreadableInput, match="features/close/year=2019.parquet"):
+        store._array("close", days[0], days[-1])
+    assert ("close", 2018) in store._sources.years
+    assert ("close", 2019) not in store._sources.years
+    assert ("close", 2020) not in store._sources.years
+
+    # Case 2: Both 2019 and 2021 have InputChanged after pinning; 2019 is still raised first.
+    store2, root2 = make_store("input_changed")
+    store2.year_files("close")
+    _put(root2, "close", [(date(2019, 6, 1), 1, -1.0), (date(2021, 6, 1), 1, -2.0)])
+    (root2 / "features/close/year=2019.parquet.etag").unlink(missing_ok=True)
+    (root2 / "features/close/year=2021.parquet.etag").unlink(missing_ok=True)
+    with pytest.raises(InputChanged, match="features/close/year=2019.parquet"):
+        store2._array("close", days[0], days[-1])
+
+    # Case 3: 2019 is UnreadableInput while 2021 is InputChanged (file pin mismatch).
+    # Earliest failing year (2019 UnreadableInput) must still win over 2021 InputChanged.
+    store3, root3 = make_store("mixed")
+    (root3 / "features/close/year=2019.parquet").write_bytes(b"corrupt-2019")
+    store3.year_files("close")
+    _put(root3, "close", [(date(2021, 6, 1), 1, -2.0)])
+    (root3 / "features/close/year=2021.parquet.etag").unlink(missing_ok=True)
+    with pytest.raises(UnreadableInput, match="features/close/year=2019.parquet"):
+        store3._array("close", days[0], days[-1])
+
+
+
