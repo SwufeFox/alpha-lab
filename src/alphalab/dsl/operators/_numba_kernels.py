@@ -2042,109 +2042,210 @@ def group_backfill_kernel(
     if d < 1:
         raise ValueError("rolling window must be positive")
     n_rows, n_cols = values.shape
-    result = values.copy()
+    if n_rows == 0 or n_cols == 0:
+        return values.copy()
 
-    # Find max group id
-    max_gid = 0
-    for i in range(n_rows):
-        for j in range(n_cols):
-            if groups[i, j] > max_gid:
-                max_gid = groups[i, j]
-    n_groups = max_gid + 1
-
-    cum_sum = np.zeros((n_rows + 1, n_groups), dtype=np.float64)
-    cum_count = np.zeros((n_rows + 1, n_groups), dtype=np.intp)
-    for i in range(n_rows):
+    # Pass 1: Parallel max group id scan
+    row_max_gid = np.full(n_rows, -1, dtype=np.intp)
+    for i in prange(n_rows):
+        local_max = -1
         for j in range(n_cols):
             gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                cum_sum[i + 1, gid] += val
-                cum_count[i + 1, gid] += 1
-        for gid in range(n_groups):
-            cum_sum[i + 1, gid] = cum_sum[i, gid] + cum_sum[i + 1, gid]
-            cum_count[i + 1, gid] += cum_count[i, gid]
+            if gid > local_max:
+                local_max = gid
+        row_max_gid[i] = local_max
 
-    # Prefix counts address a slice within each group. Appending in (row, column) order
-    # keeps the clipping sum in its original order, including when group membership changes.
+    max_gid = -1
+    for i in range(n_rows):
+        if row_max_gid[i] > max_gid:
+            max_gid = row_max_gid[i]
+    if max_gid < 0:
+        return values.copy()
+    n_groups = max_gid + 1
+
+    # Pass 2: Parallel per-row group statistics (Welford mean/M2, sum, count, min/max, NaN flags)
+    row_count = np.zeros((n_rows, n_groups), dtype=np.intp)
+    row_sum = np.zeros((n_rows, n_groups), dtype=np.float64)
+    row_mean = np.zeros((n_rows, n_groups), dtype=np.float64)
+    row_m2 = np.zeros((n_rows, n_groups), dtype=np.float64)
+    row_min = np.full((n_rows, n_groups), np.inf, dtype=np.float64)
+    row_max = np.full((n_rows, n_groups), -np.inf, dtype=np.float64)
+    row_has_nan = np.zeros((n_rows, n_groups), dtype=np.uint8)
+    row_any_nan = np.zeros(n_rows, dtype=np.uint8)
+
+    for i in prange(n_rows):
+        any_nan_in_row = np.uint8(0)
+        for j in range(n_cols):
+            gid = groups[i, j]
+            if gid < 0:
+                continue
+            val = values[i, j]
+            if np.isnan(val):
+                row_has_nan[i, gid] = 1
+                any_nan_in_row = np.uint8(1)
+            else:
+                cnt = row_count[i, gid] + 1
+                row_count[i, gid] = cnt
+                row_sum[i, gid] += val
+                if cnt == 1:
+                    row_mean[i, gid] = val
+                    row_min[i, gid] = val
+                    row_max[i, gid] = val
+                else:
+                    delta = val - row_mean[i, gid]
+                    new_mean = row_mean[i, gid] + delta / cnt
+                    row_mean[i, gid] = new_mean
+                    row_m2[i, gid] += delta * (val - new_mean)
+                    if val < row_min[i, gid]:
+                        row_min[i, gid] = val
+                    if val > row_max[i, gid]:
+                        row_max[i, gid] = val
+        row_any_nan[i] = any_nan_in_row
+
+    any_nan = False
+    for i in range(n_rows):
+        if row_any_nan[i] != 0:
+            any_nan = True
+            break
+    if not any_nan:
+        return values.copy()
+
+    # Pass 3: Parallel prefix counts per group and parallel scatter into history
+    cum_count = np.zeros((n_rows + 1, n_groups), dtype=np.intp)
+    for gid in prange(n_groups):
+        acc = 0
+        for i in range(n_rows):
+            acc += row_count[i, gid]
+            cum_count[i + 1, gid] = acc
+
     offsets = np.empty(n_groups + 1, dtype=np.intp)
     offsets[0] = 0
     for gid in range(n_groups):
         offsets[gid + 1] = offsets[gid] + cum_count[n_rows, gid]
-    history = np.empty(offsets[-1], dtype=np.float64)
-    next_value = offsets[:-1].copy()
-    for i in range(n_rows):
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                history[next_value[gid]] = val
-                next_value[gid] += 1
 
-    # Process rows in parallel
-    for i in prange(n_rows):
-        start_row = 0 if d > i + 1 else i - d + 1
+    history = np.empty(offsets[n_groups], dtype=np.float64)
+    chunk_size = 64
+    n_chunks = (n_rows + chunk_size - 1) // chunk_size
 
-        # Identify groups with NaNs in this row
-        groups_with_nan = np.zeros(n_groups, dtype=np.int32)
-        for j in range(n_cols):
-            if np.isnan(values[i, j]):
+    # Scatter finite values into disjoint [offsets[gid] + cum_count[i, gid], ...) slices
+    # preserving (row, column) order within each group.
+    for chunk in prange(n_chunks):
+        start = chunk * chunk_size
+        end = min(start + chunk_size, n_rows)
+        pos = np.empty(n_groups, dtype=np.intp)
+        for i in range(start, end):
+            for gid in range(n_groups):
+                pos[gid] = offsets[gid] + cum_count[i, gid]
+            for j in range(n_cols):
                 gid = groups[i, j]
                 if gid >= 0:
-                    groups_with_nan[gid] = 1
+                    val = values[i, j]
+                    if not np.isnan(val):
+                        p = pos[gid]
+                        history[p] = val
+                        pos[gid] = p + 1
 
-        # Compute winsorized mean once per group (not per NaN)
-        winsorized_mean = np.full(n_groups, np.nan, dtype=np.float64)
+    # Pass 4: Merge per-row stats via Chan's algorithm, prune clipping scans, and write output
+    result = np.empty_like(values)
+    for chunk in prange(n_chunks):
+        start = chunk * chunk_size
+        end = min(start + chunk_size, n_rows)
+        winsorized_mean = np.empty(n_groups, dtype=np.float64)
 
-        for gid in range(n_groups):
-            if groups_with_nan[gid] == 0:
+        for i in range(start, end):
+            if row_any_nan[i] == 0:
+                for j in range(n_cols):
+                    result[i, j] = values[i, j]
                 continue
 
-            # O(1) window mean & count using prefix sums
-            win_sum = cum_sum[i + 1, gid] - cum_sum[start_row, gid]
-            win_count = cum_count[i + 1, gid] - cum_count[start_row, gid]
+            start_row = 0 if d > i + 1 else i - d + 1
 
-            if win_count == 0:
-                continue
+            for gid in range(n_groups):
+                if row_has_nan[i, gid] == 0:
+                    continue
 
-            mean = win_sum / win_count
-            if win_count == 1:
-                winsorized_mean[gid] = mean
-                continue
+                win_count = 0
+                win_mean = 0.0
+                win_m2 = 0.0
+                win_min = np.inf
+                win_max = -np.inf
 
-            first = offsets[gid] + cum_count[start_row, gid]
-            last = offsets[gid] + cum_count[i + 1, gid]
-            sum_sq_dev = 0.0
-            for position in range(first, last):
-                diff = history[position] - mean
-                sum_sq_dev += diff * diff
-            variance = sum_sq_dev / win_count
-            if variance <= 0:
-                winsorized_mean[gid] = mean
-                continue
+                for r in range(start_row, i + 1):
+                    rc = row_count[r, gid]
+                    if rc == 0:
+                        continue
+                    rm = row_mean[r, gid]
+                    rm2 = row_m2[r, gid]
+                    if win_count == 0:
+                        win_count = rc
+                        win_mean = rm
+                        win_m2 = rm2
+                        win_min = row_min[r, gid]
+                        win_max = row_max[r, gid]
+                    else:
+                        new_count = win_count + rc
+                        delta = rm - win_mean
+                        rc_frac = rc / new_count
+                        win_mean = win_mean + delta * rc_frac
+                        win_m2 = win_m2 + rm2 + delta * delta * (win_count * rc_frac)
+                        win_count = new_count
+                        if row_min[r, gid] < win_min:
+                            win_min = row_min[r, gid]
+                        if row_max[r, gid] > win_max:
+                            win_max = row_max[r, gid]
 
-            std_val = np.sqrt(variance)
-            lower = mean - std * std_val
-            upper = mean + std * std_val
+                if win_count == 0:
+                    winsorized_mean[gid] = np.nan
+                    continue
+                if win_count == 1:
+                    winsorized_mean[gid] = win_mean
+                    continue
 
-            clipped_sum = 0.0
-            for position in range(first, last):
-                value = history[position]
-                if value < lower:
-                    clipped_sum += lower
-                elif value > upper:
-                    clipped_sum += upper
+                variance = win_m2 / win_count
+                if variance <= 0.0:
+                    winsorized_mean[gid] = win_mean
+                    continue
+
+                std_val = np.sqrt(variance)
+                lower = win_mean - std * std_val
+                upper = win_mean + std * std_val
+
+                if win_min >= lower and win_max <= upper:
+                    winsorized_mean[gid] = win_mean
+                    continue
+
+                clipped_sum = 0.0
+                base_offset = offsets[gid]
+                for r in range(start_row, i + 1):
+                    rc = row_count[r, gid]
+                    if rc == 0:
+                        continue
+                    if row_min[r, gid] >= lower and row_max[r, gid] <= upper:
+                        clipped_sum += row_sum[r, gid]
+                    else:
+                        first = base_offset + cum_count[r, gid]
+                        last = base_offset + cum_count[r + 1, gid]
+                        for position in range(first, last):
+                            value = history[position]
+                            if value < lower:
+                                clipped_sum += lower
+                            elif value > upper:
+                                clipped_sum += upper
+                            else:
+                                clipped_sum += value
+
+                winsorized_mean[gid] = clipped_sum / win_count
+
+            for j in range(n_cols):
+                val = values[i, j]
+                if np.isnan(val):
+                    gid = groups[i, j]
+                    if gid >= 0:
+                        result[i, j] = winsorized_mean[gid]
+                    else:
+                        result[i, j] = val
                 else:
-                    clipped_sum += value
-
-            winsorized_mean[gid] = clipped_sum / win_count
-
-        # Fill all NaNs in this row using cached winsorized means
-        for j in range(n_cols):
-            if np.isnan(values[i, j]):
-                gid = groups[i, j]
-                if gid >= 0:
-                    result[i, j] = winsorized_mean[gid]
+                    result[i, j] = val
 
     return result
 

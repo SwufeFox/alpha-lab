@@ -288,3 +288,123 @@ class TestGroupEdgeCases:
             with pytest.raises(ValueError, match="same number of rows"):
                 call()
 
+
+def _reference_group_backfill(
+    values: np.ndarray,
+    groups: np.ndarray,
+    d: int,
+    std: float,
+) -> np.ndarray:
+    """Straightforward NumPy reference implementation of group_backfill_kernel."""
+    n_rows, n_cols = values.shape
+    expected = values.copy()
+    for i in range(n_rows):
+        start_row = max(0, i - d + 1)
+        for j in range(n_cols):
+            if np.isnan(values[i, j]) and groups[i, j] >= 0:
+                gid = groups[i, j]
+                win_vals = []
+                for r in range(start_row, i + 1):
+                    for c in range(n_cols):
+                        if groups[r, c] == gid and not np.isnan(values[r, c]):
+                            win_vals.append(values[r, c])
+                if win_vals:
+                    arr = np.array(win_vals, dtype=np.float64)
+                    mean = arr.mean()
+                    sigma = arr.std(ddof=0)
+                    if sigma <= 0.0:
+                        expected[i, j] = mean
+                    else:
+                        lower = mean - std * sigma
+                        upper = mean + std * sigma
+                        expected[i, j] = np.clip(arr, lower, upper).mean()
+    return expected
+
+
+class TestGroupBackfillPruningAndEdgeCases:
+    """Verify parallel prepasses, Chan variance merge, and clipping-scan pruning."""
+
+    def test_zero_clipping_and_partial_clipping_windows_match_reference(self) -> None:
+        """Mix of clean windows (no clipping), partial-clipping windows (some clean rows, some outlier rows), and dynamic groups."""
+        rng = np.random.default_rng(77)
+        n_rows, n_cols = 80, 40
+        values = np.ascontiguousarray(rng.normal(0.0, 1.0, size=(n_rows, n_cols)), dtype=np.float64)
+        # Inject sparse large outliers on select rows so some windows clip only a subset of rows
+        values[5, 0] = 50.0
+        values[20, 3] = -60.0
+        values[55, 10] = 80.0
+        # Inject NaNs across various rows and leave some rows completely NaN-free
+        nan_mask = rng.random((n_rows, n_cols)) < 0.08
+        nan_mask[10:15, :] = False  # guaranteed NaN-free rows
+        values[nan_mask] = np.nan
+
+        groups = np.ascontiguousarray(rng.integers(-1, 6, size=(n_rows, n_cols), dtype=np.int32))
+
+        for d in (1, 5, 25):
+            for std_mult in (4.0, 1.5, 0.0):
+                got = group_backfill_kernel(values, groups, d, std_mult)
+                expected = _reference_group_backfill(values, groups, d, std_mult)
+                np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    def test_large_offset_multi_row_chan_merge_and_pruned_clipping(self) -> None:
+        """Verify Welford + Chan variance merge stays accurate across many rows with 1e9 offset."""
+        rng = np.random.default_rng(1234)
+        n_rows, n_cols = 20, 12
+        values = np.ascontiguousarray(1e9 + rng.normal(0.0, 2.0, size=(n_rows, n_cols)), dtype=np.float64)
+        values[3, 2] = 1e9 + 200.0  # outlier in one row
+        values[12, 5] = 1e9 - 200.0  # outlier in another row
+        values[rng.random((n_rows, n_cols)) < 0.1] = np.nan
+        groups = np.ascontiguousarray(rng.integers(0, 3, size=(n_rows, n_cols), dtype=np.int32))
+
+        got = group_backfill_kernel(values, groups, 10, 1.5)
+        expected = _reference_group_backfill(values, groups, 10, 1.5)
+        np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-5, equal_nan=True)
+
+    def test_all_negative_group_ids_returns_copy(self) -> None:
+        """When all group IDs are negative, kernel returns an unchanged copy without error."""
+        values = np.ascontiguousarray([[1.0, np.nan], [np.nan, 4.0]], dtype=np.float64)
+        groups = np.ascontiguousarray([[-1, -2], [-1, -1]], dtype=np.int32)
+        got = group_backfill_kernel(values, groups, 2, 4.0)
+        np.testing.assert_array_equal(got, values)
+        assert got is not values
+
+    def test_no_nan_in_valid_groups_returns_copy(self) -> None:
+        """When no valid-group cell is NaN, kernel returns an unchanged copy."""
+        values = np.ascontiguousarray([[1.0, 2.0, np.nan], [3.0, 4.0, np.nan]], dtype=np.float64)
+        groups = np.ascontiguousarray([[0, 1, -1], [0, 1, -1]], dtype=np.int32)
+        got = group_backfill_kernel(values, groups, 2, 4.0)
+        np.testing.assert_array_equal(got, values)
+        assert got is not values
+
+    @pytest.mark.parametrize("shape", [(0, 0), (0, 5), (5, 0)])
+    def test_empty_panels(self, shape: tuple[int, int]) -> None:
+        """Empty panels return an empty copy of the same shape."""
+        values = np.ascontiguousarray(np.empty(shape, dtype=np.float64))
+        groups = np.ascontiguousarray(np.empty(shape, dtype=np.int32))
+        got = group_backfill_kernel(values, groups, 3, 4.0)
+        assert got.shape == shape
+        assert got.dtype == np.float64
+        assert got is not values
+
+    def test_std_zero_returns_window_mean(self) -> None:
+        """With std=0.0, all window values clip to the window mean."""
+        values = np.ascontiguousarray(
+            [
+                [1.0, 2.0, 100.0],
+                [np.nan, 3.0, 4.0],
+            ],
+            dtype=np.float64,
+        )
+        groups = np.ascontiguousarray(np.zeros((2, 3), dtype=np.int32))
+        got = group_backfill_kernel(values, groups, 2, 0.0)
+        expected_mean = np.mean([1.0, 2.0, 100.0, 3.0, 4.0])
+        np.testing.assert_allclose(got[1, 0], expected_mean, rtol=1e-12, atol=1e-12)
+
+    def test_non_positive_window_raises(self) -> None:
+        """d < 1 still raises ValueError."""
+        values = np.ascontiguousarray([[1.0, np.nan]], dtype=np.float64)
+        groups = np.ascontiguousarray([[0, 0]], dtype=np.int32)
+        with pytest.raises(ValueError, match="rolling window must be positive"):
+            group_backfill_kernel(values, groups, 0, 4.0)
+
+
