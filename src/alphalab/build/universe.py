@@ -581,8 +581,8 @@ def _write_years(
             paths.append(path)
             if upload:
                 uploads.extend(((path, prefix + path.name), (meta, prefix + meta.name)))
-    for local, key in uploads:
-        client.put_file(local, key)
+    if uploads:
+        client.put_files(uploads)
     return paths
 
 

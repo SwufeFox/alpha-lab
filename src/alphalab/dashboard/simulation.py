@@ -41,7 +41,7 @@ class _InFlight:
     def __init__(self) -> None:
         self.done = Event()
         self.value: _CachedRun | None = None
-        self.error: BaseException | None = None
+        self.error: Exception | None = None
 
 
 def _estimated_size(obj: object) -> int:
@@ -82,9 +82,6 @@ class _SimulationCache:
     def __len__(self) -> int:
         return len(self._entries)
 
-    def __contains__(self, key: object) -> bool:
-        return key in self._entries
-
     def get(self, key: SimCacheKey) -> _CachedRun | None:
         found = self._entries.get(key)
         if found is None:
@@ -107,11 +104,6 @@ class _SimulationCache:
             self.evictions += 1
         self._entries[key] = (entry, size)
         self.bytes += size
-
-    def clear(self) -> None:
-        self._entries.clear()
-        self.bytes = 0
-        self.evictions = 0
 
 
 class DashboardDataError(ValueError):
@@ -226,27 +218,25 @@ class DashboardSimulation:
         key: SimCacheKey = (
             expression, truncation, query.universe, query.startDate, query.endDate, include_next_session,
         )
-        with self._cache_lock:
-            cached = self._cache.get(key)
-            if cached is not None:
-                return cached.result, (list(cached.preview) if preview else [])
-            flight = self._inflight.get(key)
-            if flight is None:
-                flight = _InFlight()
-                self._inflight[key] = flight
-                leader = True
-            else:
-                leader = False
-
-        if not leader:
+        while True:
+            with self._cache_lock:
+                cached = self._cache.get(key)
+                if cached is not None:
+                    return cached.result, (list(cached.preview) if preview else [])
+                flight = self._inflight.get(key)
+                if flight is None:
+                    flight = _InFlight()
+                    self._inflight[key] = flight
+                    break
             flight.done.wait()
             if flight.error is not None:
-                raise flight.error
-            assert flight.value is not None
-            return flight.value.result, (list(flight.value.preview) if preview else [])
+                raise flight.error  # like Future.result(): every waiter sees the leader's exception
+            if flight.value is not None:
+                return flight.value.result, (list(flight.value.preview) if preview else [])
+            # The leader was aborted by a non-Exception (e.g. KeyboardInterrupt); retry, possibly as the new leader.
 
         entry: _CachedRun | None = None
-        error: BaseException | None = None
+        error: Exception | None = None
         try:
             out: list[PreviewRow] = []
             with self._lock:
@@ -261,21 +251,20 @@ class DashboardSimulation:
             if not result.dates:
                 raise ValueError("the chosen window contains no sessions after applying simulator conventions")
             entry = _CachedRun(result=result, preview=tuple(out))
-        except BaseException as exc:
+        except Exception as exc:
             error = exc
             raise
         finally:
             with self._cache_lock:
-                if entry is not None:
-                    try:
+                try:
+                    if entry is not None:
+                        flight.value = entry
                         self._cache.put(key, entry)
-                    except BaseException:
-                        pass
-                    flight.value = entry
-                else:
-                    flight.error = error
-                self._inflight.pop(key, None)
-                flight.done.set()
+                    else:
+                        flight.error = error
+                finally:
+                    self._inflight.pop(key, None)
+                    flight.done.set()
 
         return entry.result, (list(entry.preview) if preview else [])
 

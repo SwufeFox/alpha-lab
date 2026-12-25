@@ -204,12 +204,14 @@ class DataPublishers:
                     'cik': None
                 }
 
+            resolved_concepts = self.data_collectors._load_concepts(concepts, config_path)
+
             combined_df = self.data_collectors.collect_fundamental_long(
                 cik=cik,
                 start_date=start_date,
                 end_date=end_date,
                 symbol=sym,
-                concepts=concepts,
+                concepts=resolved_concepts,
                 config_path=config_path
             )
 
@@ -225,7 +227,7 @@ class DataPublishers:
                     'cik': cik
                 }
 
-            concepts_total = len(self.data_collectors._load_concepts(concepts, config_path))
+            concepts_total = len(resolved_concepts)
 
             # Calculate latest filing info for metadata tracking
             latest_date = combined_df.select(pl.col("as_of_date").max()).item()

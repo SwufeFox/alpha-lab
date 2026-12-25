@@ -1,3 +1,4 @@
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
@@ -179,6 +180,8 @@ def test_static_and_origin_access(client):
 
 
 def test_dashboard_html_accessibility_semantics(client):
+    from bs4 import BeautifulSoup
+
     html = client.get("/").text
     assert 'id="alpha-name" type="text" autocomplete="off" aria-required="true"' in html
     assert 'id="error" class="notice live-hidden" role="alert"></p>' in html
@@ -186,6 +189,22 @@ def test_dashboard_html_accessibility_semantics(client):
     assert 'id="submission-status" class="submission-status live-hidden" role="status" aria-live="polite"></span>' in html
     assert 'id="stale-results" class="stale-results live-hidden" role="status" aria-live="polite"></p>' in html
     assert 'id="correlation-status" class="correlation-status live-hidden" role="status" aria-live="polite"></p>' in html
+
+    soup = BeautifulSoup(html, "html.parser")
+    correlation_section = soup.find("section", attrs={"aria-labelledby": "correlation-title"})
+    assert correlation_section is not None
+    correlation_context = correlation_section.find(id="correlation-context")
+    correlation_status = correlation_section.find(id="correlation-status")
+    correlation_results = correlation_section.find(id="correlation-results")
+    assert correlation_context is not None
+    assert correlation_status is not None
+    assert correlation_results is not None
+    assert correlation_results.find(id="correlation-empty") is not None
+    assert correlation_results.find(id="correlations") is not None
+    assert correlation_results.find(id="correlation-status") is None
+    assert correlation_results.find(id="correlation-context") is None
+    assert correlation_status.parent is correlation_section
+    assert correlation_results.parent is correlation_section
 
 
 def test_dashboard_correlation_live_region_and_cancellation_behavior():
@@ -312,7 +331,7 @@ const ids = [
   "preview-empty", "preview", "preview-select", "preview-date", "preview-rows", "stale-results",
   "pnl-summary", "pnl-total", "pnl-chart", "chart-empty", "pnl-point", "point-controls",
   "point-date", "point-cumulative", "point-daily", "metrics-empty", "metrics", "overview-metrics",
-  "yearly-rows", "correlation-context", "correlation-status", "correlation-empty", "correlations", "correlation-rows",
+  "yearly-rows", "correlation-context", "correlation-status", "correlation-results", "correlation-empty", "correlations", "correlation-rows",
 ];
 
 const elements = new Map();
@@ -325,7 +344,11 @@ for (const id of ids) {
 }
 
 const correlationSection = new MockElement("section", "correlation-section");
-for (const id of ["correlation-context", "correlation-status", "correlation-empty", "correlations"]) {
+const correlationResults = elements.get("correlation-results");
+for (const id of ["correlation-empty", "correlations"]) {
+  correlationResults.append(elements.get(id));
+}
+for (const id of ["correlation-context", "correlation-status", "correlation-results"]) {
   correlationSection.append(elements.get(id));
 }
 elements.get("correlation-context").hidden = true;
@@ -449,13 +472,20 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   const errorEl = elements.get("error");
   const alphaSelect = elements.get("alpha-select");
 
-  // 1. selectAlpha() triggers loading announcement, aria-busy, and non-stale empty text.
+  function assertBusyState(isBusy) {
+    assert.equal(correlationResults.hasAttribute("aria-busy"), isBusy);
+    assert.equal(correlationResults.getAttribute("aria-busy"), isBusy ? "true" : null);
+    assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+    assert.equal(statusEl.hasAttribute("aria-busy"), false);
+  }
+
+  // 1. selectAlpha() triggers loading announcement, aria-busy on #correlation-results only, and non-stale empty text.
   alphaSelect.value = "a1";
   await alphaSelect.dispatch("change");
   await flush();
 
   assert.equal(pendingCorrelations.length, 1);
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
   assert.equal(statusEl.textContent, "Checking correlations for latest saved version…");
   assert.equal(statusEl.classList.contains("live-hidden"), false);
   assert.equal(emptyEl.textContent, "Checking correlations for latest saved version…");
@@ -469,7 +499,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await flush();
   await flush();
 
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "Correlations loaded: 1 blocking submission");
   assert.equal(statusEl.classList.contains("live-hidden"), false);
   assert.equal(contextEl.hidden, false);
@@ -481,7 +511,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   assert.equal(pendingCorrelations.length, 2);
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
   assert.equal(statusEl.textContent, "Checking correlations for latest saved version…");
 
   pendingCorrelations[1].gate.resolve(jsonResponse([
@@ -491,7 +521,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await flush();
   await flush();
 
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "Correlations loaded: 2 checked, none blocking");
   assert.equal(statusEl.classList.contains("live-hidden"), false);
 
@@ -500,11 +530,12 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   assert.equal(pendingCorrelations.length, 3);
+  assertBusyState(true);
   pendingCorrelations[2].gate.resolve(jsonResponse({detail: "Correlation backend failed"}, 500));
   await flush();
   await flush();
 
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "");
   assert.equal(statusEl.classList.contains("live-hidden"), true);
   assert.equal(errorEl.textContent, "Correlation backend failed");
@@ -518,7 +549,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await flush();
   const reqA2 = pendingCorrelations[3];
   assert.equal(reqA2.alphaId, "a2");
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   alphaSelect.value = "a1";
   await alphaSelect.dispatch("change");
@@ -527,10 +558,11 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   assert.equal(errorEl.textContent, "");
   assert.equal(pendingCorrelations.length, 5);
   assert.equal(pendingCorrelations[4].alphaId, "a1");
+  assertBusyState(true);
   pendingCorrelations[4].gate.resolve(jsonResponse([]));
   await flush();
   await flush();
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "Correlations loaded: none available");
   assert.equal(emptyEl.hidden, false);
   assert.equal(emptyEl.textContent, "No correlations available for this check.");
@@ -540,13 +572,13 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   const reqBeforeEval = pendingCorrelations[5];
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   await elements.get("run").dispatch("click");
   await flush();
   await flush();
   assert.equal(reqBeforeEval.aborted, true);
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "");
   assert.equal(statusEl.classList.contains("live-hidden"), true);
   assert.equal(contextEl.textContent, "Last run");
@@ -556,13 +588,13 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   const reqBeforeSave = pendingCorrelations[6];
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   await elements.get("save-version").dispatch("click");
   await flush();
   await flush();
   assert.equal(reqBeforeSave.aborted, true);
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "");
   assert.equal(statusEl.classList.contains("live-hidden"), true);
   assert.equal(errorEl.textContent, "");
@@ -572,13 +604,13 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   const reqBeforeReset = pendingCorrelations[7];
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   await elements.get("new-alpha").dispatch("click");
   await flush();
   await flush();
   assert.equal(reqBeforeReset.aborted, true);
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "");
   assert.equal(statusEl.classList.contains("live-hidden"), true);
   assert.equal(errorEl.textContent, "");
@@ -590,7 +622,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   const reqDuringPatch = pendingCorrelations[8];
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   elements.get("alpha-name").value = "Alpha One Renamed";
   await elements.get("alpha-name").dispatch("input");
@@ -598,15 +630,31 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await flush();
   await flush();
   assert.equal(reqDuringPatch.aborted, false);
+  assertBusyState(true);
 
   reqDuringPatch.gate.resolve(jsonResponse([
     {id: "sub-1", name: "Submitted A", correlation: 0.42, blocking: false},
   ]));
   await flush();
   await flush();
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "Correlations loaded: 1 checked, none blocking");
   assert.equal(tableWrap.hidden, false);
+
+  // 10. Missing #correlation-results element in partial DOM fixture does not throw.
+  const missingSandbox = {
+    ...sandbox,
+    document: {
+      ...document,
+      getElementById(id) { return id === "correlation-results" ? null : (elements.get(id) ?? null); },
+    },
+  };
+  missingSandbox.globalThis = missingSandbox;
+  vm.runInNewContext(source, missingSandbox, {filename: "app.js"});
+  assert.doesNotThrow(() => missingSandbox.setCorrelationBusy(true));
+  assert.doesNotThrow(() => missingSandbox.setCorrelationBusy(false));
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.hasAttribute("aria-busy"), false);
 })().catch(err => {
   console.error(err);
   process.exit(1);
@@ -1046,9 +1094,30 @@ def test_draft_authoring_workflow_simulates_once_and_preserves_preview(storage, 
         assert sim_calls == 1
 
 
+def _signal_single_flight_waiters(monkeypatch, sim_module):
+    """Return an Event set once a request blocks as a single-flight waiter (deterministic, no sleeps)."""
+    from threading import Event
+
+    waiting = Event()
+
+    class _SignallingEvent(Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    class _SignallingFlight(sim_module._InFlight):
+        __slots__ = ()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.done = _SignallingEvent()
+
+    monkeypatch.setattr(sim_module, "_InFlight", _SignallingFlight)
+    return waiting
+
+
 def test_concurrent_correlations_and_evaluate_coalesce_via_single_flight(storage, monkeypatch):
     from threading import Event
-    import time
     import alphalab.dashboard.simulation as sim_module
 
     orig_sim = sim_module.simulate
@@ -1075,12 +1144,13 @@ def test_concurrent_correlations_and_evaluate_coalesce_via_single_flight(storage
         assert browser.post(f"{draft_path}/versions", json=draft_query).status_code == 201
 
         monkeypatch.setattr(sim_module, "simulate", gated_sim)
+        waiting = _signal_single_flight_waiters(monkeypatch, sim_module)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             corr_future = pool.submit(browser.get, f"{draft_path}/correlations")
             assert entered.wait(timeout=5.0)
             eval_future = pool.submit(browser.post, "/api/evaluate", json=draft_query)
-            time.sleep(0.05)
+            assert waiting.wait(timeout=5.0), "evaluate never joined the in-flight simulation"
             release.set()
 
             corr_resp = corr_future.result(timeout=5.0)
@@ -1117,25 +1187,33 @@ def test_simulation_cache_hit_skips_global_lock_and_preserves_preview_contract(s
         res_cold, preview_cold = sim.run(req, preview=False)
         assert preview_cold == []
 
-        # Holding sim._lock must NOT block cache hits (direct or via HTTP /correlations)
-        with sim._lock:
-            res_hit, preview_hit = sim.run(req, preview=True)
-            assert res_hit is res_cold
-            assert [row.name for row in preview_hit] == ["Expression output", "signal"]
+        # Holding sim._lock must NOT block cache hits (direct or via HTTP /correlations). Run the hits on a
+        # daemon thread with a timeout so a regression fails instead of hanging CI.
+        outcome: dict[str, object] = {}
 
+        def hits() -> None:
+            res_hit, preview_hit = sim.run(req, preview=True)
+            outcome["same"] = res_hit is res_cold
+            outcome["names"] = [row.name for row in preview_hit]
             # Mutating returned preview list must not corrupt the cached tuple
             preview_hit.clear()
             _, preview_again = sim.run(req, preview=True)
-            assert [row.name for row in preview_again] == ["Expression output", "signal"]
-
+            outcome["names_again"] = [row.name for row in preview_again]
             corr_resp = browser.get(f"{draft_path}/correlations")
-            assert corr_resp.status_code == 200
-            assert corr_resp.json() == []
+            outcome["corr"] = (corr_resp.status_code, corr_resp.json())
+
+        with sim._lock:
+            worker = threading.Thread(target=hits, daemon=True)
+            worker.start()
+            worker.join(timeout=30.0)
+            assert not worker.is_alive(), "cache hit blocked on the global simulation lock"
+        assert outcome["same"] is True
+        assert outcome["names"] == outcome["names_again"] == ["Expression output", "signal"]
+        assert outcome["corr"] == (200, [])
 
 
 def test_single_flight_error_propagates_without_caching_or_deadlock(storage, monkeypatch):
     from threading import Event
-    import time
     from alphalab.dsl import AlphaError
     import alphalab.dashboard.simulation as sim_module
 
@@ -1157,12 +1235,13 @@ def test_single_flight_error_propagates_without_caching_or_deadlock(storage, mon
 
     sim = sim_module.DashboardSimulation(storage, CONVENTIONS)
     req = sim_module.EvaluationRequest(**QUERY)
+    waiting = _signal_single_flight_waiters(monkeypatch, sim_module)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(sim.run, req, preview=False)
         assert entered.wait(timeout=5.0)
         f2 = pool.submit(sim.run, req, preview=True)
-        time.sleep(0.05)
+        assert waiting.wait(timeout=5.0), "second run never joined the in-flight simulation"
         release.set()
 
         with pytest.raises(AlphaError, match="simulated failure"):
@@ -1236,6 +1315,42 @@ def test_simulation_cache_lru_eviction_by_entries_and_bytes(storage, monkeypatch
     assert len(byte_sim._cache) == 1
     assert byte_sim._cache.evictions == 1
     assert byte_sim._cache.bytes <= byte_sim._cache.max_bytes
+
+
+def test_group_backfill_high_cardinality_returns_422_and_categorical_returns_200(tmp_path):
+    from datetime import timedelta
+    import numpy as np
+
+    n_days, n_secs = 100, 50  # 5,000 distinct continuous values (> 4096 cap)
+    days = [date(2023, 1, 2) + timedelta(days=i) for i in range(n_days)]
+    sec_ids = tuple(range(1, n_secs + 1))
+    rng = np.random.default_rng(123)
+    close = (np.arange(n_days * n_secs, dtype=np.float64).reshape(n_days, n_secs) * 0.01 + 10.0).tolist()
+    returns = (rng.standard_normal((n_days, n_secs)) * 0.01).tolist()
+    sector = [[float(j % 5) for j in range(n_secs)] for _ in range(n_days)]
+
+    lake = tmp_path / "lake" / "alphalab"
+    write_calendar(lake, days + [days[-1] + timedelta(days=1)])
+    put_universe(lake, "TOP3000", [(day, sec) for day in days for sec in sec_ids])
+    put_matrix(lake, "close", days, close, sec_ids=sec_ids)
+    put_matrix(lake, "returns", days, returns, sec_ids=sec_ids)
+    put_matrix(lake, "sector", days, sector, sec_ids=sec_ids)
+
+    base_query = {
+        "universe": "TOP3000",
+        "startDate": days[0].isoformat(),
+        "endDate": days[-1].isoformat(),
+    }
+    with TestClient(create_app(tmp_path, conventions=CONVENTIONS), base_url=ORIGIN) as browser:
+        ok = browser.post("/api/evaluate", json={**base_query, "expression": "group_backfill(returns, sector, 5)"})
+        assert ok.status_code == 200, ok.text
+
+        rejected = browser.post("/api/evaluate", json={**base_query, "expression": "group_backfill(returns, close, 5)"})
+        assert rejected.status_code == 422, rejected.text
+        assert "cardinality" in rejected.json()["detail"].lower()
+
+        rowwise = browser.post("/api/evaluate", json={**base_query, "expression": "group_neutralize(returns, close)"})
+        assert rowwise.status_code == 200, rowwise.text
 
 
 
