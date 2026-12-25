@@ -26,6 +26,7 @@ import os
 import re
 from collections import OrderedDict
 from collections.abc import Collection, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from datetime import date
 from io import BytesIO
@@ -54,6 +55,7 @@ VOLUME_FIELDS = ("volume", "adv20", "sharesout")
 RANKED_UNIVERSES = ("TOP3000", "TOP2000", "TOP1000", "TOP500", "TOP200")  # built under a UniverseRule
 UNIVERSES = (*RANKED_UNIVERSES, "TOPSP500")  # TOPSP500: CRSP membership, valid through its meta's coverage_end
 _YEAR_CACHE = 48
+_MAX_YEAR_WORKERS = 4
 _WINDOW_CACHE = 6
 _DERIVED_CACHE = 12
 _FRAME_CACHE_BYTES = 512 * 2**20
@@ -566,16 +568,101 @@ class FeatureStore:
         of the window without a session, before or after the calendar, is never read)."""
         return _session_years(self._sessions(start, end))
 
-    def _year(self, field: str, year: int, keep: bool = True):
-        def make():
-            path = self._file(field, f"year={year}.parquet")
-            if not path.exists():
-                self._check_pin(path.relative_to(self.root).as_posix(), path)
-                return None
-            df = self._read_parquet(path)
-            return _read(path.relative_to(self.root).as_posix(), lambda: _matrix(df))  # a decoding error names it
+    def _decode_year(self, path: Path):
+        if not path.exists():
+            self._check_pin(path.relative_to(self.root).as_posix(), path)
+            return None
+        df = self._read_parquet(path)
+        return _read(path.relative_to(self.root).as_posix(), lambda: _matrix(df))  # a decoding error names it
 
-        return self._sources.years.lookup((field, year), make, keep)
+    def _load_year(self, field: str, year: int):
+        return self._decode_year(self._file(field, f"year={year}.parquet"))
+
+    def _year(self, field: str, year: int, keep: bool = True):
+        return self._sources.years.lookup((field, year), lambda: self._load_year(field, year), keep)
+
+    def _years(self, field: str, years: Iterable[int], keep: bool = True) -> Iterable:
+        """Load ``years`` of ``field`` in ascending order, decoding multiple uncached years concurrently.
+
+        Cache lookups/updates and (when ``self._client`` is set) mirror downloads stay on the calling thread;
+        the earliest failing year's exception is always re-raised. With ``keep=False`` (lean mode) years are
+        decoded lazily one at a time, so at most one decoded year is alive while the caller consumes it.
+        """
+        year_list = list(years)
+        if not year_list:
+            return []
+        if not keep:
+            return (self._year(field, y, keep=False) for y in year_list)
+        cache = self._sources.years
+        hits: dict[int, object] = {}
+        misses: list[int] = []
+        seen: set[int] = set()
+        for y in year_list:
+            key = (field, y)
+            if key in cache:
+                hits[y] = cache[key]
+            elif y not in seen:
+                seen.add(y)
+                misses.append(y)
+        if len(misses) <= 1:
+            return [self._year(field, y, keep=keep) for y in year_list]
+
+        paths: dict[int, Path] | None = None
+        file_err: tuple[int, Exception] | None = None
+        if self._client is not None:
+            paths = {}
+            for y in misses:
+                try:
+                    paths[y] = self._file(field, f"year={y}.parquet")
+                except Exception as exc:
+                    file_err = (y, exc)
+                    break
+
+        work_years = misses if paths is None else list(paths)
+        max_workers = min(len(work_years), max(1, min(_MAX_YEAR_WORKERS, os.cpu_count() or 1)))
+        decoded: dict[int, object] = {}
+        errors: dict[int, Exception] = {}
+
+        if max_workers <= 1:
+            for y in work_years:
+                try:
+                    decoded[y] = self._load_year(field, y) if paths is None else self._decode_year(paths[y])
+                except Exception as exc:
+                    errors[y] = exc
+                    break
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = (
+                    {y: pool.submit(self._load_year, field, y) for y in work_years}
+                    if paths is None
+                    else {y: pool.submit(self._decode_year, paths[y]) for y in work_years}
+                )
+                for y in work_years:
+                    try:
+                        decoded[y] = futures[y].result()
+                    except Exception as exc:
+                        errors[y] = exc
+                        break
+
+        out: list = []
+        for y in year_list:
+            key = (field, y)
+            if y in hits:
+                if key in cache:
+                    cache.move_to_end(key)
+                out.append(hits[y])
+                continue
+            if y in errors:
+                raise errors[y]
+            if file_err is not None and y == file_err[0]:
+                raise file_err[1]
+            val = decoded[y]
+            if keep:
+                cache[key] = val
+                if len(cache) > cache.size:
+                    cache.popitem(last=False)
+            out.append(val)
+        return out
 
     def _uyear(self, name: str, year: int, keep: bool = True):
         def make():
@@ -627,8 +714,7 @@ class FeatureStore:
         first, last = np.full(len(cols), np.nan), np.full(len(cols), np.nan)
         if not len(cols):
             return first, last
-        for y in _session_years(after):
-            yr = self._year(field, y, keep=not self.lean)
+        for yr in self._years(field, _session_years(after), keep=not self.lean):
             if yr is None:
                 continue
             dates, sec, vals, _ = yr
@@ -691,8 +777,7 @@ class FeatureStore:
             sessions, cols = self._window(start, end)
             out = np.full((len(sessions), len(cols)), np.nan, order=order)
             dtype = None
-            for y in _session_years(sessions):
-                yr = self._year(field, y, keep=not self.lean)
+            for yr in self._years(field, _session_years(sessions), keep=not self.lean):
                 if yr is None:
                     continue
                 dates, sec, vals, dt = yr
