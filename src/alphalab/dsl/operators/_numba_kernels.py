@@ -1522,6 +1522,57 @@ def transpose_c_to_f_float64(arr: np.ndarray) -> np.ndarray:
     return out_t
 
 
+@njit(cache=True)
+def _next_pow2(n: int) -> int:
+    """Return the smallest power of 2 >= n (at least 16)."""
+    p = 16
+    while p < n:
+        p <<= 1
+    return p
+
+
+@njit(cache=True)
+def _compact_row_groups(
+    groups: np.ndarray,
+    row: int,
+    n_cols: int,
+    local_gids: np.ndarray,
+    ht_keys: np.ndarray,
+    ht_vals: np.ndarray,
+    ht_used: np.ndarray,
+    ht_mask: int,
+) -> int:
+    """Map non-negative group IDs in a single row to dense local IDs 0..local_k-1 (local_k <= n_cols).
+
+    ht_keys must be all -1 on entry and is restored to all -1 on exit in O(local_k) time.
+    """
+    local_k = 0
+    mask_i64 = np.int64(ht_mask)
+    mult_i64 = np.int64(2654435761)
+    for j in range(n_cols):
+        gid = groups[row, j]
+        if gid < 0:
+            local_gids[j] = -1
+            continue
+        slot = np.intp((np.int64(gid) * mult_i64) & mask_i64)
+        while True:
+            k = ht_keys[slot]
+            if k == gid:
+                local_gids[j] = ht_vals[slot]
+                break
+            if k == -1:
+                ht_keys[slot] = gid
+                ht_vals[slot] = local_k
+                ht_used[local_k] = slot
+                local_gids[j] = local_k
+                local_k += 1
+                break
+            slot = (slot + 1) & ht_mask
+    for u in range(local_k):
+        ht_keys[ht_used[u]] = -1
+    return local_k
+
+
 @njit(cache=True, parallel=True)
 def group_neutralize_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     """Subtract group mean from each value, row by row."""
@@ -1550,52 +1601,90 @@ def group_neutralize_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                     result[i, j] = np.nan
             continue
 
-        cap = chunk_max_gid + 1
-        group_sum = np.zeros(cap, dtype=np.float64)
-        group_count = np.zeros(cap, dtype=np.int32)
-        group_mean = np.empty(cap, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            cap = chunk_max_gid + 1
+            group_sum = np.zeros(cap, dtype=np.float64)
+            group_count = np.zeros(cap, dtype=np.int32)
+            group_mean = np.empty(cap, dtype=np.float64)
 
-        for i in range(start, end):
-            max_gid = -1
-            for j in range(n_cols):
-                gid = groups[i, j]
-                if gid > max_gid:
-                    max_gid = gid
-                val = values[i, j]
-                if gid >= 0 and not np.isnan(val):
-                    group_sum[gid] += val
-                    group_count[gid] += 1
-
-            if max_gid < 0:
+            for i in range(start, end):
+                max_gid = -1
                 for j in range(n_cols):
-                    result[i, j] = np.nan
-                continue
+                    gid = groups[i, j]
+                    if gid > max_gid:
+                        max_gid = gid
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        group_sum[gid] += val
+                        group_count[gid] += 1
 
-            n_groups = max_gid + 1
-            for g in range(n_groups):
-                if group_count[g] > 0:
-                    group_mean[g] = group_sum[g] / group_count[g]
-                else:
-                    group_mean[g] = np.nan
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
 
-            for j in range(n_cols):
-                gid = groups[i, j]
-                val = values[i, j]
-                if gid >= 0 and not np.isnan(val):
-                    result[i, j] = val - group_mean[gid]
-                else:
-                    result[i, j] = np.nan
+                n_groups = max_gid + 1
+                for g in range(n_groups):
+                    if group_count[g] > 0:
+                        group_mean[g] = group_sum[g] / group_count[g]
+                    else:
+                        group_mean[g] = np.nan
 
-            if n_groups <= n_cols:
+                for j in range(n_cols):
+                    gid = groups[i, j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        result[i, j] = val - group_mean[gid]
+                    else:
+                        result[i, j] = np.nan
+
                 for g in range(n_groups):
                     group_sum[g] = 0.0
                     group_count[g] = 0
-            else:
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            group_sum = np.zeros(n_cols, dtype=np.float64)
+            group_count = np.zeros(n_cols, dtype=np.int32)
+            group_mean = np.empty(n_cols, dtype=np.float64)
+
+            for i in range(start, end):
+                local_k = _compact_row_groups(
+                    groups, i, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
+
                 for j in range(n_cols):
-                    gid = groups[i, j]
-                    if gid >= 0:
-                        group_sum[gid] = 0.0
-                        group_count[gid] = 0
+                    gid = local_gids[j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        group_sum[gid] += val
+                        group_count[gid] += 1
+
+                for g in range(local_k):
+                    if group_count[g] > 0:
+                        group_mean[g] = group_sum[g] / group_count[g]
+                    else:
+                        group_mean[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        result[i, j] = val - group_mean[gid]
+                    else:
+                        result[i, j] = np.nan
+
+                for g in range(local_k):
+                    group_sum[g] = 0.0
+                    group_count[g] = 0
 
     return result
 
@@ -1628,73 +1717,130 @@ def group_zscore_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                     result[i, j] = np.nan
             continue
 
-        cap = chunk_max_gid + 1
-        group_sum = np.zeros(cap, dtype=np.float64)
-        group_sum_sq_dev = np.zeros(cap, dtype=np.float64)
-        group_count = np.zeros(cap, dtype=np.int32)
-        group_mean = np.empty(cap, dtype=np.float64)
-        group_std = np.empty(cap, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            cap = chunk_max_gid + 1
+            group_sum = np.zeros(cap, dtype=np.float64)
+            group_sum_sq_dev = np.zeros(cap, dtype=np.float64)
+            group_count = np.zeros(cap, dtype=np.int32)
+            group_mean = np.empty(cap, dtype=np.float64)
+            group_std = np.empty(cap, dtype=np.float64)
 
-        for i in range(start, end):
-            max_gid = -1
-            for j in range(n_cols):
-                gid = groups[i, j]
-                if gid > max_gid:
-                    max_gid = gid
-                val = values[i, j]
-                if gid >= 0 and not np.isnan(val):
-                    group_sum[gid] += val
-                    group_count[gid] += 1
-
-            if max_gid < 0:
+            for i in range(start, end):
+                max_gid = -1
                 for j in range(n_cols):
-                    result[i, j] = np.nan
-                continue
+                    gid = groups[i, j]
+                    if gid > max_gid:
+                        max_gid = gid
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        group_sum[gid] += val
+                        group_count[gid] += 1
 
-            n_groups = max_gid + 1
-            for g in range(n_groups):
-                if group_count[g] > 0:
-                    group_mean[g] = group_sum[g] / group_count[g]
-                else:
-                    group_mean[g] = np.nan
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
 
-            for j in range(n_cols):
-                gid = groups[i, j]
-                val = values[i, j]
-                if gid >= 0 and not np.isnan(val):
-                    diff = val - group_mean[gid]
-                    group_sum_sq_dev[gid] += diff * diff
+                n_groups = max_gid + 1
+                for g in range(n_groups):
+                    if group_count[g] > 0:
+                        group_mean[g] = group_sum[g] / group_count[g]
+                    else:
+                        group_mean[g] = np.nan
 
-            for g in range(n_groups):
-                if group_count[g] > 0:
-                    group_std[g] = np.sqrt(group_sum_sq_dev[g] / group_count[g])
-                else:
-                    group_std[g] = np.nan
+                for j in range(n_cols):
+                    gid = groups[i, j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        diff = val - group_mean[gid]
+                        group_sum_sq_dev[gid] += diff * diff
 
-            for j in range(n_cols):
-                gid = groups[i, j]
-                val = values[i, j]
-                if gid >= 0 and not np.isnan(val):
-                    std = group_std[gid]
-                    if std > 0:
-                        result[i, j] = (val - group_mean[gid]) / std
+                for g in range(n_groups):
+                    if group_count[g] > 0:
+                        group_std[g] = np.sqrt(group_sum_sq_dev[g] / group_count[g])
+                    else:
+                        group_std[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = groups[i, j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        std = group_std[gid]
+                        if std > 0:
+                            result[i, j] = (val - group_mean[gid]) / std
+                        else:
+                            result[i, j] = np.nan
                     else:
                         result[i, j] = np.nan
-                else:
-                    result[i, j] = np.nan
 
-            if n_groups <= n_cols:
                 for g in range(n_groups):
                     group_sum[g] = 0.0
                     group_sum_sq_dev[g] = 0.0
                     group_count[g] = 0
-            else:
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            group_sum = np.zeros(n_cols, dtype=np.float64)
+            group_sum_sq_dev = np.zeros(n_cols, dtype=np.float64)
+            group_count = np.zeros(n_cols, dtype=np.int32)
+            group_mean = np.empty(n_cols, dtype=np.float64)
+            group_std = np.empty(n_cols, dtype=np.float64)
+
+            for i in range(start, end):
+                local_k = _compact_row_groups(
+                    groups, i, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
+
                 for j in range(n_cols):
-                    gid = groups[i, j]
-                    if gid >= 0:
-                        group_sum[gid] = 0.0
-                        group_sum_sq_dev[gid] = 0.0
-                        group_count[gid] = 0
+                    gid = local_gids[j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        group_sum[gid] += val
+                        group_count[gid] += 1
+
+                for g in range(local_k):
+                    if group_count[g] > 0:
+                        group_mean[g] = group_sum[g] / group_count[g]
+                    else:
+                        group_mean[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        diff = val - group_mean[gid]
+                        group_sum_sq_dev[gid] += diff * diff
+
+                for g in range(local_k):
+                    if group_count[g] > 0:
+                        group_std[g] = np.sqrt(group_sum_sq_dev[g] / group_count[g])
+                    else:
+                        group_std[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        std = group_std[gid]
+                        if std > 0:
+                            result[i, j] = (val - group_mean[gid]) / std
+                        else:
+                            result[i, j] = np.nan
+                    else:
+                        result[i, j] = np.nan
+
+                for g in range(local_k):
+                    group_sum[g] = 0.0
+                    group_sum_sq_dev[g] = 0.0
+                    group_count[g] = 0
 
     return result
 
@@ -1727,51 +1873,88 @@ def group_scale_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                     result[i, j] = np.nan
             continue
 
-        cap = chunk_max_gid + 1
-        group_min = np.full(cap, np.inf, dtype=np.float64)
-        group_max = np.full(cap, -np.inf, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            cap = chunk_max_gid + 1
+            group_min = np.full(cap, np.inf, dtype=np.float64)
+            group_max = np.full(cap, -np.inf, dtype=np.float64)
 
-        for i in range(start, end):
-            max_gid = -1
-            for j in range(n_cols):
-                gid = groups[i, j]
-                if gid > max_gid:
-                    max_gid = gid
-                val = values[i, j]
-                if gid >= 0 and not np.isnan(val):
-                    if val < group_min[gid]:
-                        group_min[gid] = val
-                    if val > group_max[gid]:
-                        group_max[gid] = val
-
-            if max_gid < 0:
+            for i in range(start, end):
+                max_gid = -1
                 for j in range(n_cols):
-                    result[i, j] = np.nan
-                continue
+                    gid = groups[i, j]
+                    if gid > max_gid:
+                        max_gid = gid
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        if val < group_min[gid]:
+                            group_min[gid] = val
+                        if val > group_max[gid]:
+                            group_max[gid] = val
 
-            n_groups = max_gid + 1
-            for j in range(n_cols):
-                gid = groups[i, j]
-                val = values[i, j]
-                if gid >= 0 and not np.isnan(val):
-                    rng = group_max[gid] - group_min[gid]
-                    if rng > 0:
-                        result[i, j] = (val - group_min[gid]) / rng
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
+
+                n_groups = max_gid + 1
+                for j in range(n_cols):
+                    gid = groups[i, j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        rng = group_max[gid] - group_min[gid]
+                        if rng > 0:
+                            result[i, j] = (val - group_min[gid]) / rng
+                        else:
+                            result[i, j] = np.nan
                     else:
                         result[i, j] = np.nan
-                else:
-                    result[i, j] = np.nan
 
-            if n_groups <= n_cols:
                 for g in range(n_groups):
                     group_min[g] = np.inf
                     group_max[g] = -np.inf
-            else:
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            group_min = np.full(n_cols, np.inf, dtype=np.float64)
+            group_max = np.full(n_cols, -np.inf, dtype=np.float64)
+
+            for i in range(start, end):
+                local_k = _compact_row_groups(
+                    groups, i, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
+
                 for j in range(n_cols):
-                    gid = groups[i, j]
-                    if gid >= 0:
-                        group_min[gid] = np.inf
-                        group_max[gid] = -np.inf
+                    gid = local_gids[j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        if val < group_min[gid]:
+                            group_min[gid] = val
+                        if val > group_max[gid]:
+                            group_max[gid] = val
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = values[i, j]
+                    if gid >= 0 and not np.isnan(val):
+                        rng = group_max[gid] - group_min[gid]
+                        if rng > 0:
+                            result[i, j] = (val - group_min[gid]) / rng
+                        else:
+                            result[i, j] = np.nan
+                    else:
+                        result[i, j] = np.nan
+
+                for g in range(local_k):
+                    group_min[g] = np.inf
+                    group_max[g] = -np.inf
 
     return result
 
@@ -1805,41 +1988,149 @@ def group_extreme_rows(values: np.ndarray, groups: np.ndarray, minimum: bool) ->
                     result[i, j] = np.nan
             continue
 
-        cap = chunk_max_gid + 1
-        extreme = np.full(cap, default, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            cap = chunk_max_gid + 1
+            extreme = np.full(cap, default, dtype=np.float64)
 
-        for i in range(start, end):
-            max_gid = -1
-            for j in range(n_cols):
-                group, value = groups[i, j], values[i, j]
-                if group > max_gid:
-                    max_gid = group
-                if group >= 0 and (value < extreme[group] if minimum else value > extreme[group]):
-                    extreme[group] = value
-
-            if max_gid < 0:
+            for i in range(start, end):
+                max_gid = -1
                 for j in range(n_cols):
-                    result[i, j] = np.nan
-                continue
+                    group, value = groups[i, j], values[i, j]
+                    if group > max_gid:
+                        max_gid = group
+                    if group >= 0 and (value < extreme[group] if minimum else value > extreme[group]):
+                        extreme[group] = value
 
-            n_groups = max_gid + 1
-            for j in range(n_cols):
-                group = groups[i, j]
-                if group >= 0 and extreme[group] != default:
-                    result[i, j] = extreme[group]
-                else:
-                    result[i, j] = np.nan
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
 
-            if n_groups <= n_cols:
-                for g in range(n_groups):
-                    extreme[g] = default
-            else:
+                n_groups = max_gid + 1
                 for j in range(n_cols):
                     group = groups[i, j]
-                    if group >= 0:
-                        extreme[group] = default
+                    if group >= 0 and extreme[group] != default:
+                        result[i, j] = extreme[group]
+                    else:
+                        result[i, j] = np.nan
+
+                for g in range(n_groups):
+                    extreme[g] = default
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            extreme = np.full(n_cols, default, dtype=np.float64)
+
+            for i in range(start, end):
+                local_k = _compact_row_groups(
+                    groups, i, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
+
+                for j in range(n_cols):
+                    group, value = local_gids[j], values[i, j]
+                    if group >= 0 and (value < extreme[group] if minimum else value > extreme[group]):
+                        extreme[group] = value
+
+                for j in range(n_cols):
+                    group = local_gids[j]
+                    if group >= 0 and extreme[group] != default:
+                        result[i, j] = extreme[group]
+                    else:
+                        result[i, j] = np.nan
+
+                for g in range(local_k):
+                    extreme[g] = default
 
     return result
+
+
+@njit(cache=True)
+def _rank_row_with_gids(
+    values: np.ndarray,
+    row: int,
+    row_gids: np.ndarray,
+    n_cols: int,
+    n_groups: int,
+    result: np.ndarray,
+) -> None:
+    """Rank finite values within dense local/global group IDs 0..n_groups-1 for one row."""
+    group_count = np.zeros(n_groups, dtype=np.int32)
+    for j in range(n_cols):
+        gid = row_gids[j]
+        val = values[row, j]
+        if gid >= 0 and not np.isnan(val):
+            group_count[gid] += 1
+
+    group_start = np.zeros(n_groups + 1, dtype=np.int32)
+    for g in range(n_groups):
+        group_start[g + 1] = group_start[g] + group_count[g]
+
+    total_valid = group_start[n_groups]
+    if total_valid == 0:
+        for j in range(n_cols):
+            result[row, j] = np.nan
+        return
+
+    group_vals = np.empty(total_valid, dtype=np.float64)
+    group_cols = np.empty(total_valid, dtype=np.int32)
+    group_pos = np.zeros(n_groups, dtype=np.int32)
+
+    for j in range(n_cols):
+        gid = row_gids[j]
+        val = values[row, j]
+        if gid >= 0 and not np.isnan(val):
+            pos = group_start[gid] + group_pos[gid]
+            group_vals[pos] = val
+            group_cols[pos] = j
+            group_pos[gid] += 1
+
+    for g in range(n_groups):
+        start = group_start[g]
+        end = group_start[g + 1]
+        count = end - start
+
+        if count == 0:
+            continue
+        elif count == 1:
+            result[row, group_cols[start]] = 0.5
+            continue
+
+        group_slice_vals = group_vals[start:end]
+        group_slice_cols = group_cols[start:end]
+
+        if count <= 32:
+            for k in range(1, count):
+                key_val = group_slice_vals[k]
+                key_col = group_slice_cols[k]
+                m = k - 1
+                while m >= 0 and group_slice_vals[m] > key_val:
+                    group_slice_vals[m + 1] = group_slice_vals[m]
+                    group_slice_cols[m + 1] = group_slice_cols[m]
+                    m -= 1
+                group_slice_vals[m + 1] = key_val
+                group_slice_cols[m + 1] = key_col
+
+            for k in range(count):
+                col = group_slice_cols[k]
+                result[row, col] = k / (count - 1)
+        else:
+            order = np.argsort(group_slice_vals, kind="mergesort")
+            for k in range(count):
+                col = group_slice_cols[order[k]]
+                result[row, col] = k / (count - 1)
+
+    for j in range(n_cols):
+        gid = row_gids[j]
+        if gid < 0 or np.isnan(values[row, j]):
+            result[row, j] = np.nan
 
 
 @njit(cache=True, parallel=True)
@@ -1851,9 +2142,10 @@ def group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     """
     n_rows, n_cols = values.shape
     result = np.empty_like(values)
+    if n_rows == 0 or n_cols == 0:
+        return result
 
     for i in prange(n_rows):
-        # Find max group id
         max_gid = -1
         for j in range(n_cols):
             if groups[i, j] > max_gid:
@@ -1864,87 +2156,23 @@ def group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                 result[i, j] = np.nan
             continue
 
-        n_groups = max_gid + 1
-
-        # Count valid values per group and collect indices
-        group_count = np.zeros(n_groups, dtype=np.int32)
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                group_count[gid] += 1
-
-        # For each group, collect (value, col_idx) pairs, sort, assign ranks
-        # We process all columns and use group membership to assign ranks
-        group_start = np.zeros(n_groups + 1, dtype=np.int32)
-        for g in range(n_groups):
-            group_start[g + 1] = group_start[g] + group_count[g]
-
-        total_valid = group_start[n_groups]
-        if total_valid == 0:
-            for j in range(n_cols):
-                result[i, j] = np.nan
-            continue
-
-        # Collect values and indices per group
-        group_vals = np.empty(total_valid, dtype=np.float64)
-        group_cols = np.empty(total_valid, dtype=np.int32)
-        group_pos = np.zeros(n_groups, dtype=np.int32)  # Current position in each group
-
-        for j in range(n_cols):
-            gid = groups[i, j]
-            val = values[i, j]
-            if gid >= 0 and not np.isnan(val):
-                pos = group_start[gid] + group_pos[gid]
-                group_vals[pos] = val
-                group_cols[pos] = j
-                group_pos[gid] += 1
-
-        # Sort each group and assign ranks
-        for g in range(n_groups):
-            start = group_start[g]
-            end = group_start[g + 1]
-            count = end - start
-
-            if count == 0:
-                continue
-            elif count == 1:
-                result[i, group_cols[start]] = 0.5
-                continue
-
-            # Sort indices by value within this group
-            group_slice_vals = group_vals[start:end]
-            group_slice_cols = group_cols[start:end]
-
-            if count <= 32:
-                # In-place insertion sort avoids heap allocation for small groups
-                for k in range(1, count):
-                    key_val = group_slice_vals[k]
-                    key_col = group_slice_cols[k]
-                    m = k - 1
-                    while m >= 0 and group_slice_vals[m] > key_val:
-                        group_slice_vals[m + 1] = group_slice_vals[m]
-                        group_slice_cols[m + 1] = group_slice_cols[m]
-                        m -= 1
-                    group_slice_vals[m + 1] = key_val
-                    group_slice_cols[m + 1] = key_col
-
-                # Assign ranks based on sorted order
-                for k in range(count):
-                    col = group_slice_cols[k]
-                    result[i, col] = k / (count - 1)
+        if max_gid < n_cols:
+            _rank_row_with_gids(values, i, groups[i], n_cols, max_gid + 1, result)
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            local_k = _compact_row_groups(
+                groups, i, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+            )
+            if local_k == 0:
+                for j in range(n_cols):
+                    result[i, j] = np.nan
             else:
-                # Stable mergesort preserves left-to-right column order on ties
-                order = np.argsort(group_slice_vals, kind="mergesort")
-                for k in range(count):
-                    col = group_slice_cols[order[k]]
-                    result[i, col] = k / (count - 1)
-
-        # Handle NaN/invalid
-        for j in range(n_cols):
-            gid = groups[i, j]
-            if gid < 0 or np.isnan(values[i, j]):
-                result[i, j] = np.nan
+                _rank_row_with_gids(values, i, local_gids, n_cols, local_k, result)
 
     return result
 
@@ -1981,52 +2209,90 @@ def group_mean_rows(
                     result[i, j] = np.nan
             continue
 
-        cap = chunk_max_gid + 1
-        weighted_sum = np.zeros(cap, dtype=np.float64)
-        weight_sum = np.zeros(cap, dtype=np.float64)
-        group_mean = np.empty(cap, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            cap = chunk_max_gid + 1
+            weighted_sum = np.zeros(cap, dtype=np.float64)
+            weight_sum = np.zeros(cap, dtype=np.float64)
+            group_mean = np.empty(cap, dtype=np.float64)
 
-        for i in range(start, end):
-            max_gid = -1
-            for j in range(n_cols):
-                gid = groups[i, j]
-                if gid > max_gid:
-                    max_gid = gid
-                val = values[i, j]
-                w = weights[i, j]
-                if gid >= 0 and not np.isnan(val) and not np.isnan(w):
-                    weighted_sum[gid] += val * w
-                    weight_sum[gid] += w
-
-            if max_gid < 0:
+            for i in range(start, end):
+                max_gid = -1
                 for j in range(n_cols):
-                    result[i, j] = np.nan
-                continue
+                    gid = groups[i, j]
+                    if gid > max_gid:
+                        max_gid = gid
+                    val = values[i, j]
+                    w = weights[i, j]
+                    if gid >= 0 and not np.isnan(val) and not np.isnan(w):
+                        weighted_sum[gid] += val * w
+                        weight_sum[gid] += w
 
-            n_groups = max_gid + 1
-            for g in range(n_groups):
-                if weight_sum[g] > 0:
-                    group_mean[g] = weighted_sum[g] / weight_sum[g]
-                else:
-                    group_mean[g] = np.nan
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
 
-            for j in range(n_cols):
-                gid = groups[i, j]
-                if gid >= 0:
-                    result[i, j] = group_mean[gid]
-                else:
-                    result[i, j] = np.nan
-
-            if n_groups <= n_cols:
+                n_groups = max_gid + 1
                 for g in range(n_groups):
-                    weighted_sum[g] = 0.0
-                    weight_sum[g] = 0.0
-            else:
+                    if weight_sum[g] > 0:
+                        group_mean[g] = weighted_sum[g] / weight_sum[g]
+                    else:
+                        group_mean[g] = np.nan
+
                 for j in range(n_cols):
                     gid = groups[i, j]
                     if gid >= 0:
-                        weighted_sum[gid] = 0.0
-                        weight_sum[gid] = 0.0
+                        result[i, j] = group_mean[gid]
+                    else:
+                        result[i, j] = np.nan
+
+                for g in range(n_groups):
+                    weighted_sum[g] = 0.0
+                    weight_sum[g] = 0.0
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            weighted_sum = np.zeros(n_cols, dtype=np.float64)
+            weight_sum = np.zeros(n_cols, dtype=np.float64)
+            group_mean = np.empty(n_cols, dtype=np.float64)
+
+            for i in range(start, end):
+                local_k = _compact_row_groups(
+                    groups, i, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        result[i, j] = np.nan
+                    continue
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = values[i, j]
+                    w = weights[i, j]
+                    if gid >= 0 and not np.isnan(val) and not np.isnan(w):
+                        weighted_sum[gid] += val * w
+                        weight_sum[gid] += w
+
+                for g in range(local_k):
+                    if weight_sum[g] > 0:
+                        group_mean[g] = weighted_sum[g] / weight_sum[g]
+                    else:
+                        group_mean[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    if gid >= 0:
+                        result[i, j] = group_mean[gid]
+                    else:
+                        result[i, j] = np.nan
+
+                for g in range(local_k):
+                    weighted_sum[g] = 0.0
+                    weight_sum[g] = 0.0
 
     return result
 
@@ -2043,14 +2309,24 @@ def group_backfill_kernel(
         raise ValueError("rolling window must be positive")
     n_rows, n_cols = values.shape
     result = values.copy()
+    if n_rows == 0 or n_cols == 0:
+        return result
 
     # Find max group id
-    max_gid = 0
+    max_gid = -1
     for i in range(n_rows):
         for j in range(n_cols):
             if groups[i, j] > max_gid:
                 max_gid = groups[i, j]
+    if max_gid < 0:
+        return result
     n_groups = max_gid + 1
+
+    max_groups = n_cols if n_cols > 4096 else 4096
+    if n_groups > max_groups:
+        raise ValueError("group_backfill group cardinality exceeds maximum allowed limit")
+    if np.int64(n_rows + 1) * np.int64(n_groups) > np.int64(4194304):  # 64 MiB / 16 bytes
+        raise ValueError("group_backfill prefix table exceeds maximum memory budget")
 
     cum_sum = np.zeros((n_rows + 1, n_groups), dtype=np.float64)
     cum_count = np.zeros((n_rows + 1, n_groups), dtype=np.intp)
