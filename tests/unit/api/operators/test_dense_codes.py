@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from datetime import date, timedelta
 
 import numba
@@ -14,6 +15,7 @@ from alphalab.dsl.operators import group as group_mod
 from alphalab.dsl.operators._numba_kernels import (
     _factorize_float64_bits_serial,
     factorize_float64_bits,
+    group_cartesian_product_f_order,
 )
 from alphalab.dsl.operators.group import (
     _dense_codes,
@@ -525,3 +527,137 @@ class TestFactorizeFloat64BitsParallel:
 
         for _ in range(10):
             np.testing.assert_array_equal(factorize_float64_bits(bits), expected)
+
+
+class TestGroupCartesianProductFusedKernel:
+    """Verify fused Fortran-order group_cartesian_product kernel and Arrow validity bitmaps."""
+
+    @staticmethod
+    def _ref_group_cartesian_product(g1: pl.DataFrame, g2: pl.DataFrame) -> pl.DataFrame:
+        cols = g1.columns[1:]
+        if not cols:
+            return g1
+        have = set(g2.columns[1:])
+        second = g2.with_columns([pl.lit(None).alias(c) for c in cols if c not in have]).select(cols)
+        a, b = _dense_codes(g1.select(cols)), _dense_codes(second)
+        product = a.astype(np.int64) * (int(b.max(initial=-1)) + 1) + b
+        product[(a < 0) | (b < 0)] = -1
+        return (
+            pl.DataFrame(product, schema=cols, orient="row")
+            .with_columns(pl.when(pl.all() >= 0).then(pl.all()).otherwise(None))
+            .insert_column(0, g1.to_series(0))
+        )
+
+    @pytest.mark.parametrize("n_rows", [1, 7, 8, 9, 15, 16, 17, 65])
+    def test_arrow_validity_bitmap_and_null_counts(self, n_rows: int) -> None:
+        """Verify LSB-first bit-packed Arrow validity and null_counts across byte boundaries."""
+        rng = np.random.default_rng(100 + n_rows)
+        n_cols = 40  # spans multiple 32-col tiles
+        a = rng.integers(0, 5, size=(n_rows, n_cols), dtype=np.int32)
+        b = rng.integers(0, 7, size=(n_rows, n_cols), dtype=np.int32)
+        # Col 0: zero nulls, Col 1: all nulls, rest: mixed nulls
+        a[rng.random((n_rows, n_cols)) < 0.25] = -1
+        b[rng.random((n_rows, n_cols)) < 0.25] = -1
+        a[:, 0] = 2
+        b[:, 0] = 3
+        a[:, 1] = -1
+        b[:, 1] = 1
+
+        out, valid_bits, null_counts = group_cartesian_product_f_order(a, b)
+        assert out.shape == (n_cols, n_rows)
+        assert out.dtype == np.int64
+        assert out.flags.c_contiguous
+        assert valid_bits.shape == (n_cols, (n_rows + 7) >> 3)
+        assert valid_bits.dtype == np.uint8
+        assert null_counts.shape == (n_cols,)
+        assert null_counts.dtype == np.int64
+
+        stride = int(b.max(initial=-1)) + 1
+        expected_valid = (a >= 0) & (b >= 0)
+        assert null_counts[0] == 0
+        assert null_counts[1] == n_rows
+        for j in range(n_cols):
+            assert null_counts[j] == int((~expected_valid[:, j]).sum())
+            for i in range(n_rows):
+                bit = (int(valid_bits[j, i >> 3]) >> (i & 7)) & 1
+                assert bit == int(expected_valid[i, j])
+                if expected_valid[i, j]:
+                    assert out[j, i] == int(a[i, j]) * stride + int(b[i, j])
+
+    def test_matches_reference_with_edge_cases(self) -> None:
+        """Verify zero-row, date-only, all-null, mismatched g2 columns, and mismatched dates."""
+        # Date-only frame
+        dates_only = pl.DataFrame({"Date": [date(2024, 1, 1), date(2024, 1, 2)]})
+        assert group_cartesian_product(dates_only, dates_only).equals(dates_only)
+
+        # Zero-row frame with value columns
+        empty_g1 = pl.DataFrame({
+            "Date": pl.Series([], dtype=pl.Date),
+            "A": pl.Series([], dtype=pl.Float64),
+            "B": pl.Series([], dtype=pl.Utf8),
+        })
+        empty_g2 = pl.DataFrame({
+            "Date": pl.Series([], dtype=pl.Date),
+            "A": pl.Series([], dtype=pl.Int64),
+            "C": pl.Series([], dtype=pl.Utf8),
+        })
+        res_empty = group_cartesian_product(empty_g1, empty_g2)
+        assert res_empty.height == 0
+        assert res_empty.schema == {"Date": pl.Date, "A": pl.Int64, "B": pl.Int64}
+
+        # Mismatched dates raise ValueError
+        d1 = pl.DataFrame({"Date": [date(2024, 1, 1)], "A": [1.0]})
+        d2 = pl.DataFrame({"Date": [date(2024, 1, 2)], "A": [1.0]})
+        with pytest.raises(ValueError, match="matching dates"):
+            group_cartesian_product(d1, d2)
+
+        # Mismatched g2 columns (missing B, extra C, reordered) and all-null row
+        dates = [date(2024, 1, 1) + timedelta(days=i) for i in range(5)]
+        g1 = pl.DataFrame({
+            "Date": dates,
+            "A": [1.0, -0.0, np.nan, 2.0, np.inf],
+            "B": [0.0, 1.0, np.nan, 1.0, 2.0],
+            "C": [2.0, 2.0, np.nan, 0.0, 1.0],
+        })
+        g2 = pl.DataFrame({
+            "Date": dates,
+            "C": ["x", "y", None, "x", "z"],
+            "A": ["p", None, None, "q", "p"],
+            "EXTRA": ["e"] * 5,
+        })
+        actual = group_cartesian_product(g1, g2)
+        expected = self._ref_group_cartesian_product(g1, g2)
+        assert actual.schema == expected.schema
+        assert actual.equals(expected)
+        assert actual["B"].null_count() == 5
+        assert all(actual[c][2] is None for c in ("A", "B", "C"))
+
+    def test_parallel_determinism_and_no_c_order_rebuild(self) -> None:
+        """Verify repeated parallel runs are deterministic and no C-order or pl.when rebuild is used."""
+        src = inspect.getsource(group_cartesian_product)
+        assert 'orient="row"' not in src
+        assert "orient='row'" not in src
+        assert "pl.when" not in src
+
+        rng = np.random.default_rng(77)
+        n_rows, n_cols = 130, 70
+        dates = [date(2024, 1, 1) + timedelta(days=i) for i in range(n_rows)]
+        cols = [f"S{j:03d}" for j in range(n_cols)]
+        a_arr = rng.integers(0, 12, size=(n_rows, n_cols)).astype(np.float64)
+        b_arr = rng.integers(0, 15, size=(n_rows, n_cols)).astype(np.float64)
+        a_arr[rng.random((n_rows, n_cols)) < 0.1] = np.nan
+        b_arr[rng.random((n_rows, n_cols)) < 0.1] = np.nan
+        g1 = pl.DataFrame(np.asfortranarray(a_arr), schema=cols, orient="row").insert_column(
+            0, pl.Series("Date", dates)
+        )
+        g2 = pl.DataFrame(np.asfortranarray(b_arr), schema=cols, orient="row").insert_column(
+            0, pl.Series("Date", dates)
+        )
+
+        expected = self._ref_group_cartesian_product(g1, g2)
+        first = group_cartesian_product(g1, g2)
+        assert first.schema == expected.schema
+        assert first.equals(expected)
+        for _ in range(5):
+            assert group_cartesian_product(g1, g2).equals(first)
+

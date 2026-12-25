@@ -11,10 +11,12 @@ missing, like null/NaN: excluded from the group statistics and NaN where a missi
 import numpy as np
 import polars as pl
 
+from alphalab.dsl.operators._elementwise import reconstruct_int64
 from alphalab.dsl.operators.cross_sectional import finite_values
 from alphalab.dsl.operators._numba_kernels import (
     factorize_float64_bits,
     group_backfill_kernel,
+    group_cartesian_product_f_order,
     group_extreme_rows,
     group_mean_rows,
     group_neutralize_rows,
@@ -118,21 +120,23 @@ def group_max(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
 
 def group_cartesian_product(g1: pl.DataFrame, g2: pl.DataFrame) -> pl.DataFrame:
     """Encode the pair of group labels at each instrument and date."""
-    if not g1.to_series(0).equals(g2.to_series(0)):
+    date_series = g1.to_series(0)
+    if not date_series.equals(g2.to_series(0)):
         raise ValueError("group_cartesian_product requires matching dates")
     cols = _get_value_cols(g1)
     if not cols:
         return g1
-    have = set(_get_value_cols(g2))
-    second = g2.with_columns([pl.lit(None).alias(c) for c in cols if c not in have]).select(cols)
-    a, b = _dense_codes(g1.select(cols)), _dense_codes(second)
-    product = a.astype(np.int64) * (int(b.max(initial=-1)) + 1) + b
-    product[(a < 0) | (b < 0)] = -1
-    return (
-        pl.DataFrame(product, schema=cols, orient="row")
-        .with_columns(pl.when(pl.all() >= 0).then(pl.all()).otherwise(None))
-        .insert_column(0, g1.to_series(0))
-    )
+    if g1.height == 0:
+        return reconstruct_int64(date_series, cols, np.empty((len(cols), 0), dtype=np.int64))
+    g2_cols = _get_value_cols(g2)
+    if g2_cols == cols:
+        second = g2.drop(g2.columns[0])
+    else:
+        have = set(g2_cols)
+        second = g2.with_columns([pl.lit(None).alias(c) for c in cols if c not in have]).select(cols)
+    a, b = _dense_codes(g1.drop(g1.columns[0])), _dense_codes(second)
+    out, valid_bits, null_counts = group_cartesian_product_f_order(a, b)
+    return reconstruct_int64(date_series, cols, out, valid_bits, null_counts)
 
 
 def group_neutralize(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
