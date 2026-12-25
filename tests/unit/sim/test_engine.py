@@ -17,12 +17,12 @@ from alphalab.sim.engine import (
     NEUTRALIZATIONS,
     TRUNCATION_MODES,
     SimResult,
-    _book,
     _decay,
     _neutralize,
     _position_targets,
     _scale,
     _truncate,
+    _weight_stats,
     simulate,
 )
 from alphalab.sim.metrics import metrics, yearly
@@ -866,84 +866,53 @@ def test_simulate_keep_weights_false_matches_true_with_excluded_window(make, exe
     assert slim.long_count.to_list() == full.long_count.to_list()
     assert slim.short_count.to_list() == full.short_count.to_list()
     assert slim.max_abs_weight == full.max_abs_weight
-    np.testing.assert_allclose(slim.pnl["pnl"].to_numpy(), full.pnl["pnl"].to_numpy(), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(slim.traded.to_numpy(), full.traded.to_numpy(), rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(slim.pnl["pnl"].to_numpy(), full.pnl["pnl"].to_numpy())
+    np.testing.assert_array_equal(slim.traded.to_numpy(), full.traded.to_numpy())
 
 
-def test_book_edge_cases_and_stats_parity():
-    """_book handles empty keep, zero rows/cols, lagged_vwap, target-day vwap, lag >= n, initial < 0, and extra ret rows."""
-    # n == 0 and k == 0
-    for shape, keep in (
-        ((0, 4), np.zeros(0, dtype=np.bool_)),
-        ((5, 0), np.array([True, False, True, False, True], dtype=np.bool_)),
-        ((5, 0), np.zeros(5, dtype=np.bool_)),
-        ((0, 0), np.zeros(0, dtype=np.bool_)),
+def test_weight_stats_edge_cases_and_parity():
+    """_weight_stats handles empty idx, zero rows/cols, signed zeros, non-contiguous idx, and Fortran-order inputs."""
+    for shape, idx in (
+        ((0, 4), np.zeros(0, dtype=np.int64)),
+        ((5, 0), np.array([0, 2, 4], dtype=np.int64)),
+        ((5, 0), np.zeros(0, dtype=np.int64)),
+        ((0, 0), np.zeros(0, dtype=np.int64)),
     ):
         w0 = np.empty(shape, dtype=np.float64)
-        ret0 = np.empty(shape, dtype=np.float64)
-        pnl0, traded0 = _book(w0, ret0, None, lag=1, first=0)
-        assert pnl0.shape == (shape[0],) and traded0.shape == (shape[0],)
-        assert np.all(pnl0 == 0.0) and np.all(traded0 == 0.0)
-        pnl_s, traded_s, lc, sc, maw = _book(w0, ret0, None, lag=1, first=0, keep=keep)
-        n_kept = int(np.count_nonzero(keep))
-        assert pnl_s.shape == (shape[0],) and traded_s.shape == (shape[0],)
-        assert lc.shape == (n_kept,) and sc.shape == (n_kept,)
+        lc, sc, maw = _weight_stats(w0, idx)
+        assert lc.shape == (idx.size,) and sc.shape == (idx.size,)
         assert np.all(lc == 0) and np.all(sc == 0) and maw == 0.0
 
     rng = np.random.default_rng(2026)
     n, k = 12, 8
     w = rng.standard_normal((n, k)) * (rng.random((n, k)) < 0.7)
-    ret_extra = rng.standard_normal((n + 1, k)) * 0.01  # extra next-session row
-    fill = rng.standard_normal((n, k)) * 0.001
+    w[0] = -0.0  # all negative zeros must produce 0 counts and +0.0 max_abs_weight
+    w[1] = -np.abs(w[1]) - 0.5  # all negative row
 
-    # Empty keep on non-empty matrix
-    empty_keep = np.zeros(n, dtype=np.bool_)
-    pnl_e, traded_e, lc_e, sc_e, maw_e = _book(w, ret_extra, fill, lag=1, first=2, keep=empty_keep)
-    assert pnl_e.shape == (n,) and traded_e.shape == (n,)
+    # Empty idx on non-empty matrix
+    lc_e, sc_e, maw_e = _weight_stats(w, np.zeros(0, dtype=np.int64))
     assert lc_e.shape == (0,) and sc_e.shape == (0,) and maw_e == 0.0
 
-    # Non-contiguous keep, lagged_vwap=True, target-day vwap (initial < 0 when first=0, lag=1), and lag >= n
-    keep = np.array([False, True, True, False, False, True, True, True, False, True, True, False], dtype=np.bool_)
-    expected_lc = (w[keep] > 0).sum(axis=1)
-    expected_sc = (w[keep] < 0).sum(axis=1)
-    expected_maw = float(np.abs(w[keep]).max())
+    # All-signed-zero slice
+    lc_z, sc_z, maw_z = _weight_stats(w, np.array([0], dtype=np.int64))
+    np.testing.assert_array_equal(lc_z, np.array([0], dtype=np.int64))
+    np.testing.assert_array_equal(sc_z, np.array([0], dtype=np.int64))
+    assert maw_z == 0.0 and not np.signbit(maw_z)
 
-    def _ref(w_in, ret_in, fill_in, lag, first, lagged_vwap):
-        held = np.zeros_like(w_in)
-        if lag < len(w_in):
-            held[lag:] = w_in[: len(w_in) - lag]
-        if lagged_vwap:
-            incoming = np.zeros_like(w_in)
-            incoming[1:] = held[:-1]
-            p = np.einsum("ij,ij->i", incoming, ret_in[: len(w_in)]) + np.einsum("ij,ij->i", held - incoming, fill_in)
-        else:
-            p = np.einsum("ij,ij->i", held, ret_in[: len(w_in)])
-            if fill_in is not None:
-                p = p + np.einsum("ij,ij->i", np.diff(w_in, axis=0, prepend=0.0), fill_in)
-        bk = (held if fill_in is not None and not lagged_vwap else w_in).copy()
-        bk[:first] = 0.0
-        return p, np.abs(np.diff(bk, axis=0, prepend=0.0)).sum(axis=1)
-
-    cases = [
-        (None, 1, 2, False),       # close execution
-        (fill, 1, 0, False),       # target-day vwap with initial = 0 - 1 = -1 < 0
-        (fill, 1, 3, False),       # target-day vwap with warmup
-        (fill, 1, 3, True),        # lagged_vwap=True
-        (fill, 0, 0, True),        # lagged_vwap=True, lag=0
-        (None, n, 2, False),       # lag == n
-        (fill, n + 3, 2, False),   # lag > n, target-day vwap
-        (fill, n + 3, 2, True),    # lag > n, lagged_vwap=True
-    ]
-    for f_arr, lag, first, lagged_vwap in cases:
-        pnl, traded, lc, sc, maw = _book(
-            np.asfortranarray(w), ret_extra, f_arr, lag, first, lagged_vwap=lagged_vwap, keep=keep,
-        )
-        ref_pnl, ref_traded = _ref(w, ret_extra, f_arr, lag, first, lagged_vwap)
-        np.testing.assert_allclose(pnl, ref_pnl, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(traded, ref_traded, rtol=1e-12, atol=1e-12)
-        np.testing.assert_array_equal(lc, expected_lc)
-        np.testing.assert_array_equal(sc, expected_sc)
-        assert maw == expected_maw
+    # Contiguous and non-contiguous slices, C-order and Fortran-order, int32 idx
+    for idx in (
+        np.arange(2, 9, dtype=np.int64),
+        np.array([0, 1, 2, 5, 6, 7, 9, 10], dtype=np.int64),
+        np.array([1, 4, 11], dtype=np.int32),
+    ):
+        expected_lc = (w[idx] > 0).sum(axis=1)
+        expected_sc = (w[idx] < 0).sum(axis=1)
+        expected_maw = float(np.abs(w[idx]).max())
+        for mat in (w, np.asfortranarray(w)):
+            lc, sc, maw = _weight_stats(mat, idx)
+            np.testing.assert_array_equal(lc, expected_lc)
+            np.testing.assert_array_equal(sc, expected_sc)
+            assert maw == expected_maw
 
 
 def _neutralize_reference(a: np.ndarray, groups: tuple[np.ndarray, int] | None) -> np.ndarray:

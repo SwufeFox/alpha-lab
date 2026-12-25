@@ -131,9 +131,6 @@ class _Simulation:
     cols: list[str]
     targets: np.ndarray
     keep: np.ndarray
-    long_count: np.ndarray | None = None
-    short_count: np.ndarray | None = None
-    max_abs_weight: float | None = None
 
 
 def _validate(s: SimSettings, c: Conventions) -> None:
@@ -596,191 +593,89 @@ def _blocks(n: int, size: int) -> list[tuple[int, int]]:
 
 
 @njit(parallel=True, cache=True, nogil=True)
-def _book_kernel(
-    w: np.ndarray,
-    ret: np.ndarray,
-    fill: np.ndarray,
-    has_fill: bool,
-    return_lag: int,
-    fill_lag: int,
-    turnover_lag: int,
-    first: int,
-    keep: np.ndarray,
-    compute_stats: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:  # pragma: no cover
-    n, k = w.shape
-    pnl = np.zeros(n, dtype=np.float64)
-    fill_pnl = np.zeros(n, dtype=np.float64)
-    raw_traded = np.empty(n, dtype=np.float64)
-    row_long = np.zeros(n, dtype=np.int64)
-    row_short = np.zeros(n, dtype=np.int64)
-    row_max_abs = np.zeros(n, dtype=np.float64)
-    initial = first - turnover_lag
-
-    for i in prange(n):
-        r_row = i + return_lag
-        has_ret = r_row < n
-        f_row = i + fill_lag
-        has_f = has_fill and f_row < n
-        do_stats = compute_stats and keep[i]
-
-        r_acc = 0.0
-        f_acc = 0.0
-        t_acc = 0.0
+def _weight_stats_kernel(
+    w: np.ndarray, idx: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:  # pragma: no cover
+    m = idx.shape[0]
+    k = w.shape[1]
+    long_count = np.empty(m, dtype=np.int64)
+    short_count = np.empty(m, dtype=np.int64)
+    row_max = np.empty(m, dtype=np.float64)
+    for p in prange(m):
+        r = idx[p]
         lc = 0
         sc = 0
+        rmin = 0.0
         rmax = 0.0
-
-        if i == 0:
-            for j in range(k):
-                wi = w[0, j]
-                if has_ret:
-                    r_acc += wi * ret[r_row, j]
-                if has_f:
-                    f_acc += wi * fill[f_row, j]
-                aw = abs(wi)
-                t_acc += aw
-                if do_stats:
-                    if wi > 0.0:
-                        lc += 1
-                    elif wi < 0.0:
-                        sc += 1
-                    if aw > rmax:
-                        rmax = aw
-        elif i != initial and has_ret and has_f and do_stats:
-            for j in range(k):
-                wi = w[i, j]
-                diff = wi - w[i - 1, j]
-                r_acc += wi * ret[r_row, j]
-                f_acc += diff * fill[f_row, j]
-                t_acc += abs(diff)
-                if wi > 0.0:
-                    lc += 1
-                elif wi < 0.0:
-                    sc += 1
-                aw = abs(wi)
-                if aw > rmax:
-                    rmax = aw
-        elif i != initial and has_ret and not has_fill and do_stats:
-            for j in range(k):
-                wi = w[i, j]
-                diff = wi - w[i - 1, j]
-                r_acc += wi * ret[r_row, j]
-                t_acc += abs(diff)
-                if wi > 0.0:
-                    lc += 1
-                elif wi < 0.0:
-                    sc += 1
-                aw = abs(wi)
-                if aw > rmax:
-                    rmax = aw
-        else:
-            is_init = i == initial
-            for j in range(k):
-                wi = w[i, j]
-                diff = wi - w[i - 1, j]
-                if has_ret:
-                    r_acc += wi * ret[r_row, j]
-                if has_f:
-                    f_acc += diff * fill[f_row, j]
-                if is_init:
-                    t_acc += abs(wi)
-                else:
-                    t_acc += abs(diff)
-                if do_stats:
-                    if wi > 0.0:
-                        lc += 1
-                    elif wi < 0.0:
-                        sc += 1
-                    aw = abs(wi)
-                    if aw > rmax:
-                        rmax = aw
-
-        if has_ret:
-            pnl[r_row] = r_acc
-        if has_f:
-            fill_pnl[f_row] = f_acc
-        raw_traded[i] = t_acc
-        if do_stats:
-            row_long[i] = lc
-            row_short[i] = sc
-            row_max_abs[i] = rmax
-
-    if has_fill:
-        for i in range(fill_lag, n):
-            pnl[i] += fill_pnl[i]
-
-    if turnover_lag > 0:
-        traded = np.zeros(n, dtype=np.float64)
-        start_t = first if first > turnover_lag else turnover_lag
-        if start_t < n:
-            for i in range(start_t, n):
-                traded[i] = raw_traded[i - turnover_lag]
-    else:
-        traded = raw_traded
-        zero_end = first if first < n else n
-        if zero_end > 0:
-            for i in range(zero_end):
-                traded[i] = 0.0
-
+        for j in range(k):
+            v = w[r, j]
+            lc += 1 if v > 0.0 else 0
+            sc += 1 if v < 0.0 else 0
+            if v > rmax:
+                rmax = v
+            if v < rmin:
+                rmin = v
+        long_count[p] = lc
+        short_count[p] = sc
+        neg_min = -rmin
+        row_max[p] = rmax if rmax >= neg_min else neg_min
     max_abs = 0.0
-    if compute_stats:
-        for i in range(n):
-            if keep[i]:
-                v = row_max_abs[i]
-                if v > max_abs:
-                    max_abs = v
-
-    return pnl, traded, row_long, row_short, max_abs
+    for p in range(m):
+        v = row_max[p]
+        if v > max_abs:
+            max_abs = v
+    return long_count, short_count, max_abs
 
 
-def _book(
-    w: np.ndarray,
-    ret: np.ndarray,
-    fill: np.ndarray | None,
-    lag: int,
-    first: int,
-    *,
-    lagged_vwap: bool = False,
-    keep: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-    """Compute PnL, turnover, and optional kept-row summary stats in one parallel Numba pass.
+def _weight_stats(w: np.ndarray, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute per-row long/short counts and overall max(|w|) over kept rows ``idx`` in one parallel pass."""
+    if idx.size == 0 or w.shape[1] == 0:
+        return np.zeros(idx.size, dtype=np.int64), np.zeros(idx.size, dtype=np.int64), 0.0
+    if not w.flags.c_contiguous or w.dtype != np.float64:
+        w = np.ascontiguousarray(w, dtype=np.float64)
+    if not idx.flags.c_contiguous or idx.dtype != np.int64:
+        idx = np.ascontiguousarray(idx, dtype=np.int64)
+    long_count, short_count, max_abs = _weight_stats_kernel(w, idx)
+    return long_count, short_count, float(max_abs)
+
+
+def _book(w: np.ndarray, ret: np.ndarray, fill: np.ndarray | None, lag: int, first: int,
+          *, lagged_vwap: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Compute PnL and turnover with one block of target changes at a time.
 
     A lagged fill earns the incoming book's return, then trades to the lagged target. A target-day
     fill trades today and charges turnover on the held book. Other modes charge turnover on targets.
-    The first scored book starts flat for turnover only.
+    The first scored book starts flat for turnover only. Reduce entire blocks before shifting the
+    daily totals so NumPy never changes reduction order for a lone trailing wide row.
     """
     n, k = w.shape
-    if n == 0 or k == 0:
-        pnl = np.zeros(n, dtype=np.float64)
-        traded = np.zeros(n, dtype=np.float64)
-        if keep is None:
-            return pnl, traded
-        n_kept = int(np.count_nonzero(keep)) if n > 0 else 0
-        return pnl, traded, np.zeros(n_kept, dtype=np.int64), np.zeros(n_kept, dtype=np.int64), 0.0
-
     return_lag = lag + int(lagged_vwap)
     fill_lag = lag if lagged_vwap else 0
     turnover_lag = lag if fill is not None and not lagged_vwap else 0
-    w_c = np.ascontiguousarray(w, dtype=np.float64)
-    ret_c = np.ascontiguousarray(ret[:n], dtype=np.float64)
-    has_fill = fill is not None
-    fill_c = np.ascontiguousarray(fill, dtype=np.float64) if has_fill else np.empty((0, 0), dtype=np.float64)
-    if keep is None:
-        keep_c = np.empty(0, dtype=np.bool_)
-        compute_stats = False
-    else:
-        keep_c = np.ascontiguousarray(keep, dtype=np.bool_)
-        compute_stats = bool(keep_c.any())
+    pnl = np.zeros(n)
+    if return_lag < n:
+        np.einsum("ij,ij->i", w[:n - return_lag], ret[return_lag:n], out=pnl[return_lag:])
 
-    pnl, traded, row_long, row_short, max_abs = _book_kernel(
-        w_c, ret_c, fill_c, has_fill, return_lag, fill_lag, turnover_lag, first, keep_c, compute_stats,
-    )
-    if keep is None:
-        return pnl, traded
-    if not compute_stats:
-        return pnl, traded, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), 0.0
-    return pnl, traded, row_long[keep_c], row_short[keep_c], float(max_abs)
+    traded = np.empty(n)
+    initial = first - turnover_lag
+    buffer = np.empty((min(n, _BOOK_ROWS + 1), k))
+    for a, b in _blocks(n, _BOOK_ROWS):
+        changes = buffer[:b - a]
+        start = max(1, a)
+        if a == 0:
+            changes[0] = w[0]
+        np.subtract(w[start:b], w[start - 1:b - 1], out=changes[start - a:])
+        if fill is not None and a + fill_lag < n:
+            stop = min(b, n - fill_lag)
+            rows = slice(a + fill_lag, stop + fill_lag)
+            pnl[rows] += np.einsum("ij,ij->i", changes[:stop - a], fill[rows])
+        if a <= initial < b:
+            changes[initial - a] = w[initial]
+        traded[a:b] = np.abs(changes, out=changes).sum(axis=1)
+    if turnover_lag:
+        traded[turnover_lag:] = traded[:-turnover_lag]
+    traded[:max(first, turnover_lag)] = 0.0
+    return pnl, traded
 
 
 def _kept(days: np.ndarray, start: date, windows: tuple[tuple[str, str], ...]) -> np.ndarray:
@@ -930,10 +825,11 @@ def simulate(
             cols, signal = _signal(expr, settings, store, c, universe, lo, hi, inspect_output)
         return cols, _position_targets(signal, settings, store, c, lo, hi, cols)
 
-    sim = _simulate(settings, store, conv, include_next_session, weights, read_until=read_until, with_stats=True)
+    sim = _simulate(settings, store, conv, include_next_session, weights, read_until=read_until)
     days = pl.Series("date", sim.dates)
+    idx = np.flatnonzero(sim.keep)
+    long_count, short_count, max_abs_weight = _weight_stats(sim.targets, idx)
     if keep_weights:
-        idx = np.flatnonzero(sim.keep)
         if idx.size == 0 or sim.targets.shape[1] == 0:
             result_weights = pl.DataFrame(
                 np.empty((idx.size, sim.targets.shape[1]), dtype=np.float64),
@@ -953,11 +849,11 @@ def simulate(
         pnl=pl.DataFrame({"date": days, "pnl": sim.pnl}),
         pnl_extended=pl.DataFrame({"date": pl.Series("date", sim.extended_dates), "pnl": sim.pnl_extended}),
         traded=pl.Series("traded", sim.traded),
-        long_count=pl.Series("long_count", sim.long_count),
-        short_count=pl.Series("short_count", sim.short_count),
+        long_count=pl.Series("long_count", long_count),
+        short_count=pl.Series("short_count", short_count),
         settings=settings,
         conventions=conv,
-        max_abs_weight=sim.max_abs_weight,
+        max_abs_weight=max_abs_weight,
     )
 
 
@@ -1001,7 +897,7 @@ def _simulate_variants(
 def _simulate(
     settings: SimSettings, store: FeatureStore, conv: Conventions, include_next_session: bool,
     weights: Callable[[Conventions, date, date], tuple[list[str], np.ndarray]],
-    *, read_until: date | None = None, with_stats: bool = False,
+    *, read_until: date | None = None,
 ) -> _Simulation:
     _validate(settings, conv)
     start, end = date.fromisoformat(settings.startDate), date.fromisoformat(settings.endDate)
@@ -1042,15 +938,9 @@ def _simulate(
 
         # A cached target-day fill has not passed the stricter lagged-feed checks.
         fill = store.derived(("fill_ratio", vwap_field, lo, end, lagged_vwap), ratios)
-    keep = _kept(sess, start, conv.excluded_windows)
-    if with_stats:
-        pnl, traded, long_count, short_count, max_abs_weight = _book(
-            w, ret, fill, lag, warmup, lagged_vwap=lagged_vwap, keep=keep,
-        )
-    else:
-        pnl, traded = _book(w, ret, fill, lag, warmup, lagged_vwap=lagged_vwap)
-        long_count = short_count = max_abs_weight = None
+    pnl, traded = _book(w, ret, fill, lag, warmup, lagged_vwap=lagged_vwap)
 
+    keep = _kept(sess, start, conv.excluded_windows)
     days, daily_pnl = sess[keep], pnl[keep]
     ext_days, ext_pnl = days, daily_pnl
     if len(nxt) and _kept(nxt, start, conv.excluded_windows)[0]:
@@ -1073,7 +963,4 @@ def _simulate(
         else:
             extra = float(target[0] @ extra_ret[0])
         ext_days, ext_pnl = np.append(ext_days, nxt), np.append(ext_pnl, extra)
-    return _Simulation(
-        days, daily_pnl, ext_days, ext_pnl, traded[keep], cols, w, keep,
-        long_count=long_count, short_count=short_count, max_abs_weight=max_abs_weight,
-    )
+    return _Simulation(days, daily_pnl, ext_days, ext_pnl, traded[keep], cols, w, keep)
