@@ -8,10 +8,15 @@ Uses numba-optimized row-wise operations for performance. Non-finite inputs (+-i
 missing, like null/NaN: excluded from the group statistics and NaN where a missing input gives NaN.
 """
 
+from collections import OrderedDict
+import threading
+from typing import Literal
+import weakref
+
 import numpy as np
 import polars as pl
 
-from alphalab.dsl.operators.cross_sectional import finite_values
+from alphalab.dsl.operators.cross_sectional import fortran_values
 from alphalab.dsl.operators._numba_kernels import (
     factorize_float64_bits,
     group_backfill_kernel,
@@ -25,20 +30,163 @@ from alphalab.dsl.operators._numba_kernels import (
 )
 from alphalab.dsl.validation import validate_int_param, validate_same_height
 
+DEFAULT_GROUP_CODE_CACHE_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB
+
+_CacheKey = tuple[int, int, int, tuple[str, ...], tuple[str, ...], tuple[pl.DataType, ...]]
+
+
+class _GroupCodeCache:
+    """Thread-safe bounded weak-reference LRU cache for Fortran-order int32 group codes."""
+
+    def __init__(self, max_bytes: int = DEFAULT_GROUP_CODE_CACHE_MAX_BYTES) -> None:
+        self._lock = threading.Lock()
+        self._max_bytes = max(0, int(max_bytes))
+        self._total_bytes = 0
+        self._entries: OrderedDict[_CacheKey, tuple[weakref.ref[pl.DataFrame], np.ndarray]] = OrderedDict()
+        # Maps id(group) -> (owner_token, weakref, set_of_keys) so weakref.finalize
+        # only evicts entries belonging to the exact collected DataFrame instance.
+        self._owners: dict[int, tuple[int, weakref.ref[pl.DataFrame], set[_CacheKey]]] = {}
+        self._next_token = 1
+        self.hits = 0
+        self.misses = 0
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @max_bytes.setter
+    def max_bytes(self, value: int) -> None:
+        with self._lock:
+            self._max_bytes = max(0, int(value))
+            self._evict_to_budget()
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._owners.clear()
+            self._total_bytes = 0
+            self.hits = 0
+            self.misses = 0
+
+    @staticmethod
+    def _make_key(group: pl.DataFrame, value_cols: list[str]) -> _CacheKey:
+        return (
+            id(group),
+            group.height,
+            group.width,
+            tuple(value_cols),
+            tuple(group.columns),
+            tuple(group.dtypes),
+        )
+
+    def _remove_key_locked(self, key: _CacheKey) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return
+        self._total_bytes -= entry[1].nbytes
+        df_id = key[0]
+        owner = self._owners.get(df_id)
+        if owner is not None:
+            owner[2].discard(key)
+            if not owner[2]:
+                self._owners.pop(df_id, None)
+
+    def _evict_to_budget(self) -> None:
+        while self._total_bytes > self._max_bytes and self._entries:
+            oldest_key = next(iter(self._entries))
+            self._remove_key_locked(oldest_key)
+
+    def _on_finalize(self, df_id: int, token: int) -> None:
+        with self._lock:
+            owner = self._owners.get(df_id)
+            if owner is None or owner[0] != token:
+                return
+            keys = list(owner[2])
+            self._owners.pop(df_id, None)
+            for key in keys:
+                entry = self._entries.pop(key, None)
+                if entry is not None:
+                    self._total_bytes -= entry[1].nbytes
+
+    def get(self, group: pl.DataFrame, value_cols: list[str]) -> np.ndarray | None:
+        key = self._make_key(group, value_cols)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            ref, codes = entry
+            if ref() is not group:
+                self._remove_key_locked(key)
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return codes
+
+    def put(self, group: pl.DataFrame, value_cols: list[str], codes: np.ndarray) -> np.ndarray:
+        codes.setflags(write=False)
+        nbytes = codes.nbytes
+        if nbytes > self._max_bytes:
+            return codes
+        key = self._make_key(group, value_cols)
+        df_id = key[0]
+        with self._lock:
+            if key in self._entries:
+                self._remove_key_locked(key)
+
+            owner = self._owners.get(df_id)
+            if owner is not None and owner[1]() is not group:
+                # Reused id(group) before finalizer ran: purge stale owner entries first.
+                for stale_key in list(owner[2]):
+                    self._remove_key_locked(stale_key)
+                self._owners.pop(df_id, None)
+                owner = None
+
+            if owner is None:
+                token = self._next_token
+                self._next_token += 1
+                ref = weakref.ref(group)
+                owner_keys: set[_CacheKey] = set()
+                self._owners[df_id] = (token, ref, owner_keys)
+                weakref.finalize(group, self._on_finalize, df_id, token)
+            else:
+                ref = owner[1]
+                owner_keys = owner[2]
+
+            self._entries[key] = (ref, codes)
+            self._total_bytes += nbytes
+            owner_keys.add(key)
+            self._evict_to_budget()
+        return codes
+
+
+_GROUP_CODE_CACHE = _GroupCodeCache()
+
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
     return df.columns[1:]
 
 
-def _dense_codes(group: pl.DataFrame) -> np.ndarray:
+def _dense_codes(group: pl.DataFrame, *, order: Literal["c", "fortran"] = "c") -> np.ndarray:
     """Group ids as dense int32 codes 0..K-1 (null/NaN -> -1).
 
     The kernels size their per-row buffers by the largest code, so raw ids (8-digit GICS codes) are factorized
     first: allocation then scales with the number of distinct groups, not the code values.
     """
+    np_order = "F" if order == "fortran" else "C"
     if group.width == 0 or group.height == 0:
-        return np.empty(group.shape, dtype=np.int32)
+        return np.empty(group.shape, dtype=np.int32, order=np_order)
     if any(dt in (pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum) for dt in group.dtypes):
         # Local Polars category table encodes non-null labels to dense 0..K-1 in Rust without Python objects.
         dtype = pl.Categorical(pl.Categories.random())
@@ -46,23 +194,34 @@ def _dense_codes(group: pl.DataFrame) -> np.ndarray:
             group.select(
                 pl.all().cast(pl.Utf8).cast(dtype).to_physical().cast(pl.Int32).fill_null(-1)
             )
-            .to_numpy(order="c")
+            .to_numpy(order=order, writable=False)
         )
+        if order == "fortran":
+            return np.asfortranarray(codes, dtype=np.int32)
         return np.ascontiguousarray(codes, dtype=np.int32)
     if all(dt == pl.Float64 for dt in group.dtypes):
-        raw = group.to_numpy(order="c")
+        raw = group.to_numpy(order=order, writable=False)
     else:
-        raw = group.select(pl.all().cast(pl.Float64)).to_numpy(order="c")
+        raw = group.select(pl.all().cast(pl.Float64)).to_numpy(order=order, writable=False)
+    if order == "fortran":
+        f_raw = np.asfortranarray(raw, dtype=np.float64)
+        flat = f_raw.ravel(order="F")
+        return factorize_float64_bits(flat.view(np.uint64)).reshape(f_raw.shape, order="F")
     flat = np.ascontiguousarray(raw, dtype=np.float64).ravel()
     return factorize_float64_bits(flat.view(np.uint64)).reshape(raw.shape, order="C")
 
 
 def _aligned_codes(group: pl.DataFrame, value_cols: list[str], *, expected_height: int | None = None) -> np.ndarray:
-    """Encode group labels after aligning to the requested security columns."""
+    """Encode group labels after aligning to the requested security columns (cached Fortran-order int32)."""
     if expected_height is not None and group.height != expected_height:
         raise ValueError(
             f"group inputs must have the same number of rows ({expected_height} vs {group.height})"
         )
+    if not value_cols or group.height == 0:
+        return np.empty((group.height, len(value_cols)), dtype=np.int32, order="F")
+    cached = _GROUP_CODE_CACHE.get(group, value_cols)
+    if cached is not None:
+        return cached
     key, *group_cols = group.columns
     if group_cols == value_cols:
         aligned = group.drop(key)
@@ -71,7 +230,8 @@ def _aligned_codes(group: pl.DataFrame, value_cols: list[str], *, expected_heigh
         aligned = group.select(
             pl.col(key), *[pl.col(c) if c in have else pl.lit(None).alias(c) for c in value_cols]
         ).drop(key)
-    return _dense_codes(aligned)
+    codes = _dense_codes(aligned, order="fortran")
+    return _GROUP_CODE_CACHE.put(group, value_cols, codes)
 
 
 def _align_and_extract(
@@ -79,7 +239,7 @@ def _align_and_extract(
 ) -> tuple[np.ndarray, np.ndarray, str, list[str]]:
     validate_same_height(x, group, "group inputs")
     date_col, *value_cols = x.columns
-    return finite_values(x, value_cols, order="c"), _aligned_codes(group, value_cols, expected_height=x.height), date_col, value_cols
+    return fortran_values(x, value_cols), _aligned_codes(group, value_cols, expected_height=x.height), date_col, value_cols
 
 
 def _rebuild_dataframe(
@@ -221,11 +381,16 @@ def group_mean(
     value_cols = _get_value_cols(x)
 
     # Extract aligned arrays
-    values = finite_values(x, value_cols, order="c")
+    values = fortran_values(x, value_cols)
     if isinstance(weight, (int, float)):
-        weights = np.full(values.shape, float(weight) if np.isfinite(weight) else np.nan)
+        weights = np.full(
+            values.shape,
+            float(weight) if np.isfinite(weight) else np.nan,
+            dtype=np.float64,
+            order="F",
+        )
     else:
-        weights = finite_values(weight, value_cols, order="c")
+        weights = fortran_values(weight, value_cols)
 
     groups = _aligned_codes(group, value_cols, expected_height=x.height)
 
@@ -258,7 +423,7 @@ def group_backfill(
     validate_same_height(x, group, "group inputs")
     d = min(d_int, max(x.height, 1))
     date_col, *value_cols = x.columns
-    values = finite_values(x, value_cols, order="c")
+    values = fortran_values(x, value_cols)
     groups = _aligned_codes(group, value_cols, expected_height=x.height)
     result = group_backfill_kernel(values, groups, d, std)
     return _rebuild_dataframe(result, x, date_col, value_cols, nan_to_null=True)

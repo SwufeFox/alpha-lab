@@ -18,6 +18,7 @@ from alphalab.dsl.operators._numba_kernels import (
     bucket_rows,
     normalize_rows,
     quantile_transform_2d,
+    rank_rows,
     scale_asymmetric_rows,
     scale_down_rows,
     scale_symmetric_rows,
@@ -41,6 +42,19 @@ def finite_values(df: pl.DataFrame, cols: list[str], *, order: Literal["fortran"
     return values
 
 
+def fortran_values(df: pl.DataFrame, cols: list[str]) -> np.ndarray:
+    """Read-only Fortran-contiguous float64 matrix (null -> NaN; +-inf handled inline by kernels)."""
+    if not cols or df.height == 0:
+        return np.empty((df.height, len(cols)), dtype=np.float64, order="F")
+    if cols == df.columns[1:]:
+        sub = df.drop(df.columns[0])
+    else:
+        sub = df.select(pl.col(cols))
+    if all(dt == pl.Float64 for dt in sub.dtypes):
+        return sub.to_numpy(order="fortran", writable=False)
+    return sub.select(pl.all().cast(pl.Float64)).to_numpy(order="fortran", writable=False)
+
+
 def _rebuild_dataframe(
     result: np.ndarray,
     x: pl.DataFrame,
@@ -62,31 +76,86 @@ def _rebuild_dataframe(
 
 
 _RANK_MAX_WORKERS = 8
+_RANK_BLOCK_ROWS = 64
 
 
 @njit(cache=True, nogil=True)
-def _assign_row_ranks(values: np.ndarray, order: np.ndarray, ranks: np.ndarray) -> None:
-    for row in range(values.shape[0]):
-        valid = values.shape[1]
-        while valid and np.isnan(values[row, order[row, valid - 1]]):
+def _stage_fortran_tile_clean(
+    values: np.ndarray, start: int, end: int, tile: np.ndarray
+) -> None:
+    """Stage a [start:end, :] Fortran-order block into a C-order tile, mapping +-inf to NaN."""
+    b_rows = end - start
+    n_cols = values.shape[1]
+    for j in range(n_cols):
+        for r in range(b_rows):
+            v = values[start + r, j]
+            tile[r, j] = v if np.isfinite(v) else np.nan
+
+
+@njit(cache=True, nogil=True)
+def _assign_and_flush_tile_ranks(
+    tile: np.ndarray,
+    order: np.ndarray,
+    out_tile: np.ndarray,
+    out_t: np.ndarray,
+    start: int,
+) -> None:
+    """Scatter average tie ranks into out_tile and flush contiguously to Fortran out_t."""
+    b_rows, n_cols = tile.shape
+    for r in range(b_rows):
+        valid = n_cols
+        while valid and np.isnan(tile[r, order[r, valid - 1]]):
             valid -= 1
-            ranks[row, order[row, valid]] = np.nan
+            out_tile[r, order[r, valid]] = np.nan
         denominator = max(valid - 1, 1)
-        start = 0
-        while start < valid:
-            end = start + 1
-            value = values[row, order[row, start]]
-            while end < valid and values[row, order[row, end]] == value:
-                end += 1
-            rank = (start + end - 1) / 2.0 / denominator
-            for i in range(start, end):
-                ranks[row, order[row, i]] = rank
-            start = end
+        s = 0
+        while s < valid:
+            e = s + 1
+            value = tile[r, order[r, s]]
+            while e < valid and tile[r, order[r, e]] == value:
+                e += 1
+            rk = (s + e - 1) / 2.0 / denominator
+            for i in range(s, e):
+                out_tile[r, order[r, i]] = rk
+            s = e
+    for j in range(n_cols):
+        for r in range(b_rows):
+            out_t[j, start + r] = out_tile[r, j]
 
 
-def _rank_rows(values: np.ndarray, ranks: np.ndarray) -> None:
-    """Use NumPy's stable row sort, then scatter average tie ranks into the result."""
-    _assign_row_ranks(values, np.argsort(values, axis=1, kind="stable"), ranks)
+def _rank_fortran_tiled(values: np.ndarray) -> np.ndarray:
+    """Rank Fortran-order values in 64-row tiles using NumPy SIMD sort and F-contiguous output."""
+    n_rows, n_cols = values.shape
+    if n_rows == 0 or n_cols == 0:
+        return np.empty((n_rows, n_cols), dtype=np.float64, order="F")
+    if values.size < 100_000:
+        return rank_rows(values)
+
+    out_t = np.empty((n_cols, n_rows), dtype=np.float64)
+    n_blocks = (n_rows + _RANK_BLOCK_ROWS - 1) // _RANK_BLOCK_ROWS
+    workers = min(_RANK_MAX_WORKERS, n_blocks)
+    blocks_per_worker = (n_blocks + workers - 1) // workers
+
+    def _run_worker(worker_idx: int) -> None:
+        b_start = worker_idx * blocks_per_worker
+        b_end = min(b_start + blocks_per_worker, n_blocks)
+        if b_start >= b_end:
+            return
+        tile_buf = np.empty((_RANK_BLOCK_ROWS, n_cols), dtype=np.float64)
+        out_buf = np.empty((_RANK_BLOCK_ROWS, n_cols), dtype=np.float64)
+        for blk in range(b_start, b_end):
+            s = blk * _RANK_BLOCK_ROWS
+            e = min(s + _RANK_BLOCK_ROWS, n_rows)
+            b_rows = e - s
+            tile = tile_buf[:b_rows]
+            out_tile = out_buf[:b_rows]
+            _stage_fortran_tile_clean(values, s, e, tile)
+            order = np.argsort(tile, axis=1, kind="quicksort")
+            _assign_and_flush_tile_ranks(tile, order, out_tile, out_t, s)
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        list(executor.map(_run_worker, range(workers)))
+    return out_t.T
 
 
 def rank(x: pl.DataFrame, rate: int = 2) -> pl.DataFrame:
@@ -115,15 +184,9 @@ def rank(x: pl.DataFrame, rate: int = 2) -> pl.DataFrame:
     if not value_cols:
         return x.select(date_col)
 
-    values = finite_values(x, value_cols, order="c")
-    ranked = np.empty_like(values, order="F")
-    if values.size >= 100_000:
-        workers = min(_RANK_MAX_WORKERS, len(values))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            list(executor.map(_rank_rows, np.array_split(values, workers), np.array_split(ranked, workers)))
-    else:
-        _rank_rows(values, ranked)
-    return pl.DataFrame(ranked, schema=value_cols, orient="row").insert_column(0, x[date_col])
+    values = fortran_values(x, value_cols)
+    result = _rank_fortran_tiled(values)
+    return _rebuild_dataframe(result, x, date_col, value_cols)
 
 
 def zscore(x: pl.DataFrame) -> pl.DataFrame:
@@ -143,7 +206,7 @@ def zscore(x: pl.DataFrame) -> pl.DataFrame:
     if not value_cols:
         return x.select(date_col)
 
-    values = finite_values(x, value_cols)
+    values = fortran_values(x, value_cols)
     result = zscore_rows(values)
     return _rebuild_dataframe(result, x, date_col, value_cols)
 
@@ -188,7 +251,7 @@ def scale(
     if not value_cols:
         return x.select(date_col)
 
-    values = finite_values(x, value_cols)
+    values = fortran_values(x, value_cols)
     if longscale > 0 or shortscale > 0:
         result = scale_asymmetric_rows(values, float(longscale), float(shortscale))
     else:
@@ -224,7 +287,7 @@ def normalize(
     if not value_cols:
         return x.select(date_col)
 
-    values = finite_values(x, value_cols)
+    values = fortran_values(x, value_cols)
     result = normalize_rows(values, bool(useStd), float(limit))
     return _rebuild_dataframe(result, x, date_col, value_cols)
 
@@ -262,7 +325,7 @@ def quantile(
     if not value_cols:
         return x.select(date_col)
 
-    values = finite_values(x, value_cols)
+    values = fortran_values(x, value_cols)
     result = quantile_transform_2d(values, driver_int, float(sigma))
     return _rebuild_dataframe(result, x, date_col, value_cols)
 
@@ -289,7 +352,7 @@ def winsorize(x: pl.DataFrame, std: float = 4.0) -> pl.DataFrame:
     if not value_cols:
         return x.select(date_col)
 
-    values = finite_values(x, value_cols)
+    values = fortran_values(x, value_cols)
     result = winsorize_rows(values, float(std))
     return _rebuild_dataframe(result, x, date_col, value_cols)
 
@@ -300,7 +363,7 @@ def scale_down(x: pl.DataFrame, constant: float = 0.0) -> pl.DataFrame:
     cols = _get_value_cols(x)
     if not cols:
         return x.select(date_col)
-    values = finite_values(x, cols)
+    values = fortran_values(x, cols)
     result = scale_down_rows(values, float(constant))
     return _rebuild_dataframe(result, x, date_col, cols)
 
@@ -314,7 +377,7 @@ def vector_neut(x: pl.DataFrame, y: pl.DataFrame) -> pl.DataFrame:
     cols = _get_value_cols(x)
     if not cols:
         return x.select(date_col)
-    values, direction = finite_values(x, cols), finite_values(y, cols)
+    values, direction = fortran_values(x, cols), fortran_values(y, cols)
     result = vector_neut_rows(values, direction)
     return _rebuild_dataframe(result, x, date_col, cols)
 
@@ -354,6 +417,6 @@ def bucket(x: pl.DataFrame, range_spec: str) -> pl.DataFrame:
     if not value_cols:
         return x.select(date_col)
 
-    values = finite_values(x, value_cols)
+    values = fortran_values(x, value_cols)
     result = bucket_rows(values, start, end, step)
     return _rebuild_dataframe(result, x, date_col, value_cols)
