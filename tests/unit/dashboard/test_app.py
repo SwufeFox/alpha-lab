@@ -1036,3 +1036,40 @@ def test_invalid_numba_lag_and_window_bounds_return_422(storage, expression):
         assert response.json()["detail"]
 
 
+def test_group_backfill_high_cardinality_returns_422_and_categorical_returns_200(tmp_path):
+    from datetime import timedelta
+    import numpy as np
+
+    n_days, n_secs = 100, 50  # 5,000 distinct continuous values (> 4096 cap)
+    days = [date(2023, 1, 2) + timedelta(days=i) for i in range(n_days)]
+    sec_ids = tuple(range(1, n_secs + 1))
+    rng = np.random.default_rng(123)
+    close = (np.arange(n_days * n_secs, dtype=np.float64).reshape(n_days, n_secs) * 0.01 + 10.0).tolist()
+    returns = (rng.standard_normal((n_days, n_secs)) * 0.01).tolist()
+    sector = [[float(j % 5) for j in range(n_secs)] for _ in range(n_days)]
+
+    lake = tmp_path / "lake" / "alphalab"
+    write_calendar(lake, days + [days[-1] + timedelta(days=1)])
+    put_universe(lake, "TOP3000", [(day, sec) for day in days for sec in sec_ids])
+    put_matrix(lake, "close", days, close, sec_ids=sec_ids)
+    put_matrix(lake, "returns", days, returns, sec_ids=sec_ids)
+    put_matrix(lake, "sector", days, sector, sec_ids=sec_ids)
+
+    base_query = {
+        "universe": "TOP3000",
+        "startDate": days[0].isoformat(),
+        "endDate": days[-1].isoformat(),
+    }
+    with TestClient(create_app(tmp_path, conventions=CONVENTIONS), base_url=ORIGIN) as browser:
+        ok = browser.post("/api/evaluate", json={**base_query, "expression": "group_backfill(returns, sector, 5)"})
+        assert ok.status_code == 200, ok.text
+
+        rejected = browser.post("/api/evaluate", json={**base_query, "expression": "group_backfill(returns, close, 5)"})
+        assert rejected.status_code == 422, rejected.text
+        assert "cardinality" in rejected.json()["detail"].lower()
+
+        rowwise = browser.post("/api/evaluate", json={**base_query, "expression": "group_neutralize(returns, close)"})
+        assert rowwise.status_code == 200, rowwise.text
+
+
+
