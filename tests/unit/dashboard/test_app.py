@@ -989,3 +989,253 @@ def test_invalid_numba_lag_and_window_bounds_return_422(storage, expression):
         assert response.json()["detail"]
 
 
+def test_draft_authoring_workflow_simulates_once_and_preserves_preview(storage, monkeypatch):
+    import alphalab.dashboard.simulation as sim_module
+
+    sim_calls = 0
+    orig_sim = sim_module.simulate
+
+    def counting_sim(*args, **kwargs):
+        nonlocal sim_calls
+        sim_calls += 1
+        return orig_sim(*args, **kwargs)
+
+    monkeypatch.setattr(sim_module, "simulate", counting_sim)
+
+    with TestClient(create_app(storage, conventions=CONVENTIONS), base_url=ORIGIN) as browser:
+        baseline = make_alpha(browser, "Baseline")
+        baseline_path = f"/api/alphas/{baseline['id']}"
+        assert browser.post(f"{baseline_path}/versions", json=QUERY).status_code == 201
+        assert browser.post(f"{baseline_path}/submit").status_code == 200
+
+        sim_calls = 0
+        draft = make_alpha(browser, "Draft")
+        draft_path = f"/api/alphas/{draft['id']}"
+        draft_query = {**QUERY, "expression": "signal = -close * 2\nsignal"}
+        assert browser.post(f"{draft_path}/versions", json=draft_query).status_code == 201
+
+        # 1. Select draft -> GET /correlations (preview=False) warms cache
+        corr_first = browser.get(f"{draft_path}/correlations")
+        assert corr_first.status_code == 200, corr_first.text
+        assert sim_calls == 1
+
+        # 2. Click Run -> POST /evaluate (preview=True) reuses cached simulation + preview
+        eval_resp = browser.post("/api/evaluate", json=draft_query)
+        assert eval_resp.status_code == 200, eval_resp.text
+        eval_data = eval_resp.json()
+        assert sim_calls == 1
+        assert eval_data["preview"] == [{
+            "name": "Expression output", "date": draft_query["endDate"],
+            "instruments": [{"id": "1", "value": -4.0}, {"id": "2", "value": 2.0}],
+        }, {
+            "name": "signal", "date": draft_query["endDate"],
+            "instruments": [{"id": "1", "value": -4.0}, {"id": "2", "value": 2.0}],
+        }]
+        assert eval_data["correlations"] == corr_first.json()
+
+        # 3. Re-select draft -> GET /correlations hits cache
+        corr_second = browser.get(f"{draft_path}/correlations")
+        assert corr_second.status_code == 200
+        assert corr_second.json() == corr_first.json()
+        assert sim_calls == 1
+
+        # 4. Submit draft -> POST /submit hits cache
+        submit_resp = browser.post(f"{draft_path}/submit")
+        assert submit_resp.status_code == 200, submit_resp.text
+        assert submit_resp.json() == {"passed": True, "correlations": corr_first.json()}
+        assert sim_calls == 1
+
+
+def test_concurrent_correlations_and_evaluate_coalesce_via_single_flight(storage, monkeypatch):
+    from threading import Event
+    import time
+    import alphalab.dashboard.simulation as sim_module
+
+    orig_sim = sim_module.simulate
+    sim_calls = 0
+    entered = Event()
+    release = Event()
+
+    def gated_sim(*args, **kwargs):
+        nonlocal sim_calls
+        sim_calls += 1
+        entered.set()
+        assert release.wait(timeout=5.0), "timed out waiting to release single-flight leader"
+        return orig_sim(*args, **kwargs)
+
+    with TestClient(create_app(storage, conventions=CONVENTIONS), base_url=ORIGIN) as browser:
+        baseline = make_alpha(browser, "Baseline")
+        baseline_path = f"/api/alphas/{baseline['id']}"
+        assert browser.post(f"{baseline_path}/versions", json=QUERY).status_code == 201
+        assert browser.post(f"{baseline_path}/submit").status_code == 200
+
+        draft = make_alpha(browser, "Draft")
+        draft_path = f"/api/alphas/{draft['id']}"
+        draft_query = {**QUERY, "expression": "signal = -close * 2\nsignal"}
+        assert browser.post(f"{draft_path}/versions", json=draft_query).status_code == 201
+
+        monkeypatch.setattr(sim_module, "simulate", gated_sim)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            corr_future = pool.submit(browser.get, f"{draft_path}/correlations")
+            assert entered.wait(timeout=5.0)
+            eval_future = pool.submit(browser.post, "/api/evaluate", json=draft_query)
+            time.sleep(0.05)
+            release.set()
+
+            corr_resp = corr_future.result(timeout=5.0)
+            eval_resp = eval_future.result(timeout=5.0)
+
+        assert sim_calls == 1
+        assert corr_resp.status_code == 200, corr_resp.text
+        assert eval_resp.status_code == 200, eval_resp.text
+        eval_data = eval_resp.json()
+        assert eval_data["correlations"] == corr_resp.json()
+        assert [row["name"] for row in eval_data["preview"]] == ["Expression output", "signal"]
+
+
+def test_simulation_cache_hit_skips_global_lock_and_preserves_preview_contract(storage, monkeypatch):
+    import alphalab.dashboard.simulation as sim_module
+
+    captured: list[sim_module.DashboardSimulation] = []
+    orig_init = sim_module.DashboardSimulation.__init__
+
+    def capturing_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        captured.append(self)
+
+    monkeypatch.setattr(sim_module.DashboardSimulation, "__init__", capturing_init)
+
+    with TestClient(create_app(storage, conventions=CONVENTIONS), base_url=ORIGIN) as browser:
+        sim = captured[-1]
+        draft = make_alpha(browser, "Draft")
+        draft_path = f"/api/alphas/{draft['id']}"
+        assert browser.post(f"{draft_path}/versions", json=QUERY).status_code == 201
+
+        # Warm the cache via preview=False
+        req = sim_module.EvaluationRequest(**QUERY)
+        res_cold, preview_cold = sim.run(req, preview=False)
+        assert preview_cold == []
+
+        # Holding sim._lock must NOT block cache hits (direct or via HTTP /correlations)
+        with sim._lock:
+            res_hit, preview_hit = sim.run(req, preview=True)
+            assert res_hit is res_cold
+            assert [row.name for row in preview_hit] == ["Expression output", "signal"]
+
+            # Mutating returned preview list must not corrupt the cached tuple
+            preview_hit.clear()
+            _, preview_again = sim.run(req, preview=True)
+            assert [row.name for row in preview_again] == ["Expression output", "signal"]
+
+            corr_resp = browser.get(f"{draft_path}/correlations")
+            assert corr_resp.status_code == 200
+            assert corr_resp.json() == []
+
+
+def test_single_flight_error_propagates_without_caching_or_deadlock(storage, monkeypatch):
+    from threading import Event
+    import time
+    from alphalab.dsl import AlphaError
+    import alphalab.dashboard.simulation as sim_module
+
+    orig_sim = sim_module.simulate
+    sim_calls = 0
+    entered = Event()
+    release = Event()
+
+    def failing_once_sim(*args, **kwargs):
+        nonlocal sim_calls
+        sim_calls += 1
+        if sim_calls == 1:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            raise AlphaError("simulated failure")
+        return orig_sim(*args, **kwargs)
+
+    monkeypatch.setattr(sim_module, "simulate", failing_once_sim)
+
+    sim = sim_module.DashboardSimulation(storage, CONVENTIONS)
+    req = sim_module.EvaluationRequest(**QUERY)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(sim.run, req, preview=False)
+        assert entered.wait(timeout=5.0)
+        f2 = pool.submit(sim.run, req, preview=True)
+        time.sleep(0.05)
+        release.set()
+
+        with pytest.raises(AlphaError, match="simulated failure"):
+            f1.result(timeout=5.0)
+        with pytest.raises(AlphaError, match="simulated failure"):
+            f2.result(timeout=5.0)
+
+    assert sim_calls == 1
+    assert len(sim._cache) == 0
+    assert len(sim._inflight) == 0
+
+    # Subsequent retry executes cleanly and populates the cache
+    result, preview = sim.run(req, preview=True)
+    assert sim_calls == 2
+    assert len(sim._cache) == 1
+    assert result.dates == DAYS
+    assert [row.name for row in preview] == ["Expression output", "signal"]
+
+
+def test_simulation_cache_lru_eviction_by_entries_and_bytes(storage, monkeypatch):
+    import alphalab.dashboard.simulation as sim_module
+
+    orig_sim = sim_module.simulate
+    sim_calls = 0
+
+    def counting_sim(*args, **kwargs):
+        nonlocal sim_calls
+        sim_calls += 1
+        return orig_sim(*args, **kwargs)
+
+    monkeypatch.setattr(sim_module, "simulate", counting_sim)
+
+    q_a = sim_module.EvaluationRequest(**{**QUERY, "expression": "close"})
+    q_b = sim_module.EvaluationRequest(**{**QUERY, "expression": "-close"})
+    q_c = sim_module.EvaluationRequest(**{**QUERY, "expression": "truncate(close, 0.25)"})
+    q_d = sim_module.EvaluationRequest(**{**QUERY, "expression": "truncate(close, 0.5)"})
+
+    sim = sim_module.DashboardSimulation(storage, CONVENTIONS, cache_max_entries=2)
+    sim.run(q_a)
+    sim.run(q_b)
+    assert sim_calls == 2
+    assert len(sim._cache) == 2
+
+    # Touch q_a so q_b becomes LRU
+    sim.run(q_a)
+    assert sim_calls == 2
+
+    # Inserting q_c evicts q_b
+    sim.run(q_c)
+    assert sim_calls == 3
+    assert len(sim._cache) == 2
+    assert sim._cache.evictions == 1
+
+    # q_a is still cached; q_b was evicted; q_d differs from q_c by truncation
+    sim.run(q_a)
+    assert sim_calls == 3
+    sim.run(q_d)
+    assert sim_calls == 4
+    assert len(sim._cache) == 2
+    assert sim._cache.evictions == 2
+
+    # Byte-bounded eviction
+    single_size = sim._cache.bytes // len(sim._cache)
+    byte_sim = sim_module.DashboardSimulation(
+        storage, CONVENTIONS, cache_max_entries=32, cache_max_bytes=single_size + single_size // 2,
+    )
+    byte_sim.run(q_a)
+    assert len(byte_sim._cache) == 1
+    assert byte_sim._cache.evictions == 0
+    byte_sim.run(q_b)
+    assert len(byte_sim._cache) == 1
+    assert byte_sim._cache.evictions == 1
+    assert byte_sim._cache.bytes <= byte_sim._cache.max_bytes
+
+
+
