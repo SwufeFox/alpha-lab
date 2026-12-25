@@ -547,3 +547,111 @@ class TestDataPublishers:
         finally:
             collector.close()
 
+    def test_publish_fundamental_loads_concepts_once_per_symbol(self):
+        """publish_fundamental resolves concepts once and reuses them for collect and metadata."""
+        publisher, _, data_collectors = _make_publisher()
+        publisher.upload_fileobj = Mock()
+        resolved = ["sales", "income", "assets"]
+        data_collectors._load_concepts.return_value = resolved
+        data_collectors.collect_fundamental_long.return_value = pl.DataFrame({
+            "symbol": ["AAPL", "AAPL"],
+            "as_of_date": ["2024-06-30", "2024-06-30"],
+            "accn": ["1", "1"],
+            "form": ["10-Q", "10-Q"],
+            "concept": ["sales", "income"],
+            "value": [100.0, 10.0],
+            "start": ["2024-04-01", "2024-04-01"],
+            "end": ["2024-06-30", "2024-06-30"],
+            "frame": ["CY2024Q2", "CY2024Q2"],
+            "is_instant": [False, False],
+        })
+
+        result = publisher.publish_fundamental(
+            sym="AAPL",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            cik="0000320193",
+            security_id=12345,
+        )
+
+        assert result["status"] == "success"
+        data_collectors._load_concepts.assert_called_once_with(None, None)
+        data_collectors.collect_fundamental_long.assert_called_once_with(
+            cik="0000320193",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            symbol="AAPL",
+            concepts=resolved,
+            config_path=None,
+        )
+        uploaded_metadata = publisher.upload_fileobj.call_args[0][2]
+        assert uploaded_metadata["concepts_total"] == "3"
+
+    def test_publish_fundamental_real_collector_loads_concepts_once_no_yaml_parse(self):
+        """End-to-end: publish_fundamental with default config calls _load_concepts once and avoids yaml.safe_load."""
+        from alphalab.data.fundamental.client import MAPPINGS
+        from alphalab.data.pipeline import DataPublishers, FundamentalDataCollector
+
+        collector = FundamentalDataCollector(
+            logger=Mock(),
+            sec_rate_limiter=Mock(),
+            fundamental_cache_size=16,
+        )
+        storage_client = Mock()
+        storage_client.base_path = Mock()
+        publisher = DataPublishers(
+            storage_client=storage_client,
+            logger=Mock(),
+            data_collectors=collector,
+            security_master=Mock(),
+        )
+        publisher.upload_fileobj = Mock()
+
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "cik": 320193,
+            "facts": {
+                "us-gaap": {
+                    "Revenues": {
+                        "label": "Revenues",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 1000000,
+                                    "start": "2024-01-01",
+                                    "end": "2024-03-31",
+                                    "filed": "2024-04-15",
+                                    "frame": "CY2024Q1",
+                                    "form": "10-Q",
+                                    "accn": "0000320193-24-000001",
+                                }
+                            ]
+                        },
+                    }
+                }
+            },
+        }
+
+        try:
+            with (
+                patch.object(requests.Session, "get", return_value=mock_response),
+                patch.object(collector, "_load_concepts", wraps=collector._load_concepts) as spy_load_concepts,
+                patch("alphalab.data.pipeline.collectors.yaml.safe_load") as mock_yaml_load,
+            ):
+                result = publisher.publish_fundamental(
+                    sym="AAPL",
+                    start_date="2024-01-01",
+                    end_date="2024-12-31",
+                    cik="0000320193",
+                    security_id=12345,
+                )
+
+            assert result["status"] == "success"
+            spy_load_concepts.assert_called_once_with(None, None)
+            mock_yaml_load.assert_not_called()
+            uploaded_metadata = publisher.upload_fileobj.call_args[0][2]
+            assert uploaded_metadata["concepts_total"] == str(len(MAPPINGS))
+        finally:
+            collector.close()
+

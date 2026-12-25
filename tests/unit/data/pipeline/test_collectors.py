@@ -542,18 +542,93 @@ class TestFundamentalDataCollector:
     @patch('builtins.open', create=True)
     @patch('yaml.safe_load')
     def test_load_concepts_from_config(self, mock_yaml_load, mock_open):
-        """Test _load_concepts loads from config file"""
+        """Test _load_concepts returns preloaded MAPPINGS keys without disk I/O or YAML parsing"""
+        from alphalab.data.fundamental.client import MAPPINGS
         from alphalab.data.pipeline import FundamentalDataCollector
-        from pathlib import Path
 
-        mock_yaml_load.return_value = {'Revenue': 'mapping1', 'Assets': 'mapping2'}
         mock_logger = Mock(spec=logging.Logger)
         collector = FundamentalDataCollector(logger=mock_logger)
 
         result = collector._load_concepts()
 
-        assert 'Revenue' in result
-        assert 'Assets' in result
+        assert result == list(MAPPINGS.keys())
+        mock_open.assert_not_called()
+        mock_yaml_load.assert_not_called()
+
+        # Verify a fresh list copy is returned so callers cannot mutate shared state
+        result.append('mutated_concept')
+        assert collector._load_concepts() == list(MAPPINGS.keys())
+
+    @patch('builtins.open', create=True)
+    @patch('yaml.safe_load')
+    def test_load_concepts_explicit_default_config_path_uses_preloaded_mappings(
+        self, mock_yaml_load, mock_open
+    ):
+        """Passing FIELD_CONFIG_PATH (directly or unresolved) reuses preloaded MAPPINGS."""
+        from alphalab.data.fundamental.client import FIELD_CONFIG_PATH, MAPPINGS
+        from alphalab.data.pipeline import FundamentalDataCollector
+
+        collector = FundamentalDataCollector(logger=Mock(spec=logging.Logger))
+        unresolved_default = FIELD_CONFIG_PATH.parent / "." / FIELD_CONFIG_PATH.name
+
+        assert collector._load_concepts(config_path=FIELD_CONFIG_PATH) == list(MAPPINGS.keys())
+        assert collector._load_concepts(config_path=unresolved_default) == list(MAPPINGS.keys())
+        mock_open.assert_not_called()
+        mock_yaml_load.assert_not_called()
+
+    def test_load_concepts_custom_config_cached_and_returns_fresh_copy(self, tmp_path):
+        """Custom config_path parses YAML once and returns fresh list copies."""
+        import yaml
+        from alphalab.data.pipeline import collectors as dc
+
+        custom_cfg = tmp_path / "custom_sec_mapping.yaml"
+        custom_cfg.write_text("rev:\n  - Revenues\nassets:\n  - Assets\n", encoding="utf-8")
+
+        dc._load_concepts_from_config.cache_clear()
+        collector = dc.FundamentalDataCollector(logger=Mock(spec=logging.Logger))
+
+        try:
+            with patch('alphalab.data.pipeline.collectors.yaml.safe_load', wraps=yaml.safe_load) as spy_load:
+                first = collector._load_concepts(config_path=custom_cfg)
+                second = collector._load_concepts(config_path=custom_cfg)
+
+            assert first == ['rev', 'assets']
+            assert second == ['rev', 'assets']
+            assert first is not second
+            assert spy_load.call_count == 1
+
+            # Mutating returned list must not affect cached value
+            first.append('extra')
+            assert collector._load_concepts(config_path=custom_cfg) == ['rev', 'assets']
+        finally:
+            dc._load_concepts_from_config.cache_clear()
+
+    def test_load_concepts_custom_config_missing_and_empty_not_cached(self, tmp_path):
+        """Missing or empty custom YAML files fail cleanly without polluting the LRU cache."""
+        from alphalab.data.pipeline import collectors as dc
+
+        dc._load_concepts_from_config.cache_clear()
+        collector = dc.FundamentalDataCollector(logger=Mock(spec=logging.Logger))
+
+        try:
+            missing_cfg = tmp_path / "does_not_exist.yaml"
+            with pytest.raises(FileNotFoundError):
+                collector._load_concepts(config_path=missing_cfg)
+
+            # Creating the file afterward succeeds (exception was not cached)
+            missing_cfg.write_text("income:\n  - NetIncomeLoss\n", encoding="utf-8")
+            assert collector._load_concepts(config_path=missing_cfg) == ['income']
+
+            # Empty YAML file fails cleanly and does not pollute cache
+            empty_cfg = tmp_path / "empty.yaml"
+            empty_cfg.write_text("", encoding="utf-8")
+            with pytest.raises(AttributeError):
+                collector._load_concepts(config_path=empty_cfg)
+
+            empty_cfg.write_text("cash:\n  - Cash\n", encoding="utf-8")
+            assert collector._load_concepts(config_path=empty_cfg) == ['cash']
+        finally:
+            dc._load_concepts_from_config.cache_clear()
 
     def test_get_or_create_fundamental_cache(self):
         """Cache hit returns same object; LRU eviction occurs."""
