@@ -1007,6 +1007,48 @@ def hump_columns(values: np.ndarray, row_limits: np.ndarray) -> np.ndarray:
     return result
 
 
+@njit(cache=True, parallel=True, nogil=True)
+def hump_row_limits(values: np.ndarray, hump_factor: float) -> np.ndarray:
+    """Compute per-row hump limits from a contiguous (n_cols, n_rows) array.
+
+    Uses a two-stage parallel block reduction so each thread scans contiguous
+    ``values[c]`` rows with unit stride instead of striding across columns.
+    """
+    n_cols, n_rows = values.shape
+    if n_rows == 0:
+        return np.empty(0, dtype=np.float64)
+    if n_cols == 0:
+        return np.full(n_rows, 0.0 * hump_factor, dtype=np.float64)
+
+    n_blocks = 16
+    if n_cols < n_blocks:
+        n_blocks = n_cols
+
+    block_sums = np.zeros((n_blocks, n_rows), dtype=np.float64)
+    base_cols = n_cols // n_blocks
+    rem_cols = n_cols % n_blocks
+
+    for b in prange(n_blocks):
+        start_c = b * base_cols + (b if b < rem_cols else rem_cols)
+        end_c = start_c + base_cols + (1 if b < rem_cols else 0)
+        acc = block_sums[b]
+        for c in range(start_c, end_c):
+            col_data = values[c]
+            for i in range(n_rows):
+                v = col_data[i]
+                if not np.isnan(v):
+                    acc[i] += abs(v)
+
+    row_limits = np.empty(n_rows, dtype=np.float64)
+    for i in prange(n_rows):
+        total = 0.0
+        for b in range(n_blocks):
+            total += block_sums[b, i]
+        row_limits[i] = total * hump_factor
+
+    return row_limits
+
+
 @njit(cache=True, nogil=True)
 def _values_are_same(
     curr_val: float, prev_val: float, curr_is_null: bool, prev_is_null: bool
