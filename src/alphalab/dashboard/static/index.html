@@ -168,12 +168,14 @@
           </div>
           <p id="correlation-context" class="correlation-context" hidden></p>
           <p id="correlation-status" class="correlation-status live-hidden" role="status" aria-live="polite"></p>
-          <p id="correlation-empty" class="empty-message">Run an expression to check correlation with saved alphas.</p>
-          <div id="correlations" class="table-scroll" tabindex="0" role="region" aria-label="Correlation with saved alphas" hidden>
-            <table>
-              <thead><tr><th scope="col">Alpha</th><th scope="col">Correlation</th><th scope="col">Check</th></tr></thead>
-              <tbody id="correlation-rows"></tbody>
-            </table>
+          <div id="correlation-results">
+            <p id="correlation-empty" class="empty-message">Run an expression to check correlation with saved alphas.</p>
+            <div id="correlations" class="table-scroll" tabindex="0" role="region" aria-label="Correlation with saved alphas" hidden>
+              <table>
+                <thead><tr><th scope="col">Alpha</th><th scope="col">Correlation</th><th scope="col">Check</th></tr></thead>
+                <tbody id="correlation-rows"></tbody>
+              </table>
+            </div>
           </div>
         </section>
       </section>

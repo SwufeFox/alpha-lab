@@ -8,7 +8,7 @@ const names = [
   "preview-empty", "preview", "preview-select", "preview-date", "preview-rows", "stale-results",
   "pnl-summary", "pnl-total", "pnl-chart", "chart-empty", "pnl-point", "point-controls",
   "point-date", "point-cumulative", "point-daily", "metrics-empty", "metrics", "overview-metrics",
-  "yearly-rows", "correlation-context", "correlation-status", "correlation-empty", "correlations", "correlation-rows",
+  "yearly-rows", "correlation-context", "correlation-status", "correlation-results", "correlation-empty", "correlations", "correlation-rows",
 ];
 const ui = Object.fromEntries(names.map(id => [id, document.getElementById(id)]));
 
@@ -48,10 +48,10 @@ let correlationLoading = false;
 const CORRELATION_LOADING_MESSAGE = "Checking correlations for latest saved version…";
 
 function setCorrelationBusy(isBusy) {
-  const section = ui["correlation-status"]?.closest("section");
-  if (!section) return;
-  if (isBusy) section.setAttribute("aria-busy", "true");
-  else section.removeAttribute("aria-busy");
+  const results = ui["correlation-results"];
+  if (!results) return;
+  if (isBusy) results.setAttribute("aria-busy", "true");
+  else results.removeAttribute("aria-busy");
 }
 
 function correlationSummary(rows) {
