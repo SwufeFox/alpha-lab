@@ -775,9 +775,10 @@ def simulate(
 
     def weights(c: Conventions, lo: date, hi: date) -> tuple[list[str], np.ndarray]:
         if signal_cache is not None and inspect_output is None:
+            cutoff = getattr(store, "_cutoff", None) if c.price_adjustment == "backadjusted" else None
             key = (
                 expr, settings.delay, settings.pasteurization, universe, lo, hi,
-                c.price_adjustment, c.vwap_source, c.pasteurize_inputs, c.pasteurize_scope, c.universe_rule,
+                c.price_adjustment, cutoff, c.vwap_source, c.pasteurize_inputs, c.pasteurize_scope, c.universe_rule,
             )
             cached = signal_cache.get(key)
             if cached is None:

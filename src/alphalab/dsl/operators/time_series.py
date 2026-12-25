@@ -171,12 +171,20 @@ def ts_product(x: pl.DataFrame, d: int) -> pl.DataFrame:
 
 
 def ts_count_nans(x: pl.DataFrame, d: int) -> pl.DataFrame:
-    """Count nulls in rolling window of d periods (partial windows allowed)."""
+    """Count missing values (Polars null and floating-point NaN) in rolling window of d periods."""
     date_col = x.columns[0]
-    return x.select(
-        pl.first(),
-        pl.exclude(date_col).is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
-    )
+    exprs = [
+        (
+            (pl.col(c).is_null() | pl.col(c).is_nan())
+            if x.schema[c].is_float()
+            else pl.col(c).is_null()
+        )
+        .cast(pl.Int64)
+        .rolling_sum(window_size=d, min_samples=1)
+        .alias(c)
+        for c in x.columns[1:]
+    ]
+    return x.select(pl.first(), *exprs)
 
 
 def ts_zscore(x: pl.DataFrame, d: int) -> pl.DataFrame:

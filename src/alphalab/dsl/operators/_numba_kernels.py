@@ -27,173 +27,306 @@ def _rolling_pairs(left: np.ndarray, right: np.ndarray, kernel, args: tuple) -> 
     return out
 
 
+@njit(cache=True, inline="always")
+def _resync_pair_stats(
+    x: np.ndarray, y: np.ndarray, start_x: int, start_y: int, d: int
+) -> tuple[float, float, float, float, float, float, float, float, float, float]:
+    """Exact two-pass centered moments + fresh running sums for a finite pair window.
+
+    Returns (sx, sy, sxy, sx2, sy2, ss_xx, ss_yy, ss_xy, max_abs_x, max_abs_y).
+    Centered second moments are immune to catastrophic cancellation on large levels
+    (e.g. $50,000 BTC prices or 1e12 market-cap spikes).
+    """
+    sx = 0.0
+    sy = 0.0
+    max_abs_x = 0.0
+    max_abs_y = 0.0
+    for j in range(d):
+        xv = x[start_x + j]
+        yv = y[start_y + j]
+        sx += xv
+        sy += yv
+        ax = abs(xv)
+        ay = abs(yv)
+        if ax > max_abs_x:
+            max_abs_x = ax
+        if ay > max_abs_y:
+            max_abs_y = ay
+    mx = sx / d
+    my = sy / d
+    ss_xx = 0.0
+    ss_yy = 0.0
+    ss_xy = 0.0
+    sxy = 0.0
+    sx2 = 0.0
+    sy2 = 0.0
+    for j in range(d):
+        xv = x[start_x + j]
+        yv = y[start_y + j]
+        dx = xv - mx
+        dy = yv - my
+        ss_xx += dx * dx
+        ss_yy += dy * dy
+        ss_xy += dx * dy
+        sxy += xv * yv
+        sx2 += xv * xv
+        sy2 += yv * yv
+    return sx, sy, sxy, sx2, sy2, ss_xx, ss_yy, ss_xy, max_abs_x, max_abs_y
+
+
 @njit(cache=True)
 def rolling_corr_online(x: np.ndarray, y: np.ndarray, result: np.ndarray, d: int) -> None:
-    """O(n) rolling correlation using online algorithm.
-
-    Uses the formula: corr = cov(x,y) / (std(x) * std(y))
-    where cov and std are computed incrementally.
-    Tracks NaN count in window to handle NaN propagation correctly.
-    """
+    """O(n) rolling correlation with inf-poisoning guard and spike-triggered two-pass resync."""
     n = len(x)
-    result[:d-1] = np.nan
+    result[:d - 1] = np.nan
 
     if n < d:
         result[:] = np.nan
         return
 
-    # Initialize running sums for first window
-    sx = 0.0   # sum of x
-    sy = 0.0   # sum of y
-    sxy = 0.0  # sum of x*y
-    sx2 = 0.0  # sum of x^2
-    sy2 = 0.0  # sum of y^2
-    nan_count = 0  # count of NaN values in current window
+    resync_interval = max(d * 4, 64)
+    sx = 0.0
+    sy = 0.0
+    sxy = 0.0
+    sx2 = 0.0
+    sy2 = 0.0
+    max_abs_x = 0.0
+    max_abs_y = 0.0
+    nan_count = 0
+    inf_count = 0
+    had_inf = False
+    steps = 0
 
-    # Initialize first window
     for j in range(d):
-        if np.isnan(x[j]) or np.isnan(y[j]):
+        xv, yv = x[j], y[j]
+        if np.isnan(xv) or np.isnan(yv):
             nan_count += 1
+        elif np.isinf(xv) or np.isinf(yv):
+            inf_count += 1
+            had_inf = True
         else:
-            sx += x[j]
-            sy += y[j]
-            sxy += x[j] * y[j]
-            sx2 += x[j] * x[j]
-            sy2 += y[j] * y[j]
+            sx += xv
+            sy += yv
+            sxy += xv * yv
+            sx2 += xv * xv
+            sy2 += yv * yv
+            ax = abs(xv)
+            ay = abs(yv)
+            if ax > max_abs_x:
+                max_abs_x = ax
+            if ay > max_abs_y:
+                max_abs_y = ay
 
-    if nan_count > 0:
-        result[d-1] = np.nan
+    if nan_count > 0 or inf_count > 0:
+        result[d - 1] = np.nan
     else:
-        # Compute correlation for first window
-        cov = (sxy - sx * sy / d) / d
-        vx = (sx2 - sx * sx / d) / d
-        vy = (sy2 - sy * sy / d) / d
-        if vx > 0 and vy > 0:
-            result[d-1] = cov / np.sqrt(vx * vy)
+        sx, sy, sxy, sx2, sy2, ss_xx, ss_yy, ss_xy, max_abs_x, max_abs_y = _resync_pair_stats(
+            x, y, 0, 0, d
+        )
+        if ss_xx > 0.0 and ss_yy > 0.0:
+            corr = ss_xy / np.sqrt(ss_xx * ss_yy)
+            if corr > 1.0:
+                corr = 1.0
+            elif corr < -1.0:
+                corr = -1.0
+            result[d - 1] = corr
         else:
-            result[d-1] = np.nan
+            result[d - 1] = np.nan
 
-    # Slide window: O(1) per step
     for i in range(d, n):
-        old_x, old_y = x[i-d], y[i-d]
+        old_x, old_y = x[i - d], y[i - d]
         new_x, new_y = x[i], y[i]
-        old_is_nan = np.isnan(old_x) or np.isnan(old_y)
-        new_is_nan = np.isnan(new_x) or np.isnan(new_y)
+        old_nan = np.isnan(old_x) or np.isnan(old_y)
+        old_inf = (not old_nan) and (np.isinf(old_x) or np.isinf(old_y))
+        new_nan = np.isnan(new_x) or np.isnan(new_y)
+        new_inf = (not new_nan) and (np.isinf(new_x) or np.isinf(new_y))
 
-        # Update NaN count
-        if old_is_nan:
+        need_resync = False
+        if old_nan:
             nan_count -= 1
-        if new_is_nan:
-            nan_count += 1
-
-        # Update running sums (only for non-NaN values)
-        if not old_is_nan:
+        elif old_inf:
+            inf_count -= 1
+        else:
             sx -= old_x
             sy -= old_y
             sxy -= old_x * old_y
             sx2 -= old_x * old_x
             sy2 -= old_y * old_y
-        if not new_is_nan:
+            if (abs(old_x) > 0.0 and abs(old_x) >= max_abs_x * 0.5) or (
+                abs(old_y) > 0.0 and abs(old_y) >= max_abs_y * 0.5
+            ):
+                need_resync = True
+
+        if new_nan:
+            nan_count += 1
+        elif new_inf:
+            inf_count += 1
+            had_inf = True
+        else:
             sx += new_x
             sy += new_y
             sxy += new_x * new_y
             sx2 += new_x * new_x
             sy2 += new_y * new_y
+            ax = abs(new_x)
+            ay = abs(new_y)
+            if ax > max_abs_x:
+                max_abs_x = ax
+            if ay > max_abs_y:
+                max_abs_y = ay
 
-        # Compute result only if no NaN in window
-        if nan_count > 0:
+        steps += 1
+        if nan_count > 0 or inf_count > 0:
             result[i] = np.nan
+            continue
+
+        ss_xx = sx2 - sx * sx / d
+        ss_yy = sy2 - sy * sy / d
+        ss_xy = sxy - sx * sy / d
+        # Trigger exact two-pass resync on spike exit, cancellation risk, or periodic interval
+        if (
+            had_inf
+            or need_resync
+            or steps >= resync_interval
+            or not np.isfinite(ss_xx)
+            or not np.isfinite(ss_yy)
+            or not np.isfinite(ss_xy)
+            or ss_xx <= 0.0
+            or ss_yy <= 0.0
+            or ss_xx < 1e-8 * sx2
+            or ss_yy < 1e-8 * sy2
+        ):
+            sx, sy, sxy, sx2, sy2, ss_xx, ss_yy, ss_xy, max_abs_x, max_abs_y = _resync_pair_stats(
+                x, y, i - d + 1, i - d + 1, d
+            )
+            had_inf = False
+            steps = 0
+
+        if ss_xx > 0.0 and ss_yy > 0.0:
+            corr = ss_xy / np.sqrt(ss_xx * ss_yy)
+            if corr > 1.0:
+                corr = 1.0
+            elif corr < -1.0:
+                corr = -1.0
+            result[i] = corr
         else:
-            cov = (sxy - sx * sy / d) / d
-            vx = (sx2 - sx * sx / d) / d
-            vy = (sy2 - sy * sy / d) / d
-            if vx > 0 and vy > 0:
-                result[i] = cov / np.sqrt(vx * vy)
-            else:
-                result[i] = np.nan
+            result[i] = np.nan
 
 
 @njit(cache=True)
 def rolling_cov_online(x: np.ndarray, y: np.ndarray, result: np.ndarray, d: int) -> None:
-    """O(n) rolling covariance using online algorithm.
-
-    Tracks NaN count in window to handle NaN propagation correctly.
-    """
+    """O(n) rolling covariance with inf-poisoning guard and spike-triggered two-pass resync."""
     n = len(x)
-    result[:d-1] = np.nan
+    result[:d - 1] = np.nan
 
     if n < d:
         result[:] = np.nan
         return
 
-    # Initialize running sums
+    resync_interval = max(d * 4, 64)
     sx = 0.0
     sy = 0.0
     sxy = 0.0
+    max_abs_x = 0.0
+    max_abs_y = 0.0
     nan_count = 0
+    inf_count = 0
+    had_inf = False
+    steps = 0
 
-    # Initialize first window
     for j in range(d):
-        if np.isnan(x[j]) or np.isnan(y[j]):
+        xv, yv = x[j], y[j]
+        if np.isnan(xv) or np.isnan(yv):
             nan_count += 1
+        elif np.isinf(xv) or np.isinf(yv):
+            inf_count += 1
+            had_inf = True
         else:
-            sx += x[j]
-            sy += y[j]
-            sxy += x[j] * y[j]
+            sx += xv
+            sy += yv
+            sxy += xv * yv
+            ax = abs(xv)
+            ay = abs(yv)
+            if ax > max_abs_x:
+                max_abs_x = ax
+            if ay > max_abs_y:
+                max_abs_y = ay
 
-    if nan_count > 0:
-        result[d-1] = np.nan
+    if nan_count > 0 or inf_count > 0:
+        result[d - 1] = np.nan
     else:
-        result[d-1] = (sxy - sx * sy / d) / d
+        sx, sy, sxy, _sx2, _sy2, _sxx, _syy, ss_xy, max_abs_x, max_abs_y = _resync_pair_stats(
+            x, y, 0, 0, d
+        )
+        result[d - 1] = ss_xy / d
 
-    # Slide window
     for i in range(d, n):
-        old_x, old_y = x[i-d], y[i-d]
+        old_x, old_y = x[i - d], y[i - d]
         new_x, new_y = x[i], y[i]
-        old_is_nan = np.isnan(old_x) or np.isnan(old_y)
-        new_is_nan = np.isnan(new_x) or np.isnan(new_y)
+        old_nan = np.isnan(old_x) or np.isnan(old_y)
+        old_inf = (not old_nan) and (np.isinf(old_x) or np.isinf(old_y))
+        new_nan = np.isnan(new_x) or np.isnan(new_y)
+        new_inf = (not new_nan) and (np.isinf(new_x) or np.isinf(new_y))
 
-        # Update NaN count
-        if old_is_nan:
+        need_resync = False
+        if old_nan:
             nan_count -= 1
-        if new_is_nan:
-            nan_count += 1
-
-        # Update running sums (only for non-NaN values)
-        if not old_is_nan:
+        elif old_inf:
+            inf_count -= 1
+        else:
             sx -= old_x
             sy -= old_y
             sxy -= old_x * old_y
-        if not new_is_nan:
+            if (abs(old_x) > 0.0 and abs(old_x) >= max_abs_x * 0.5) or (
+                abs(old_y) > 0.0 and abs(old_y) >= max_abs_y * 0.5
+            ):
+                need_resync = True
+
+        if new_nan:
+            nan_count += 1
+        elif new_inf:
+            inf_count += 1
+            had_inf = True
+        else:
             sx += new_x
             sy += new_y
             sxy += new_x * new_y
+            ax = abs(new_x)
+            ay = abs(new_y)
+            if ax > max_abs_x:
+                max_abs_x = ax
+            if ay > max_abs_y:
+                max_abs_y = ay
 
-        # Compute result only if no NaN in window
-        if nan_count > 0:
+        steps += 1
+        if nan_count > 0 or inf_count > 0:
             result[i] = np.nan
-        else:
-            result[i] = (sxy - sx * sy / d) / d
+            continue
+
+        ss_xy = sxy - sx * sy / d
+        if (
+            had_inf
+            or need_resync
+            or steps >= resync_interval
+            or not np.isfinite(ss_xy)
+            or abs(ss_xy) < 1e-8 * abs(sxy)
+        ):
+            sx, sy, sxy, _sx2, _sy2, _sxx, _syy, ss_xy, max_abs_x, max_abs_y = _resync_pair_stats(
+                x, y, i - d + 1, i - d + 1, d
+            )
+            had_inf = False
+            steps = 0
+
+        result[i] = ss_xy / d
 
 
 @njit(cache=True)
-def _compute_regression_result(
-    sx: float, sy: float, sxy: float, sx2: float, sy2: float,
+def _compute_regression_from_centered(
+    x_mean: float, y_mean: float, ss_xx: float, ss_yy: float, ss_xy: float,
     d: int, curr_x: float, curr_y: float, rettype: int
 ) -> float:
-    """Compute regression statistic from running sums.
-
-    rettype: 0=residual, 1=beta, 2=alpha, 3=predicted, 4=corr, 5=r2,
-             6=tstat_beta, 7=tstat_alpha, 8=stderr_beta, 9=stderr_alpha
-    """
-    x_mean = sx / d
-    y_mean = sy / d
-
-    ss_xx = sx2 - sx * sx / d
-    ss_yy = sy2 - sy * sy / d
-    ss_xy = sxy - sx * sy / d
-
-    if ss_xx == 0:
+    """Compute OLS regression statistic from centered second moments."""
+    if ss_xx <= 0.0:
         return np.nan
 
     beta = ss_xy / ss_xx
@@ -208,30 +341,37 @@ def _compute_regression_result(
     elif rettype == 3:  # predicted
         return alpha + beta * curr_x
     elif rettype == 4:  # correlation
-        if ss_yy == 0:
+        if ss_yy <= 0.0:
             return np.nan
-        return ss_xy / np.sqrt(ss_xx * ss_yy)
-    elif rettype == 5:  # r-squared
-        if ss_yy == 0:
-            return np.nan
-        # r2 = 1 - SS_res / SS_tot = corr^2
         corr = ss_xy / np.sqrt(ss_xx * ss_yy)
+        if corr > 1.0:
+            corr = 1.0
+        elif corr < -1.0:
+            corr = -1.0
+        return corr
+    elif rettype == 5:  # r-squared
+        if ss_yy <= 0.0:
+            return np.nan
+        corr = ss_xy / np.sqrt(ss_xx * ss_yy)
+        if corr > 1.0:
+            corr = 1.0
+        elif corr < -1.0:
+            corr = -1.0
         return corr * corr
-    elif rettype >= 6 and rettype <= 9:  # t-stats and std errors
-        # SS_res = SS_yy - SS_xy^2 / SS_xx (OLS identity)
+    elif 6 <= rettype <= 9:  # t-stats and std errors
         ss_res = ss_yy - ss_xy * ss_xy / ss_xx
-        if d <= 2 or ss_res <= 0:
+        if d <= 2 or ss_res <= 0.0:
             return np.nan
         mse = ss_res / (d - 2)
 
         if rettype == 6:  # t-stat beta
             se_beta = np.sqrt(mse / ss_xx)
-            if se_beta == 0:
+            if se_beta == 0.0:
                 return np.nan
             return beta / se_beta
         elif rettype == 7:  # t-stat alpha
             se_alpha = np.sqrt(mse * (1.0 / d + x_mean * x_mean / ss_xx))
-            if se_alpha == 0:
+            if se_alpha == 0.0:
                 return np.nan
             return alpha / se_alpha
         elif rettype == 8:  # stderr beta
@@ -243,10 +383,22 @@ def _compute_regression_result(
 
 
 @njit(cache=True)
+def _compute_regression_result(
+    sx: float, sy: float, sxy: float, sx2: float, sy2: float,
+    d: int, curr_x: float, curr_y: float, rettype: int
+) -> float:
+    """Compute regression statistic from running sums (backward-compatible helper)."""
+    return _compute_regression_from_centered(
+        sx / d, sy / d, sx2 - sx * sx / d, sy2 - sy * sy / d, sxy - sx * sy / d,
+        d, curr_x, curr_y, rettype,
+    )
+
+
+@njit(cache=True)
 def rolling_regression_online_with_lag(
     y: np.ndarray, x: np.ndarray, result: np.ndarray, d: int, lag: int, rettype: int,
 ) -> None:
-    """O(n) rolling OLS regression with lag support.
+    """O(n) rolling OLS regression with lag support, inf guard, and spike-triggered two-pass resync.
 
     rettype: 0=residual, 1=beta, 2=alpha, 3=predicted, 4=corr, 5=r2,
              6=tstat_beta, 7=tstat_alpha, 8=stderr_beta, 9=stderr_alpha
@@ -267,41 +419,52 @@ def rolling_regression_online_with_lag(
     min_idx = d - 1 + lag
     result[:min_idx] = np.nan
 
-    # Running sums
+    resync_interval = max(d * 4, 64)
     sx = 0.0
     sy = 0.0
     sxy = 0.0
     sx2 = 0.0
     sy2 = 0.0
+    max_abs_x = 0.0
+    max_abs_y = 0.0
     nan_count = 0
+    inf_count = 0
+    had_inf = False
+    steps = 0
 
-    # Initialize first window (indices lag to lag+d-1 for x, 0 to d-1 for y alignment)
-    # But we compute at index d-1+lag, so window covers y[lag:lag+d] and x[0:d]
     for j in range(d):
         y_idx = lag + j
         x_idx = j
         if y_idx >= n or np.isnan(x[x_idx]) or np.isnan(y[y_idx]):
             nan_count += 1
+        elif np.isinf(x[x_idx]) or np.isinf(y[y_idx]):
+            inf_count += 1
+            had_inf = True
         else:
-            sx += x[x_idx]
-            sy += y[y_idx]
-            sxy += x[x_idx] * y[y_idx]
-            sx2 += x[x_idx] * x[x_idx]
-            sy2 += y[y_idx] * y[y_idx]
+            xv, yv = x[x_idx], y[y_idx]
+            sx += xv
+            sy += yv
+            sxy += xv * yv
+            sx2 += xv * xv
+            sy2 += yv * yv
+            ax = abs(xv)
+            ay = abs(yv)
+            if ax > max_abs_x:
+                max_abs_x = ax
+            if ay > max_abs_y:
+                max_abs_y = ay
 
-    if nan_count > 0:
+    if nan_count > 0 or inf_count > 0:
         result[min_idx] = np.nan
     else:
-        # curr_x and curr_y for residual/predicted
-        curr_x = x[d - 1]
-        curr_y = y[min_idx]
-        result[min_idx] = _compute_regression_result(
-            sx, sy, sxy, sx2, sy2, d, curr_x, curr_y, rettype
+        sx, sy, sxy, sx2, sy2, ss_xx, ss_yy, ss_xy, max_abs_x, max_abs_y = _resync_pair_stats(
+            x, y, 0, lag, d
+        )
+        result[min_idx] = _compute_regression_from_centered(
+            sx / d, sy / d, ss_xx, ss_yy, ss_xy, d, x[d - 1], y[min_idx], rettype
         )
 
-    # Slide window
     for i in range(min_idx + 1, n):
-        # Window for y: [i - d + 1, i], window for x: [i - d + 1 - lag, i - lag]
         old_y_idx = i - d
         new_y_idx = i
         old_x_idx = i - d - lag
@@ -312,35 +475,74 @@ def rolling_regression_online_with_lag(
         old_x = x[old_x_idx] if old_x_idx >= 0 else np.nan
         new_x = x[new_x_idx] if new_x_idx >= 0 else np.nan
 
-        old_is_nan = np.isnan(old_x) or np.isnan(old_y)
-        new_is_nan = np.isnan(new_x) or np.isnan(new_y)
+        old_nan = np.isnan(old_x) or np.isnan(old_y)
+        old_inf = (not old_nan) and (np.isinf(old_x) or np.isinf(old_y))
+        new_nan = np.isnan(new_x) or np.isnan(new_y)
+        new_inf = (not new_nan) and (np.isinf(new_x) or np.isinf(new_y))
 
-        # Update NaN count
-        if old_is_nan:
+        need_resync = False
+        if old_nan:
             nan_count -= 1
-        if new_is_nan:
-            nan_count += 1
-
-        # Update running sums
-        if not old_is_nan:
+        elif old_inf:
+            inf_count -= 1
+        else:
             sx -= old_x
             sy -= old_y
             sxy -= old_x * old_y
             sx2 -= old_x * old_x
             sy2 -= old_y * old_y
-        if not new_is_nan:
+            if (abs(old_x) > 0.0 and abs(old_x) >= max_abs_x * 0.5) or (
+                abs(old_y) > 0.0 and abs(old_y) >= max_abs_y * 0.5
+            ):
+                need_resync = True
+
+        if new_nan:
+            nan_count += 1
+        elif new_inf:
+            inf_count += 1
+            had_inf = True
+        else:
             sx += new_x
             sy += new_y
             sxy += new_x * new_y
             sx2 += new_x * new_x
             sy2 += new_y * new_y
+            ax = abs(new_x)
+            ay = abs(new_y)
+            if ax > max_abs_x:
+                max_abs_x = ax
+            if ay > max_abs_y:
+                max_abs_y = ay
 
-        if nan_count > 0:
+        steps += 1
+        if nan_count > 0 or inf_count > 0:
             result[i] = np.nan
-        else:
-            result[i] = _compute_regression_result(
-                sx, sy, sxy, sx2, sy2, d, new_x, new_y, rettype
+            continue
+
+        ss_xx = sx2 - sx * sx / d
+        ss_yy = sy2 - sy * sy / d
+        ss_xy = sxy - sx * sy / d
+        if (
+            had_inf
+            or need_resync
+            or steps >= resync_interval
+            or not np.isfinite(ss_xx)
+            or not np.isfinite(ss_yy)
+            or not np.isfinite(ss_xy)
+            or ss_xx <= 0.0
+            or ss_yy <= 0.0
+            or ss_xx < 1e-8 * sx2
+            or ss_yy < 1e-8 * sy2
+        ):
+            sx, sy, sxy, sx2, sy2, ss_xx, ss_yy, ss_xy, max_abs_x, max_abs_y = _resync_pair_stats(
+                x, y, i - d + 1 - lag, i - d + 1, d
             )
+            had_inf = False
+            steps = 0
+
+        result[i] = _compute_regression_from_centered(
+            sx / d, sy / d, ss_xx, ss_yy, ss_xy, d, new_x, new_y, rettype
+        )
 
 
 @njit(cache=True, inline="always")
@@ -616,19 +818,22 @@ def rolling_decay_linear_dense(
 
 @njit(cache=True)
 def rolling_product_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
-    """O(n) rolling product using log transform.
+    """O(n) rolling product using log transform with inf-poisoning guard and periodic resync.
 
     Uses product = exp(sum(log(|x|))) with sign tracking.
-    Handles zeros (product=0), NaNs (propagated), and negative values.
-    Partial windows allowed (min_samples=1).
+    Handles zeros (product=0), NaNs and +-inf (propagated as NaN without poisoning
+    later windows), and negative values. Partial windows allowed (min_samples=1).
     """
     n = len(x)
+    resync_interval = max(d * 4, 64)
 
     log_sum = 0.0
     neg_count = 0
     zero_count = 0
     nan_count = 0
+    inf_count = 0
     valid_count = 0
+    steps = 0
 
     # Build up partial windows
     for i in range(min(d, n)):
@@ -636,6 +841,8 @@ def rolling_product_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
 
         if np.isnan(val):
             nan_count += 1
+        elif np.isinf(val):
+            inf_count += 1
         elif val == 0.0:
             zero_count += 1
             valid_count += 1
@@ -645,7 +852,7 @@ def rolling_product_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
             log_sum += np.log(np.abs(val))
             valid_count += 1
 
-        if nan_count > 0:
+        if nan_count > 0 or inf_count > 0:
             result[i] = np.nan
         elif zero_count > 0:
             result[i] = 0.0
@@ -660,6 +867,8 @@ def rolling_product_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
         old_val = x[i - d]
         if np.isnan(old_val):
             nan_count -= 1
+        elif np.isinf(old_val):
+            inf_count -= 1
         elif old_val == 0.0:
             zero_count -= 1
             valid_count -= 1
@@ -672,6 +881,8 @@ def rolling_product_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
         new_val = x[i]
         if np.isnan(new_val):
             nan_count += 1
+        elif np.isinf(new_val):
+            inf_count += 1
         elif new_val == 0.0:
             zero_count += 1
             valid_count += 1
@@ -681,13 +892,22 @@ def rolling_product_online(x: np.ndarray, result: np.ndarray, d: int) -> None:
             log_sum += np.log(np.abs(new_val))
             valid_count += 1
 
-        if nan_count > 0:
+        steps += 1
+        if nan_count > 0 or inf_count > 0:
             result[i] = np.nan
         elif zero_count > 0:
             result[i] = 0.0
         elif valid_count == 0:
             result[i] = np.nan
         else:
+            if steps >= resync_interval:
+                ls = 0.0
+                for j in range(i - d + 1, i + 1):
+                    v = x[j]
+                    if v != 0.0 and np.isfinite(v):
+                        ls += np.log(np.abs(v))
+                log_sum = ls
+                steps = 0
             sign = -1.0 if (neg_count % 2 == 1) else 1.0
             result[i] = sign * np.exp(log_sum)
 

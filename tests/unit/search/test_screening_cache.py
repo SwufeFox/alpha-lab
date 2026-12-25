@@ -351,3 +351,17 @@ def test_screen_generation_clears_signal_cache_on_budget_stop(tmp_path, monkeypa
     assert len(captured) == 2
     assert captured[0] is captured[1]
     assert len(captured[0]) == 0
+
+
+def test_signal_cache_isolates_backadjusted_read_until_cutoff(tmp_path):
+    """Sharing signal_cache across distinct read_until cutoffs under backadjusted prices must not collide."""
+    store, days = _make_store(tmp_path)
+    start, end = days[15].isoformat(), days[50].isoformat()
+    conv = Conventions(booksize=1_000_000.0, excluded_windows=(), price_adjustment="backadjusted")
+    s = SimSettings(startDate=start, endDate=end, delay=1, decay=0, neutralization="MARKET")
+    signal_cache: dict[tuple, tuple[list[str], np.ndarray]] = {}
+
+    simulate("rank(-close)", s, store, conv, read_until=days[55], signal_cache=signal_cache)
+    simulate("rank(-close)", s, store, conv, read_until=days[70], signal_cache=signal_cache)
+    assert len(signal_cache) == 2
+    assert {k[7] for k in signal_cache} == {days[55], days[70]}
