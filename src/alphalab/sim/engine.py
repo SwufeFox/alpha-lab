@@ -62,6 +62,7 @@ import polars as pl
 from numba import njit, prange
 
 from alphalab.dsl import Alpha, Scalar, operators
+from alphalab.dsl.operators._numba_kernels import factorize_float64_bits
 from alphalab.dsl.parser import _evaluate
 from alphalab.sim.expr import prepare, variable_names, vector_misuse
 from alphalab.sim.settings import Conventions, SimSettings
@@ -370,16 +371,22 @@ def _group_codes(
 
     def encode() -> tuple[np.ndarray, int]:
         raw = store.matrix(group, lo, hi, cols)
-        codes = np.full(raw.shape, -1, dtype=np.int32)
         n_groups = 0
-        if delay < raw.shape[0]:
+        if delay < raw.shape[0] and raw.size > 0:
             src = raw if delay == 0 else raw[:-delay]
-            valid = ~np.isnan(src)
-            if valid.any():
-                uniq, inv = np.unique(src[valid], return_inverse=True)
-                target = codes if delay == 0 else codes[delay:]
-                target[valid] = inv.astype(np.int32, copy=False)
-                n_groups = len(uniq)
+            bits = np.ascontiguousarray(src, dtype=np.float64).ravel().view(np.uint64)
+            enc = factorize_float64_bits(bits)
+            if delay == 0:
+                codes = enc.reshape(raw.shape)
+            else:
+                codes = np.empty(raw.shape, dtype=np.int32)
+                codes[:delay] = -1
+                codes[delay:] = enc.reshape(src.shape)
+            max_code = int(enc.max())
+            if max_code >= 0:
+                n_groups = max_code + 1
+        else:
+            codes = np.full(raw.shape, -1, dtype=np.int32)
         codes.setflags(write=False)
         return codes, n_groups
 
