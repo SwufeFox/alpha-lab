@@ -202,8 +202,8 @@ class _FakeLake:
         self.mirrored.append(prefix)
         return self.local_path(prefix)
 
-    def put_file(self, local, key):
-        self.put.append(key)
+    def put_files(self, items, max_workers=None):
+        self.put.extend(key for _, key in items)
 
 
 def _lake(tmp_path, rec_dates):
@@ -265,3 +265,72 @@ def test_cli_build_estimates_tables(monkeypatch):
          mock.patch("alphalab.lake.client.LakeClient.from_env", return_value="client"):
         assert cli._run_subcommand(["build", "estimates", "--tables", "recs"]) == 0
     b.assert_called_once_with("client", ["recs"])
+
+
+def test_build_estimates_lake_uploads_via_put_files_with_valid_etags(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from unittest.mock import MagicMock
+
+    from alphalab.build.estimates import CALENDAR_KEY, ID_MAP_KEY, RAW_PREFIXES, UPLOAD_PREFIX, build_estimates_lake
+    from alphalab.lake.client import LakeClient, mirror_etag
+
+    s3 = MagicMock()
+    uploaded: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        data = Body.read() if hasattr(Body, "read") else Body
+        etag = hashlib.md5(data).hexdigest()
+        with lock:
+            uploaded[Key] = data
+        return {"ETag": f'"{etag}"'}
+
+    s3.put_object.side_effect = put_object
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    monkeypatch.setattr(client, "put_file", lambda *a, **kw: pytest.fail("build_estimates_lake must use put_files"))
+    batches: list[list[str]] = []
+    real_put_files = client.put_files
+
+    def spy_put_files(items, max_workers=None):
+        pairs = list(items)
+        batches.append([key for _, key in pairs])
+        return real_put_files(pairs, max_workers=max_workers)
+
+    monkeypatch.setattr(client, "put_files", spy_put_files)
+
+    for key, df in ((ID_MAP_KEY, ID_MAP), (CALENDAR_KEY, pl.DataFrame({"date": _cal_from(D(2009, 1, 2))}))):
+        p = client.local_path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(p)
+    rec = pl.DataFrame({"ticker": "AAPL", "statpers": [D(2008, 12, 30), D(2010, 3, 18)], "meanrec": 2.0, "medrec": 2.0,
+                        "stdev": 0.1, "numrec": 10, "numup": 1, "numdown": 0})
+    d = client.local_path(RAW_PREFIXES["recdsum"]) / "part-0.parquet"
+    d.parent.mkdir(parents=True, exist_ok=True)
+    rec.write_parquet(d)
+    ptg = pl.DataFrame({"ticker": ["AAPL"], "statpers": [D(2010, 3, 18)], "curr": ["USD"], "meanptg": [150.0],
+                        "medptg": [149.0], "stdev": [5.0], "ptghigh": [170.0], "ptglow": [120.0], "numest": [12]})
+    d = client.local_path(RAW_PREFIXES["ptgsum"]) / "part-0.parquet"
+    d.parent.mkdir(parents=True, exist_ok=True)
+    ptg.write_parquet(d)
+
+    counts, _ = build_estimates_lake(client, ["recs", "targets"])
+    assert counts == {"recs": 2, "targets": 1}
+    assert len(batches) == 2  # one put_files batch per table
+    expected_keys = {
+        f"{UPLOAD_PREFIX}recs/year=2008.parquet",
+        f"{UPLOAD_PREFIX}recs/year=2008.meta.json",
+        f"{UPLOAD_PREFIX}recs/year=2010.parquet",
+        f"{UPLOAD_PREFIX}recs/year=2010.meta.json",
+        f"{UPLOAD_PREFIX}targets/year=2010.parquet",
+        f"{UPLOAD_PREFIX}targets/year=2010.meta.json",
+    }
+    assert set(uploaded) == expected_keys
+    s3.head_object.assert_not_called()
+    for key, payload in uploaded.items():
+        local = client.local_path(key)
+        assert local.read_bytes() == payload
+        assert mirror_etag(local) == hashlib.md5(payload).hexdigest()

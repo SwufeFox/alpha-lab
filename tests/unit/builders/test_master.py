@@ -494,3 +494,123 @@ def test_predecessor_permno_range_is_bounded_in_emitted_id_map():
         (40272, "10", m.HISTORY_START, D(2022, 12, 31), "crsp_ciz+lake_predecessor"),
         (40272, "20", successor_start, None, "master:securities"),
     ]
+
+
+def test_build_master_uploads_via_put_files_with_valid_etags(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from unittest.mock import MagicMock
+
+    from alphalab.lake.client import LakeClient, mirror_etag
+
+    s3 = MagicMock()
+    uploaded: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        data = Body.read() if hasattr(Body, "read") else Body
+        etag = hashlib.md5(data).hexdigest()
+        with lock:
+            uploaded[Key] = data
+        return {"ETag": f'"{etag}"'}
+
+    s3.put_object.side_effect = put_object
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    monkeypatch.setattr(client, "put_file", lambda *a, **kw: pytest.fail("build_master must use put_files"))
+    batches: list[list[str]] = []
+    real_put_files = client.put_files
+
+    def spy_put_files(items, max_workers=None):
+        pairs = list(items)
+        batches.append([key for _, key in pairs])
+        return real_put_files(pairs, max_workers=max_workers)
+
+    monkeypatch.setattr(client, "put_files", spy_put_files)
+
+    lake_sec = pl.DataFrame(
+        {
+            "sec_id": [5],
+            "permno": [10],
+            "permco": [1],
+            "name": ["New Co"],
+            "security_type": ["common_stock"],
+            "first_trading_date": [D(2021, 1, 4)],
+            "last_trading_date": [None],
+            "is_active": [True],
+            "cusip8": ["BBBBBBBB"],
+            "cik": [None],
+            "composite_figi": [None],
+            "sources": ["taq"],
+            "available_at": [dt.datetime(2021, 1, 4, tzinfo=dt.timezone.utc)],
+        },
+        schema_overrides={
+            "sec_id": pl.Int64, "permno": pl.Int64, "permco": pl.Int64,
+            "last_trading_date": pl.Date, "cik": pl.String, "composite_figi": pl.String,
+        },
+    )
+    lake_id_map = pl.DataFrame(
+        {"key_type": ["permno"], "key": ["10"], "sec_id": [5]},
+        schema={"key_type": pl.String, "key": pl.String, "sec_id": pl.Int64},
+    )
+    ccm = pl.DataFrame(
+        {
+            "gvkey": ["001"], "linktype": ["LU"], "linkprim": ["P"],
+            "lpermno": [10.0], "linkdt": [D(2018, 1, 1)], "linkenddt": [None],
+        },
+        schema_overrides={"linkenddt": pl.Date},
+    )
+    hgic = pl.DataFrame(
+        {
+            "gvkey": ["001"], "indtype": ["GICS"], "gsector": ["20"],
+            "gind": ["201010"], "gsubind": ["20101010"],
+            "indfrom": [D(2018, 1, 1)], "indthru": [None],
+        },
+        schema_overrides={"indthru": pl.Date},
+    )
+    other_links = {"permno": pl.Int64, "sdate": pl.Date, "edate": pl.Date}
+    ibes = pl.DataFrame(schema={**other_links, "score": pl.Int64, "ticker": pl.String})
+    optionm = pl.DataFrame(schema={**other_links, "secid": pl.Int64})
+    taq = pl.DataFrame(
+        schema={"permno": pl.Int64, "date": pl.Date, "sym_root": pl.String, "sym_suffix": pl.String, "ticker": pl.String}
+    )
+    dsf_v2 = pl.DataFrame({"dlycaldt": [D(2020, 1, 2), D(2021, 1, 4)]})
+
+    for key, df in (
+        (m.RAW_KEYS["lake_securities"], lake_sec),
+        (m.RAW_KEYS["lake_listings"], _lake_listing(5, "NEW", D(2021, 1, 4))),
+        (m.RAW_KEYS["lake_id_map"], lake_id_map),
+    ):
+        p = client.local_path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(p)
+
+    for key, df in (
+        (m.RAW_KEYS["stocknames"], _crsp_names()),
+        (m.RAW_KEYS["dsf_v2"], dsf_v2),
+        (m.RAW_KEYS["ccm"], ccm),
+        (m.RAW_KEYS["hgic"], hgic),
+        (m.RAW_KEYS["ibcrsphist"], ibes),
+        (m.RAW_KEYS["opcrsphist"], optionm),
+        (m.RAW_KEYS["taqmclink"], taq),
+    ):
+        d = client.local_path(key.rstrip("/"))
+        d.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(d / "part-0.parquet")
+
+    paths = m.build_master(client)
+    assert set(paths) == {"securities", "listings", "id_map", "classification", "calendar"}
+    assert len(batches) == 1
+    expected_keys = {
+        f"{m.UPLOAD_PREFIX}{name}.{suf}"
+        for name in ("securities", "listings", "id_map", "classification", "calendar")
+        for suf in ("parquet", "meta.json")
+    }
+    assert set(uploaded) == expected_keys
+    s3.head_object.assert_not_called()
+    for key, payload in uploaded.items():
+        local = client.local_path(key)
+        assert local.read_bytes() == payload
+        assert mirror_etag(local) == hashlib.md5(payload).hexdigest()
