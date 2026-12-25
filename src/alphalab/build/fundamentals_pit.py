@@ -322,8 +322,7 @@ def _publish_parts(parts_dir: Path, client: LakeClient, inputs: dict, items: dic
         }, indent=2))
         paths.append(path)
         uploads += [(path, prefix + path.name), (meta, prefix + meta.name)]
-    for local, key in uploads:
-        client.put_file(local, key)
+    client.put_files(uploads)
     return paths
 
 

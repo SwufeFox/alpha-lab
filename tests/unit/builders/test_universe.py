@@ -264,9 +264,10 @@ def test_build_universe_writes_size_liquidity_metadata(tmp_path, local_only):
             assert not local_only
             return self.local_path(prefix)
 
-        def put_file(self, local, key):
+        def put_files(self, items, max_workers=None):
             assert not local_only
-            assert local == self.local_path(key) and local.exists()
+            for local, key in items:
+                assert local == self.local_path(key) and local.exists()
 
     lake = Lake()
     cal_file = lake.local_path(CALENDAR_KEY)
@@ -352,9 +353,10 @@ def test_write_universes_drops_stale_sidecars_before_writing(tmp_path):
         def local_path(self, key):
             return tmp_path / key
 
-        def put_file(self, local, key):
-            assert not local.with_name(local.name + ".etag").exists()  # gone before the upload
-            self.puts.append(key)
+        def put_files(self, items, max_workers=None):
+            for local, key in items:
+                assert not local.with_name(local.name + ".etag").exists()  # gone before the upload
+                self.puts.append(key)
 
     d = tmp_path / "alphalab" / "universe" / "top1"
     d.mkdir(parents=True)
@@ -659,8 +661,8 @@ class _Lake:
     def mirror(self, key):
         return self.root / key
 
-    def put_file(self, local, key):
-        self.puts.append(key)
+    def put_files(self, items, max_workers=None):
+        self.puts.extend(key for _, key in items)
 
 
 def _sp500_lake(tmp_path, cal=CAL, **status):
@@ -741,3 +743,66 @@ def test_build_sp500_universe_needs_a_published_archive(tmp_path):
                    {"primary_key": None}):
         with pytest.raises(ValueError):
             build_sp500_universe(_sp500_lake(tmp_path, **status))
+
+
+def test_build_universe_uploads_via_put_files_with_valid_etags(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from unittest.mock import MagicMock
+
+    from alphalab.build.universe import CALENDAR_KEY, PANEL_PREFIX, UPLOAD_PREFIX, build_universe
+    from alphalab.lake.client import LakeClient, mirror_etag
+
+    s3 = MagicMock()
+    uploaded: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        data = Body.read() if hasattr(Body, "read") else Body
+        etag = hashlib.md5(data).hexdigest()
+        with lock:
+            uploaded[Key] = data
+        return {"ETag": f'"{etag}"'}
+
+    s3.put_object.side_effect = put_object
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    monkeypatch.setattr(client, "put_file", lambda *a, **kw: pytest.fail("build_universe must use put_files"))
+    batches: list[list[str]] = []
+    real_put_files = client.put_files
+
+    def spy_put_files(items, max_workers=None):
+        pairs = list(items)
+        batches.append([key for _, key in pairs])
+        return real_put_files(pairs, max_workers=max_workers)
+
+    monkeypatch.setattr(client, "put_files", spy_put_files)
+
+    cal_file = client.local_path(CALENDAR_KEY)
+    cal_file.parent.mkdir(parents=True)
+    pl.DataFrame({"date": CAL}).write_parquet(cal_file)
+    panel_dir = client.local_path(PANEL_PREFIX)
+    panel_dir.mkdir(parents=True)
+    trades = panel({1: (10.0, 10)}).collect()
+    for year in (2014, 2015):
+        trades.filter(pl.col("date").dt.year() == year).write_parquet(panel_dir / f"year={year}.parquet")
+
+    rule = UniverseRule(metric="size_liquidity", rebalance="daily", stay_in_buffer=0.05)
+    build_universe(client, rule, (1,), local_only=True)
+    assert batches == [] and uploaded == {}
+
+    build_universe(client, rule, (1,), local_only=False)
+    assert len(batches) == 1
+    expected_keys = {
+        f"{UPLOAD_PREFIX}top1/year={year}.{suf}"
+        for year in (2014, 2015)
+        for suf in ("parquet", "meta.json")
+    }
+    assert set(uploaded) == expected_keys
+    s3.head_object.assert_not_called()
+    for key, payload in uploaded.items():
+        local = client.local_path(key)
+        assert local.read_bytes() == payload
+        assert mirror_etag(local) == hashlib.md5(payload).hexdigest()

@@ -339,3 +339,64 @@ def test_taq_resolution_uses_only_the_candidates_valid_each_day():
     assert out.filter(pl.col("vwap_all").is_not_null()).select("sec_id", "date", "vwap_rth", "vwap_all").rows() == [
         (7, dates[0], 9.0, 9.1), (7, dates[4], 9.0, 9.1), (8, dates[1], 9.0, 9.1), (8, dates[3], 9.0, 9.1),
     ]
+
+
+def test_build_equity_daily_uploads_via_put_files_with_valid_etags(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from unittest.mock import MagicMock
+
+    from alphalab.lake.client import LakeClient, mirror_etag
+
+    s3 = MagicMock()
+    uploaded: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        data = Body.read() if hasattr(Body, "read") else Body
+        etag = hashlib.md5(data).hexdigest()
+        with lock:
+            uploaded[Key] = data
+        return {"ETag": f'"{etag}"'}
+
+    s3.put_object.side_effect = put_object
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    monkeypatch.setattr(client, "put_file", lambda *a, **kw: pytest.fail("build_equity_daily must use put_files"))
+    batches: list[list[str]] = []
+    real_put_files = client.put_files
+
+    def spy_put_files(items, max_workers=None):
+        pairs = list(items)
+        batches.append([key for _, key in pairs])
+        return real_put_files(pairs, max_workers=max_workers)
+
+    monkeypatch.setattr(client, "put_files", spy_put_files)
+
+    master_dir = client.local_path(ed.MASTER_PREFIX.rstrip("/"))
+    master_dir.mkdir(parents=True, exist_ok=True)
+    PERMNO.write_parquet(master_dir / "id_map.parquet")
+    pl.DataFrame(
+        {"sec_id": [7], "ticker": ["AB"], "valid_from": [D(2009, 1, 1)], "valid_to": [None]},
+        schema={"sec_id": pl.Int64, "ticker": pl.String, "valid_from": pl.Date, "valid_to": pl.Date},
+    ).write_parquet(master_dir / "listings.parquet")
+    dsf_dir = client.local_path(ed.DSF_KEY.rstrip("/"))
+    dsf_dir.mkdir(parents=True, exist_ok=True)
+    rows({"dlycaldt": D(2015, 3, 2)}, {"dlycaldt": D(2016, 3, 2)}).write_parquet(dsf_dir / "part-0.parquet")
+
+    paths = ed.build_equity_daily(client, years=range(2015, 2017))
+    assert [p.name for p in paths] == ["year=2015.parquet", "year=2016.parquet"]
+    assert len(batches) == 1
+    expected_keys = {
+        f"{ed.UPLOAD_PREFIX}year={year}.{suf}"
+        for year in (2015, 2016)
+        for suf in ("parquet", "meta.json")
+    }
+    assert set(uploaded) == expected_keys
+    s3.head_object.assert_not_called()
+    for key, payload in uploaded.items():
+        local = client.local_path(key)
+        assert local.read_bytes() == payload
+        assert mirror_etag(local) == hashlib.md5(payload).hexdigest()
