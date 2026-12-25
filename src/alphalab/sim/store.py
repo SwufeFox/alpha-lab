@@ -581,15 +581,18 @@ class FeatureStore:
     def _year(self, field: str, year: int, keep: bool = True):
         return self._sources.years.lookup((field, year), lambda: self._load_year(field, year), keep)
 
-    def _years(self, field: str, years: Iterable[int], keep: bool = True) -> list:
+    def _years(self, field: str, years: Iterable[int], keep: bool = True) -> Iterable:
         """Load ``years`` of ``field`` in ascending order, decoding multiple uncached years concurrently.
 
         Cache lookups/updates and (when ``self._client`` is set) mirror downloads stay on the calling thread;
-        the earliest failing year's exception is always re-raised.
+        the earliest failing year's exception is always re-raised. With ``keep=False`` (lean mode) years are
+        decoded lazily one at a time, so at most one decoded year is alive while the caller consumes it.
         """
         year_list = list(years)
         if not year_list:
             return []
+        if not keep:
+            return (self._year(field, y, keep=False) for y in year_list)
         cache = self._sources.years
         hits: dict[int, object] = {}
         misses: list[int] = []

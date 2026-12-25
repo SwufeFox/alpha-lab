@@ -1435,6 +1435,34 @@ def test_parallel_years_bypasses_thread_pool_for_zero_or_one_miss(tmp_path, monk
     assert store.load("close", days[0], days[-1])["1"].to_list() == [2020.0, 2021.0, 2022.0]
 
 
+def test_lean_years_stay_sequential_and_lazy(tmp_path, monkeypatch):
+    """Lean mode exists to bound memory: years decode one at a time, never all at once in a pool."""
+    from alphalab.sim import store as store_mod
+
+    years = (2020, 2021, 2022)
+    days = [date(y, 6, 1) for y in years]
+    write_calendar(tmp_path, days)
+    _universe(tmp_path, "top3000", [(d, 1) for d in days])
+    _put(tmp_path, "close", [(d, 1, float(d.year)) for d in days])
+
+    def forbid_pool(*args, **kwargs):
+        raise AssertionError("lean reads must not decode years concurrently")
+
+    monkeypatch.setattr(store_mod, "ThreadPoolExecutor", forbid_pool)
+    store = FeatureStore(tmp_path)
+    store.lean = True
+    loaded: list[int] = []
+    real = store._load_year
+    monkeypatch.setattr(store, "_load_year", lambda f, y: (loaded.append(y), real(f, y))[1])
+
+    it = store._years("close", years, keep=False)
+    assert loaded == []
+    next(iter(it))
+    assert loaded == [2020]
+    assert store.load("close", days[0], days[-1])["1"].to_list() == [2020.0, 2021.0, 2022.0]
+    assert len(store._sources.years) == 0
+
+
 def test_parallel_years_uses_bounded_pool_and_serializes_client_mirror(tmp_path, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
