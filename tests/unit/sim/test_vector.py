@@ -65,9 +65,72 @@ def test_vector_field_outside_vec_op_raises(store):
 
 
 def test_vec_avg_and_vec_sum_on_lists_with_nulls():
-    df = pl.DataFrame({"date": [1, 2, 3, 4], "a": pl.Series([[1.0, 3.0], [], [None], [2.0, None]], dtype=pl.List(pl.Float64))})
-    assert vec_avg(df)["a"].to_list() == [2.0, None, None, 2.0]
-    assert vec_sum(df)["a"].to_list() == [4.0, None, None, 2.0]
+    import math
+
+    nan = float("nan")
+    df = pl.DataFrame({
+        "date": list(range(1, 12)),
+        "a": pl.Series(
+            [
+                [1.0, 3.0],
+                [],
+                [None],
+                [None, None],
+                None,
+                [2.0, None],
+                [0.0],
+                [1.0, -1.0],
+                [nan],
+                [1.0, nan],
+                [None, nan],
+            ],
+            dtype=pl.List(pl.Float64),
+        ),
+        "b": pl.Series(
+            [
+                [10.0, 20.0],
+                [None, None],
+                None,
+                [],
+                [0.0, None],
+                [-2.0, 2.0, None],
+                [5.0],
+                [None, 4.0],
+                [2.0, 4.0],
+                [nan, 3.0],
+                [0.0, 0.0],
+            ],
+            dtype=pl.List(pl.Float64),
+        ),
+    })
+
+    avg = vec_avg(df)
+    total = vec_sum(df)
+    assert avg.columns == ["date", "a", "b"]
+    assert total.columns == ["date", "a", "b"]
+    assert avg.schema["a"] == pl.Float64 and avg.schema["b"] == pl.Float64
+    assert total.schema["a"] == pl.Float64 and total.schema["b"] == pl.Float64
+
+    assert avg["a"].to_list()[:8] == [2.0, None, None, None, None, 2.0, 0.0, 0.0]
+    assert all(math.isnan(v) for v in avg["a"].to_list()[8:])
+    assert total["a"].to_list()[:8] == [4.0, None, None, None, None, 2.0, 0.0, 0.0]
+    assert all(math.isnan(v) for v in total["a"].to_list()[8:])
+
+    assert avg["b"].to_list()[:9] == [15.0, None, None, None, 0.0, 0.0, 5.0, 4.0, 3.0]
+    assert math.isnan(avg["b"][9]) and avg["b"][10] == 0.0
+    assert total["b"].to_list()[:9] == [30.0, None, None, None, 0.0, 0.0, 5.0, 4.0, 6.0]
+    assert math.isnan(total["b"][9]) and total["b"][10] == 0.0
+
+    int_df = pl.DataFrame({
+        "date": [1, 2, 3, 4, 5, 6],
+        "i": pl.Series([[1, 3], [], [None, None], None, [2, None], [1, -1]], dtype=pl.List(pl.Int64)),
+    })
+    int_avg = vec_avg(int_df)
+    int_sum = vec_sum(int_df)
+    assert int_avg.schema["i"] == pl.Float64
+    assert int_sum.schema["i"] == pl.Int64
+    assert int_avg["i"].to_list() == [2.0, None, None, None, 2.0, 0.0]
+    assert int_sum["i"].to_list() == [4, None, None, None, 2, 0]
 
 
 def test_load_vector_aligns_like_load_and_load_rejects_vector(store):

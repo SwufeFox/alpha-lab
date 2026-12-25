@@ -179,6 +179,8 @@ def test_static_and_origin_access(client):
 
 
 def test_dashboard_html_accessibility_semantics(client):
+    from bs4 import BeautifulSoup
+
     html = client.get("/").text
     assert 'id="alpha-name" type="text" autocomplete="off" aria-required="true"' in html
     assert 'id="error" class="notice live-hidden" role="alert"></p>' in html
@@ -186,6 +188,22 @@ def test_dashboard_html_accessibility_semantics(client):
     assert 'id="submission-status" class="submission-status live-hidden" role="status" aria-live="polite"></span>' in html
     assert 'id="stale-results" class="stale-results live-hidden" role="status" aria-live="polite"></p>' in html
     assert 'id="correlation-status" class="correlation-status live-hidden" role="status" aria-live="polite"></p>' in html
+
+    soup = BeautifulSoup(html, "html.parser")
+    correlation_section = soup.find("section", attrs={"aria-labelledby": "correlation-title"})
+    assert correlation_section is not None
+    correlation_context = correlation_section.find(id="correlation-context")
+    correlation_status = correlation_section.find(id="correlation-status")
+    correlation_results = correlation_section.find(id="correlation-results")
+    assert correlation_context is not None
+    assert correlation_status is not None
+    assert correlation_results is not None
+    assert correlation_results.find(id="correlation-empty") is not None
+    assert correlation_results.find(id="correlations") is not None
+    assert correlation_results.find(id="correlation-status") is None
+    assert correlation_results.find(id="correlation-context") is None
+    assert correlation_status.parent is correlation_section
+    assert correlation_results.parent is correlation_section
 
 
 def test_dashboard_correlation_live_region_and_cancellation_behavior():
@@ -312,7 +330,7 @@ const ids = [
   "preview-empty", "preview", "preview-select", "preview-date", "preview-rows", "stale-results",
   "pnl-summary", "pnl-total", "pnl-chart", "chart-empty", "pnl-point", "point-controls",
   "point-date", "point-cumulative", "point-daily", "metrics-empty", "metrics", "overview-metrics",
-  "yearly-rows", "correlation-context", "correlation-status", "correlation-empty", "correlations", "correlation-rows",
+  "yearly-rows", "correlation-context", "correlation-status", "correlation-results", "correlation-empty", "correlations", "correlation-rows",
 ];
 
 const elements = new Map();
@@ -325,7 +343,11 @@ for (const id of ids) {
 }
 
 const correlationSection = new MockElement("section", "correlation-section");
-for (const id of ["correlation-context", "correlation-status", "correlation-empty", "correlations"]) {
+const correlationResults = elements.get("correlation-results");
+for (const id of ["correlation-empty", "correlations"]) {
+  correlationResults.append(elements.get(id));
+}
+for (const id of ["correlation-context", "correlation-status", "correlation-results"]) {
   correlationSection.append(elements.get(id));
 }
 elements.get("correlation-context").hidden = true;
@@ -449,13 +471,20 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   const errorEl = elements.get("error");
   const alphaSelect = elements.get("alpha-select");
 
-  // 1. selectAlpha() triggers loading announcement, aria-busy, and non-stale empty text.
+  function assertBusyState(isBusy) {
+    assert.equal(correlationResults.hasAttribute("aria-busy"), isBusy);
+    assert.equal(correlationResults.getAttribute("aria-busy"), isBusy ? "true" : null);
+    assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+    assert.equal(statusEl.hasAttribute("aria-busy"), false);
+  }
+
+  // 1. selectAlpha() triggers loading announcement, aria-busy on #correlation-results only, and non-stale empty text.
   alphaSelect.value = "a1";
   await alphaSelect.dispatch("change");
   await flush();
 
   assert.equal(pendingCorrelations.length, 1);
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
   assert.equal(statusEl.textContent, "Checking correlations for latest saved version…");
   assert.equal(statusEl.classList.contains("live-hidden"), false);
   assert.equal(emptyEl.textContent, "Checking correlations for latest saved version…");
@@ -469,7 +498,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await flush();
   await flush();
 
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "Correlations loaded: 1 blocking submission");
   assert.equal(statusEl.classList.contains("live-hidden"), false);
   assert.equal(contextEl.hidden, false);
@@ -481,7 +510,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   assert.equal(pendingCorrelations.length, 2);
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
   assert.equal(statusEl.textContent, "Checking correlations for latest saved version…");
 
   pendingCorrelations[1].gate.resolve(jsonResponse([
@@ -491,7 +520,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await flush();
   await flush();
 
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "Correlations loaded: 2 checked, none blocking");
   assert.equal(statusEl.classList.contains("live-hidden"), false);
 
@@ -500,11 +529,12 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   assert.equal(pendingCorrelations.length, 3);
+  assertBusyState(true);
   pendingCorrelations[2].gate.resolve(jsonResponse({detail: "Correlation backend failed"}, 500));
   await flush();
   await flush();
 
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "");
   assert.equal(statusEl.classList.contains("live-hidden"), true);
   assert.equal(errorEl.textContent, "Correlation backend failed");
@@ -518,7 +548,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await flush();
   const reqA2 = pendingCorrelations[3];
   assert.equal(reqA2.alphaId, "a2");
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   alphaSelect.value = "a1";
   await alphaSelect.dispatch("change");
@@ -527,10 +557,11 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   assert.equal(errorEl.textContent, "");
   assert.equal(pendingCorrelations.length, 5);
   assert.equal(pendingCorrelations[4].alphaId, "a1");
+  assertBusyState(true);
   pendingCorrelations[4].gate.resolve(jsonResponse([]));
   await flush();
   await flush();
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "Correlations loaded: none available");
   assert.equal(emptyEl.hidden, false);
   assert.equal(emptyEl.textContent, "No correlations available for this check.");
@@ -540,13 +571,13 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   const reqBeforeEval = pendingCorrelations[5];
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   await elements.get("run").dispatch("click");
   await flush();
   await flush();
   assert.equal(reqBeforeEval.aborted, true);
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "");
   assert.equal(statusEl.classList.contains("live-hidden"), true);
   assert.equal(contextEl.textContent, "Last run");
@@ -556,13 +587,13 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   const reqBeforeSave = pendingCorrelations[6];
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   await elements.get("save-version").dispatch("click");
   await flush();
   await flush();
   assert.equal(reqBeforeSave.aborted, true);
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "");
   assert.equal(statusEl.classList.contains("live-hidden"), true);
   assert.equal(errorEl.textContent, "");
@@ -572,13 +603,13 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   const reqBeforeReset = pendingCorrelations[7];
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   await elements.get("new-alpha").dispatch("click");
   await flush();
   await flush();
   assert.equal(reqBeforeReset.aborted, true);
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "");
   assert.equal(statusEl.classList.contains("live-hidden"), true);
   assert.equal(errorEl.textContent, "");
@@ -590,7 +621,7 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await alphaSelect.dispatch("change");
   await flush();
   const reqDuringPatch = pendingCorrelations[8];
-  assert.equal(correlationSection.getAttribute("aria-busy"), "true");
+  assertBusyState(true);
 
   elements.get("alpha-name").value = "Alpha One Renamed";
   await elements.get("alpha-name").dispatch("input");
@@ -598,15 +629,31 @@ vm.runInNewContext(source, sandbox, {filename: "app.js"});
   await flush();
   await flush();
   assert.equal(reqDuringPatch.aborted, false);
+  assertBusyState(true);
 
   reqDuringPatch.gate.resolve(jsonResponse([
     {id: "sub-1", name: "Submitted A", correlation: 0.42, blocking: false},
   ]));
   await flush();
   await flush();
-  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assertBusyState(false);
   assert.equal(statusEl.textContent, "Correlations loaded: 1 checked, none blocking");
   assert.equal(tableWrap.hidden, false);
+
+  // 10. Missing #correlation-results element in partial DOM fixture does not throw.
+  const missingSandbox = {
+    ...sandbox,
+    document: {
+      ...document,
+      getElementById(id) { return id === "correlation-results" ? null : (elements.get(id) ?? null); },
+    },
+  };
+  missingSandbox.globalThis = missingSandbox;
+  vm.runInNewContext(source, missingSandbox, {filename: "app.js"});
+  assert.doesNotThrow(() => missingSandbox.setCorrelationBusy(true));
+  assert.doesNotThrow(() => missingSandbox.setCorrelationBusy(false));
+  assert.equal(correlationSection.hasAttribute("aria-busy"), false);
+  assert.equal(statusEl.hasAttribute("aria-busy"), false);
 })().catch(err => {
   console.error(err);
   process.exit(1);
@@ -987,5 +1034,42 @@ def test_invalid_numba_lag_and_window_bounds_return_422(storage, expression):
         response = browser.post("/api/evaluate", json={**QUERY, "expression": expression})
         assert response.status_code == 422, response.text
         assert response.json()["detail"]
+
+
+def test_group_backfill_high_cardinality_returns_422_and_categorical_returns_200(tmp_path):
+    from datetime import timedelta
+    import numpy as np
+
+    n_days, n_secs = 100, 50  # 5,000 distinct continuous values (> 4096 cap)
+    days = [date(2023, 1, 2) + timedelta(days=i) for i in range(n_days)]
+    sec_ids = tuple(range(1, n_secs + 1))
+    rng = np.random.default_rng(123)
+    close = (np.arange(n_days * n_secs, dtype=np.float64).reshape(n_days, n_secs) * 0.01 + 10.0).tolist()
+    returns = (rng.standard_normal((n_days, n_secs)) * 0.01).tolist()
+    sector = [[float(j % 5) for j in range(n_secs)] for _ in range(n_days)]
+
+    lake = tmp_path / "lake" / "alphalab"
+    write_calendar(lake, days + [days[-1] + timedelta(days=1)])
+    put_universe(lake, "TOP3000", [(day, sec) for day in days for sec in sec_ids])
+    put_matrix(lake, "close", days, close, sec_ids=sec_ids)
+    put_matrix(lake, "returns", days, returns, sec_ids=sec_ids)
+    put_matrix(lake, "sector", days, sector, sec_ids=sec_ids)
+
+    base_query = {
+        "universe": "TOP3000",
+        "startDate": days[0].isoformat(),
+        "endDate": days[-1].isoformat(),
+    }
+    with TestClient(create_app(tmp_path, conventions=CONVENTIONS), base_url=ORIGIN) as browser:
+        ok = browser.post("/api/evaluate", json={**base_query, "expression": "group_backfill(returns, sector, 5)"})
+        assert ok.status_code == 200, ok.text
+
+        rejected = browser.post("/api/evaluate", json={**base_query, "expression": "group_backfill(returns, close, 5)"})
+        assert rejected.status_code == 422, rejected.text
+        assert "cardinality" in rejected.json()["detail"].lower()
+
+        rowwise = browser.post("/api/evaluate", json={**base_query, "expression": "group_neutralize(returns, close)"})
+        assert rowwise.status_code == 200, rowwise.text
+
 
 

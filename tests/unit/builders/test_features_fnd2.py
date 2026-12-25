@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
+from pathlib import Path
 
 import polars as pl
 import pytest
 
+from alphalab.build import features_fnd2
 from alphalab.build.features_fnd2 import (
+    CALENDAR_KEY,
+    COMPANY_PREFIX,
     CONFIG_PATH,
     FACT_COLS,
+    FACTS_PREFIX,
+    FX_KEY,
+    ID_MAP_KEY,
     Recipe,
+    _stage_facts,
     acceptance_session,
+    build_features_fnd2,
     cik_links,
     field_state,
     load_config,
@@ -160,3 +170,179 @@ def test_config_parses_and_has_the_probed_fields():
         "AllocatedShareBasedCompensationExpense", "ShareBasedCompensation")
     assert cfg["fn_oth_income_loss_fx_transaction_and_tax_translation_adj_a"].freq == "a"
     assert set(FACT_COLS) >= {"cik", "concept", "available_at"}
+
+
+def _raw_facts(rows):
+    """rows: (taxonomy, cik, concept, unit, period_start, period_end, value, form, accn, available_at)."""
+    return pl.DataFrame(rows, schema={
+        "taxonomy": pl.String, "cik": pl.Int64, "concept": pl.String, "unit": pl.String,
+        "period_start": pl.Date, "period_end": pl.Date, "value": pl.Float64,
+        "form": pl.String, "accn": pl.String, "available_at": pl.Datetime("us", "UTC"),
+    }, orient="row")
+
+
+class _FakeLake:
+    """Minimal LakeClient stand-in backed by a local mirror directory."""
+
+    def __init__(self, root: Path):
+        self.mirror_root = root
+        self.uploads: list[tuple[Path, str]] = []
+
+    def local_path(self, key: str) -> Path:
+        return self.mirror_root / key
+
+    def mirror(self, key: str) -> Path:
+        return self.local_path(key)
+
+    def put_files(self, pairs: list[tuple[Path, str]]) -> None:
+        self.uploads.extend(pairs)
+
+
+def _setup_fake_lake(root: Path, fact_frames: list[pl.DataFrame]) -> _FakeLake:
+    lake = _FakeLake(root)
+    for rel in (CALENDAR_KEY, ID_MAP_KEY, FX_KEY):
+        lake.local_path(rel).parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"date": SESSIONS}, schema={"date": pl.Date}).write_parquet(lake.local_path(CALENDAR_KEY))
+    pl.DataFrame({
+        "sec_id": [10, 20],
+        "id_type": ["cik", "cik"],
+        "id_value": ["0000000001", "0000000002"],
+        "valid_from": [D(2000, 1, 1), D(2000, 1, 1)],
+        "valid_to": [None, None],
+    }, schema={"sec_id": pl.Int64, "id_type": pl.String, "id_value": pl.String,
+               "valid_from": pl.Date, "valid_to": pl.Date}).write_parquet(lake.local_path(ID_MAP_KEY))
+    pl.DataFrame({
+        "pair": ["EURUSD"], "base": ["EUR"], "quote": ["USD"],
+        "observation_date": [D(2022, 12, 30)], "rate": [1.07],
+    }).write_parquet(lake.local_path(FX_KEY))
+    company_dir = lake.local_path(COMPANY_PREFIX)
+    company_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"gvkey": pl.Series([], dtype=pl.String), "cik": pl.Series([], dtype=pl.String)}).write_parquet(
+        company_dir / "part-0000.parquet"
+    )
+    facts_dir = lake.local_path(FACTS_PREFIX)
+    facts_dir.mkdir(parents=True, exist_ok=True)
+    for i, frame in enumerate(fact_frames):
+        frame.write_parquet(facts_dir / f"facts-{i:04d}.parquet")
+    return lake
+
+
+def test_stage_facts_partitions_by_concept_into_indexed_subdirs(tmp_path):
+    f0 = tmp_path / "src0.parquet"
+    f1 = tmp_path / "src1.parquet"
+    _raw_facts([
+        ("us-gaap", 1, "Revenues", "USD", D(2021, 1, 1), D(2021, 12, 31), 100.0, "10-K", "a1", _ts(2022, 3, 1)),
+        ("us-gaap", 1, "Assets", "USD", None, D(2021, 12, 31), 500.0, "10-K", "a1", _ts(2022, 3, 1)),
+        ("ifrs-full", 1, "Revenues", "USD", D(2021, 1, 1), D(2021, 12, 31), 999.0, "10-K", "a1", _ts(2022, 3, 1)),
+        ("us-gaap", 1, "Revenues", "USD", D(2021, 1, 1), D(2021, 12, 31), 888.0, "8-K", "a2", _ts(2022, 3, 2)),
+        ("us-gaap", 1, "Ignored", "USD", D(2021, 1, 1), D(2021, 12, 31), 777.0, "10-K", "a1", _ts(2022, 3, 1)),
+    ]).write_parquet(f0)
+    _raw_facts([
+        ("us-gaap", 2, "Revenues", "USD", D(2021, 1, 1), D(2021, 12, 31), 200.0, "10-Q", "b1", _ts(2022, 3, 2)),
+    ]).write_parquet(f1)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    staged = _stage_facts([f0, f1], {"Revenues", "Assets", "Missing"}, stage_dir)
+
+    assert set(staged) == {"Assets", "Revenues"}
+    assert len(staged["Assets"]) == 1
+    assert len(staged["Revenues"]) == 2
+    # Sorted tags: Assets -> c0000, Missing -> c0001, Revenues -> c0002
+    assert [p.relative_to(stage_dir).as_posix() for p in staged["Assets"]] == ["c0000/part-0000.parquet"]
+    assert [p.relative_to(stage_dir).as_posix() for p in staged["Revenues"]] == [
+        "c0002/part-0000.parquet", "c0002/part-0001.parquet",
+    ]
+    rev = pl.read_parquet(staged["Revenues"])
+    assert rev.columns == FACT_COLS
+    assert rev["concept"].unique().to_list() == ["Revenues"]
+    assert sorted(rev["value"].to_list()) == [100.0, 200.0]
+
+
+def test_stage_facts_handles_empty_inputs(tmp_path):
+    src = tmp_path / "empty.parquet"
+    _raw_facts([
+        ("ifrs-full", 1, "Revenues", "USD", D(2021, 1, 1), D(2021, 12, 31), 10.0, "10-K", "a1", _ts(2022, 3, 1)),
+    ]).write_parquet(src)
+    out = tmp_path / "stage"
+    out.mkdir()
+
+    assert _stage_facts([], {"Revenues"}, out) == {}
+    assert _stage_facts([src], set(), out) == {}
+    assert _stage_facts([src], {"Revenues"}, out) == {}
+    assert list(out.iterdir()) == []
+
+
+def test_build_features_fnd2_shared_tags_parity_and_selective_reads(tmp_path, monkeypatch, caplog):
+    part0 = _raw_facts([
+        # Shared tag "Rev" used by both annual and quarterly fields
+        ("us-gaap", 1, "Rev", "USD", D(2021, 1, 1), D(2021, 12, 31), 100.0, "10-K", "k1", _ts(2022, 3, 1)),
+        ("us-gaap", 1, "Rev", "USD", D(2022, 1, 1), D(2022, 3, 31), 25.0, "10-Q", "q1", _ts(2022, 5, 2)),
+        # Unrelated concept "Cash" used only by cash_a
+        ("us-gaap", 1, "Cash", "USD", None, D(2021, 12, 31), 50.0, "10-K", "k1", _ts(2022, 3, 1)),
+    ])
+    part1 = _raw_facts([
+        ("us-gaap", 2, "RevFallback", "USD", D(2021, 1, 1), D(2021, 12, 31), 200.0, "10-K", "k2", _ts(2022, 3, 1)),
+        ("us-gaap", 2, "Rev", "USD", D(2022, 1, 1), D(2022, 3, 31), 60.0, "10-Q", "q2", _ts(2022, 5, 2)),
+        ("us-gaap", 2, "Cash", "USD", None, D(2021, 12, 31), 80.0, "10-K", "k2", _ts(2022, 3, 1)),
+    ])
+    lake = _setup_fake_lake(tmp_path, [part0, part1])
+
+    recipes = {
+        "rev_a": Recipe("a", ("Rev", "RevFallback", "Rev")),  # duplicate tag should be deduplicated
+        "rev_q": Recipe("q", ("Rev",)),  # shares "Rev" with rev_a
+        "cash_a": Recipe("a", ("Cash",)),
+        "missing_a": Recipe("a", ("NoSuchTag",)),
+    }
+    monkeypatch.setattr(features_fnd2, "load_config", lambda path=CONFIG_PATH: recipes)
+
+    # Spy on pl.read_parquet to verify each field reads only its own concept files (and no duplicates)
+    real_read_parquet = pl.read_parquet
+    staged_reads: list[list[Path]] = []
+
+    def spy_read_parquet(source, *args, **kwargs):
+        if isinstance(source, list) and source and all(
+            isinstance(p, Path) and p.parent.parent.name.startswith("fnd2_") for p in source
+        ):
+            staged_reads.append(list(source))
+        return real_read_parquet(source, *args, **kwargs)
+
+    monkeypatch.setattr(features_fnd2.pl, "read_parquet", spy_read_parquet)
+
+    with caplog.at_level(logging.WARNING, logger=features_fnd2.__name__):
+        written = build_features_fnd2(lake, years=range(2022, 2023))
+
+    assert written == ["rev_a", "rev_q", "cash_a"]
+    assert any("missing_a: no facts for NoSuchTag" in r.message for r in caplog.records)
+
+    # Verify selective reads: exactly 3 staged reads (missing_a never touched disk)
+    # Sorted unique tags: Cash -> c0000, NoSuchTag -> c0001, Rev -> c0002, RevFallback -> c0003
+    assert len(staged_reads) == 3
+    read_subdirs = [[p.parent.name for p in paths] for paths in staged_reads]
+    assert all(len(paths) == len(set(paths)) for paths in staged_reads)  # deduplicated
+    assert read_subdirs[0] == ["c0002", "c0002", "c0003"]  # rev_a: Rev (2 files) + RevFallback (1 file), no Cash
+    assert read_subdirs[1] == ["c0002", "c0002"]           # rev_q: Rev only, no Cash or RevFallback
+    assert read_subdirs[2] == ["c0000", "c0000"]           # cash_a: Cash only, no Rev or RevFallback
+
+    # Output parity against baseline full-scan filtering across all source files
+    all_raw = pl.concat([part0, part1]).filter(pl.col("taxonomy") == "us-gaap").select(FACT_COLS)
+    links = cik_links(pl.read_parquet(lake.local_path(ID_MAP_KEY)),
+                      pl.DataFrame({"gvkey": pl.Series([], dtype=pl.String), "cik": pl.Series([], dtype=pl.String)}))
+    rates = usd_rates(pl.read_parquet(lake.local_path(FX_KEY)))
+    days_2022 = [d for d in SESSIONS if d.year == 2022]
+
+    for field in written:
+        recipe = recipes[field]
+        expected_long = panel(
+            field_state(all_raw.filter(pl.col("concept").is_in(list(recipe.tags))), recipe, rates, SESSIONS),
+            links, days_2022, field,
+        )
+        actual_wide = pl.read_parquet(lake.local_path(f"alphalab/features/{field}/year=2022.parquet"))
+        actual_long = (
+            actual_wide.unpivot(index="date", variable_name="sec_id", value_name=field)
+            .with_columns(pl.col("sec_id").cast(pl.Int64))
+            .filter(pl.col(field).is_not_null())
+            .sort("date", "sec_id")
+        )
+        assert actual_long.equals(expected_long.sort("date", "sec_id"))
+

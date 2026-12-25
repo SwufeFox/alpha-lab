@@ -359,3 +359,89 @@ def test_densify_parallel_determinism_and_no_c_order_rebuild() -> None:
     for _ in range(5):
         _assert_frames_equal(densify(df), first)
 
+
+@pytest.mark.parametrize(
+    ("n_cols", "n_rows"),
+    [
+        (1, 10),
+        (5, 17),
+        (16, 20),
+        (17, 25),
+        (64, 40),
+    ],
+)
+@pytest.mark.parametrize("hump_factor", [0.0, 0.01, 0.25, 1.0])
+def test_hump_row_limits_matches_numpy_random(
+    n_cols: int, n_rows: int, hump_factor: float
+) -> None:
+    rng = np.random.default_rng(2026 + n_cols * 31 + n_rows)
+    values = np.ascontiguousarray(rng.standard_normal((n_cols, n_rows)), dtype=np.float64)
+    values[rng.random((n_cols, n_rows)) < 0.15] = np.nan
+
+    actual = kernels.hump_row_limits(values, float(hump_factor))
+    expected = float(hump_factor) * np.nansum(np.abs(values), axis=0)
+
+    assert actual.dtype == np.float64
+    assert actual.flags.c_contiguous
+    assert actual.shape == (n_rows,)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+@pytest.mark.parametrize("hump_factor", [0.0, 0.01, 1.0])
+def test_hump_row_limits_edge_values(hump_factor: float) -> None:
+    # Columns x Rows:
+    # row 0: all-NaN -> 0.0
+    # row 1: signed infinities (+inf, -inf) -> +inf (or NaN when hump_factor == 0.0)
+    # row 2: single finite negative + NaNs -> abs(val) * hump_factor
+    # row 3: zeros (-0.0, 0.0) -> 0.0
+    # row 4: single -inf + finite -> +inf (or NaN when hump_factor == 0.0)
+    values = np.ascontiguousarray(
+        np.array(
+            [
+                [np.nan, np.inf, -3.5, -0.0, -np.inf],
+                [np.nan, -np.inf, np.nan, 0.0, 2.0],
+                [np.nan, 1.0, np.nan, np.nan, np.nan],
+            ],
+            dtype=np.float64,
+        )
+    )
+    actual = kernels.hump_row_limits(values, float(hump_factor))
+    with np.errstate(invalid="ignore"):
+        expected = float(hump_factor) * np.nansum(np.abs(values), axis=0)
+
+    np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
+    valid = ~np.isnan(actual)
+    np.testing.assert_allclose(actual[valid], expected[valid], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("shape", [(0, 0), (0, 5), (5, 0), (1, 0)])
+@pytest.mark.parametrize("hump_factor", [0.0, 0.01])
+def test_hump_row_limits_empty_shapes(shape: tuple[int, int], hump_factor: float) -> None:
+    values = np.empty(shape, dtype=np.float64)
+    actual = kernels.hump_row_limits(values, float(hump_factor))
+    expected = float(hump_factor) * np.nansum(np.abs(values), axis=0)
+
+    assert actual.dtype == np.float64
+    assert actual.shape == expected.shape
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_hump_uses_hump_row_limits_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    src = inspect.getsource(hump)
+    assert "hump_row_limits" in src
+    assert "nansum" not in src
+
+    called = False
+    orig = kernels.hump_row_limits
+
+    def spy(values: np.ndarray, hump_factor: float) -> np.ndarray:
+        nonlocal called
+        called = True
+        return orig(values, hump_factor)
+
+    monkeypatch.setattr(kernels, "hump_row_limits", spy)
+    df = _build_panel("random")
+    result = hump(df, hump_factor=0.01)
+    assert called
+    _assert_frames_equal(result, _ref_hump(df, hump_factor=0.01))
+

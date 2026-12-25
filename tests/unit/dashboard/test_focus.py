@@ -75,6 +75,7 @@ def test_focus_guard_and_fallbacks_wired_in_app_js():
     assert 'element.closest("[inert]")' in js
     assert 'element.hasAttribute("tabindex")' in js
     assert "async function perform(progress, operation, fallbackFocus = [])" in js
+    assert "!canFocus(document.activeElement)" in js
     assert "focused !== document.body" in js
     assert "[ui.expression]" in js
     assert '[ui["alpha-name"], ui["alpha-select"]]' in js
@@ -185,4 +186,73 @@ def test_retry_keyboard_moves_focus_to_expression_and_returns_on_error(dashboard
     browser_page.keyboard.press("Enter")
     browser_page.locator("#status").filter(has_text="Ready").wait_for()
     retry_button.wait_for(state="hidden")
+    assert _active_element_info(browser_page) == {"tag": "TEXTAREA", "id": "expression"}
+
+
+def test_delete_alpha_fast_microtask_response_restores_focus_to_expression(dashboard_server, browser_page):
+    browser_page.goto(dashboard_server, wait_until="domcontentloaded")
+    browser_page.locator("#status").filter(has_text="Ready").wait_for()
+
+    browser_page.fill("#alpha-name", "Fast Delete Alpha")
+    browser_page.click("#save-details")
+    browser_page.locator("#status").filter(has_text="Details saved").wait_for()
+
+    delete_button = browser_page.locator("#delete-alpha")
+    assert delete_button.is_enabled()
+
+    browser_page.on("dialog", lambda dialog: dialog.accept())
+    browser_page.evaluate("""() => {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        if ((init?.method || "GET").toUpperCase() === "DELETE") {
+          return Promise.resolve(new Response(null, {status: 204}));
+        }
+        return originalFetch(input, init);
+      };
+    }""")
+
+    delete_button.focus()
+    browser_page.keyboard.press("Enter")
+    browser_page.locator("#status").filter(has_text="Alpha deleted").wait_for()
+    browser_page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
+    assert delete_button.is_disabled()
+    assert _active_element_info(browser_page) == {"tag": "TEXTAREA", "id": "expression"}
+
+
+def test_perform_preserves_user_focus_moved_while_busy(dashboard_server, browser_page):
+    browser_page.goto(dashboard_server, wait_until="domcontentloaded")
+    browser_page.locator("#status").filter(has_text="Ready").wait_for()
+
+    browser_page.fill("#alpha-name", "Focus Preserved Alpha")
+    save_button = browser_page.locator("#save-details")
+    assert save_button.is_enabled()
+
+    browser_page.evaluate("""() => {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if ((init?.method || "GET").toUpperCase() === "POST" && url.endsWith("/api/alphas")) {
+          return new Promise(resolve => {
+            window.__resolvePendingSave = () => resolve(originalFetch(input, init));
+          });
+        }
+        return originalFetch(input, init);
+      };
+    }""")
+
+    save_button.focus()
+    browser_page.keyboard.press("Enter")
+    browser_page.locator("#status").filter(has_text="Saving details…").wait_for()
+
+    browser_page.locator("#expression").focus()
+    assert _active_element_info(browser_page) == {"tag": "TEXTAREA", "id": "expression"}
+
+    browser_page.evaluate("() => window.__resolvePendingSave()")
+    browser_page.locator("#status").filter(has_text="Details saved").wait_for()
+    browser_page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
+    assert save_button.is_disabled()
     assert _active_element_info(browser_page) == {"tag": "TEXTAREA", "id": "expression"}

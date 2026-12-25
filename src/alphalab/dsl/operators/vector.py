@@ -10,24 +10,15 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
 
 def vec_avg(x: pl.DataFrame) -> pl.DataFrame:
     """Mean of each vector field (null for an empty or all-null list)."""
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
-    return x.select(
-        pl.col(date_col),
-        *[pl.col(c).list.mean().alias(c) for c in value_cols],
-    )
+    return x.select(x.columns[0], pl.col(_get_value_cols(x)).list.mean())
 
 
 def vec_sum(x: pl.DataFrame) -> pl.DataFrame:
     """Sum of each vector field (null for an empty or all-null list, as in BRAIN)."""
-    date_col = x.columns[0]
-    value_cols = _get_value_cols(x)
+    cols = pl.col(_get_value_cols(x))
     return x.select(
-        pl.col(date_col),
-        *[
-            pl.when(pl.col(c).list.drop_nulls().list.len() > 0).then(pl.col(c).list.sum()).alias(c)
-            for c in value_cols
-        ],
+        x.columns[0],
+        pl.when(cols.list.count_matches(None) < cols.list.len()).then(cols.list.sum()).name.keep(),
     )
 
 

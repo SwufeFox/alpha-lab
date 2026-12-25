@@ -27,6 +27,26 @@ from alphalab.dsl.operators._numba_kernels import (
 )
 from alphalab.dsl.validation import validate_int_param, validate_same_height
 
+MAX_GROUP_BACKFILL_GROUPS_MIN = 4096
+MAX_GROUP_BACKFILL_TABLE_BYTES = 64 * 1024 * 1024  # 64 MiB for cum_sum + cum_count
+
+
+def _validate_group_backfill_cardinality(n_rows: int, n_cols: int, n_groups: int) -> None:
+    """Reject high-cardinality group inputs that would allocate excessive prefix tables."""
+    max_groups = max(n_cols, MAX_GROUP_BACKFILL_GROUPS_MIN)
+    if n_groups > max_groups:
+        raise ValueError(
+            f"group_backfill group cardinality ({n_groups:,}) exceeds maximum allowed ({max_groups:,}); "
+            "use a categorical or bucketed group field instead of a continuous series"
+        )
+    table_bytes = 16 * (n_rows + 1) * n_groups
+    if table_bytes > MAX_GROUP_BACKFILL_TABLE_BYTES:
+        raise ValueError(
+            f"group_backfill prefix table ({table_bytes / (1024 * 1024):.1f} MiB for "
+            f"{n_rows}x{n_groups}) exceeds {MAX_GROUP_BACKFILL_TABLE_BYTES // (1024 * 1024)} MiB budget; "
+            "use a lower-cardinality group field"
+        )
+
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
@@ -42,15 +62,11 @@ def _dense_codes(group: pl.DataFrame) -> np.ndarray:
     if group.width == 0 or group.height == 0:
         return np.empty(group.shape, dtype=np.int32)
     if any(dt in (pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum) for dt in group.dtypes):
-        # Local Polars category table encodes non-null labels to dense 0..K-1 in Rust without Python objects.
-        dtype = pl.Categorical(pl.Categories.random())
-        codes = (
-            group.select(
-                pl.all().cast(pl.Utf8).cast(dtype).to_physical().cast(pl.Int32).fill_null(-1)
-            )
-            .to_numpy(order="c")
-        )
-        return np.ascontiguousarray(codes, dtype=np.int32)
+        # Dense-rank all labels as one Series (column-major) so codes follow sorted label order and are identical
+        # on every call; a shared Categorical table filled by parallel per-column casts is thread-timing dependent.
+        flat = pl.concat([group.get_column(c).cast(pl.Utf8).alias("g") for c in group.columns], rechunk=True)
+        codes = (flat.rank("dense").cast(pl.Int64) - 1).fill_null(-1).to_numpy()
+        return np.ascontiguousarray(codes.reshape(group.shape, order="F"), dtype=np.int32)
     if all(dt == pl.Float64 for dt in group.dtypes):
         raw = group.to_numpy(order="c")
     else:
@@ -264,5 +280,9 @@ def group_backfill(
     date_col, *value_cols = x.columns
     values = finite_values(x, value_cols, order="c")
     groups = _aligned_codes(group, value_cols, expected_height=x.height)
+    n_groups = int(groups.max(initial=-1)) + 1
+    if n_groups == 0:
+        return _rebuild_dataframe(values, x, date_col, value_cols, nan_to_null=True)
+    _validate_group_backfill_cardinality(groups.shape[0], groups.shape[1], n_groups)
     result = group_backfill_kernel(values, groups, d, std)
     return _rebuild_dataframe(result, x, date_col, value_cols, nan_to_null=True)

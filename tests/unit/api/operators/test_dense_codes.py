@@ -661,3 +661,20 @@ class TestGroupCartesianProductFusedKernel:
         for _ in range(5):
             assert group_cartesian_product(g1, g2).equals(first)
 
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    st.lists(
+        st.lists(st.one_of(st.none(), st.sampled_from(["p", "q", "x", "y", "z", "é", "Z", ""])), min_size=4, max_size=4),
+        min_size=1,
+        max_size=12,
+    )
+)
+def test_string_codes_are_deterministic_sorted_label_order(rows: list[list[str | None]]) -> None:
+    """Regression: string codes came from a shared Categorical table filled by parallel casts (thread-timing order)."""
+    df = pl.DataFrame({c: [r[j] for r in rows] for j, c in enumerate("ABCD")}, schema={c: pl.Utf8 for c in "ABCD"})
+    first = _dense_codes(df)
+    np.testing.assert_array_equal(first, _reference_dense_codes(df))
+    for _ in range(5):
+        np.testing.assert_array_equal(_dense_codes(df), first)
