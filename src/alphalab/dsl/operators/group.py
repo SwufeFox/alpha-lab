@@ -8,6 +8,8 @@ Uses numba-optimized row-wise operations for performance. Non-finite inputs (+-i
 missing, like null/NaN: excluded from the group statistics and NaN where a missing input gives NaN.
 """
 
+import os
+
 import numpy as np
 import polars as pl
 
@@ -15,6 +17,9 @@ from alphalab.dsl.operators._elementwise import reconstruct_int64
 from alphalab.dsl.operators.cross_sectional import finite_values
 from alphalab.dsl.operators._numba_kernels import (
     factorize_float64_bits,
+    GROUP_BACKFILL_CELL_BYTES,
+    GROUP_BACKFILL_DEFAULT_TABLE_BYTES,
+    GROUP_BACKFILL_MIN_GROUPS,
     group_backfill_kernel,
     group_cartesian_product_f_order,
     group_extreme_rows,
@@ -27,8 +32,13 @@ from alphalab.dsl.operators._numba_kernels import (
 )
 from alphalab.dsl.validation import validate_int_param, validate_same_height
 
-MAX_GROUP_BACKFILL_GROUPS_MIN = 4096
-MAX_GROUP_BACKFILL_TABLE_BYTES = 64 * 1024 * 1024  # 64 MiB for cum_sum + cum_count
+MAX_GROUP_BACKFILL_GROUPS_MIN = GROUP_BACKFILL_MIN_GROUPS
+# Prefix-table budget (cum_sum + cum_count); ALPHALAB_GROUP_BACKFILL_MAX_MIB overrides it (e.g. lower on the 3 GB server).
+MAX_GROUP_BACKFILL_TABLE_BYTES = (
+    int(os.environ["ALPHALAB_GROUP_BACKFILL_MAX_MIB"]) * 1024 * 1024
+    if os.environ.get("ALPHALAB_GROUP_BACKFILL_MAX_MIB")
+    else GROUP_BACKFILL_DEFAULT_TABLE_BYTES
+)
 
 
 def _validate_group_backfill_cardinality(n_rows: int, n_cols: int, n_groups: int) -> None:
@@ -39,7 +49,7 @@ def _validate_group_backfill_cardinality(n_rows: int, n_cols: int, n_groups: int
             f"group_backfill group cardinality ({n_groups:,}) exceeds maximum allowed ({max_groups:,}); "
             "use a categorical or bucketed group field instead of a continuous series"
         )
-    table_bytes = 16 * (n_rows + 1) * n_groups
+    table_bytes = GROUP_BACKFILL_CELL_BYTES * (n_rows + 1) * n_groups
     if table_bytes > MAX_GROUP_BACKFILL_TABLE_BYTES:
         raise ValueError(
             f"group_backfill prefix table ({table_bytes / (1024 * 1024):.1f} MiB for "
@@ -284,5 +294,8 @@ def group_backfill(
     if n_groups == 0:
         return _rebuild_dataframe(values, x, date_col, value_cols, nan_to_null=True)
     _validate_group_backfill_cardinality(groups.shape[0], groups.shape[1], n_groups)
-    result = group_backfill_kernel(values, groups, d, std)
+    result = group_backfill_kernel(
+        values, groups, d, std, MAX_GROUP_BACKFILL_GROUPS_MIN,
+        MAX_GROUP_BACKFILL_TABLE_BYTES // GROUP_BACKFILL_CELL_BYTES,
+    )
     return _rebuild_dataframe(result, x, date_col, value_cols, nan_to_null=True)

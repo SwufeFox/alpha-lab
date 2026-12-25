@@ -829,7 +829,11 @@ class LakeClient:
         items: Iterable[tuple[Path | str, str]],
         max_workers: int | None = None,
     ) -> None:
-        """Upload ``(local_path, key)`` pairs concurrently, validating every key before transferring."""
+        """Upload ``(local_path, key)`` pairs concurrently, validating every key before transferring.
+
+        Data files go first and ``.json`` sidecars (``*.meta.json`` manifests) only after every data file landed,
+        so a failed batch never publishes metadata that describes a parquet file which was not uploaded.
+        """
         workers = self._resolve_max_workers(max_workers)
         pairs = [(Path(local), key) for local, key in items]
         if not pairs:
@@ -847,6 +851,14 @@ class LakeClient:
         if any_mirror:
             refuse_inside_git([self.mirror_root, self.mirror_root / _LOCK_NAME], "the lake mirror")
         _ = self._s3
+        data = [item for item in validated if not item[1].endswith(".json")]
+        sidecars = [item for item in validated if item[1].endswith(".json")]
+        for phase in (data, sidecars):
+            self._put_phase(phase, workers)
+
+    def _put_phase(self, validated: list[tuple[Path, str, bool]], workers: int) -> None:
+        if not validated:
+            return
         if len(validated) == 1 or workers == 1:
             for local_path, key, mirror in validated:
                 self._put_file_validated(local_path, key, mirror=mirror, checked=mirror)

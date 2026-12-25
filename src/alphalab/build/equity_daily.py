@@ -276,5 +276,6 @@ def build_equity_daily(
         )
         paths.append(path)
         uploads += [(path, UPLOAD_PREFIX + path.name), (meta, UPLOAD_PREFIX + meta.name)]
-    client.put_files(uploads)
+    if uploads:
+        client.put_files(uploads)
     return paths

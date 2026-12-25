@@ -617,5 +617,6 @@ def build_master(client: LakeClient, out_root: Path | None = None) -> dict[str, 
         meta.write_text(json.dumps({**meta_base, "table": name, "rows": df.height}, indent=2))
         uploads += [(path, UPLOAD_PREFIX + path.name), (meta, UPLOAD_PREFIX + meta.name)]
         paths[name] = path
-    client.put_files(uploads)
+    if uploads:
+        client.put_files(uploads)
     return paths

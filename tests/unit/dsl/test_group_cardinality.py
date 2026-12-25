@@ -53,16 +53,22 @@ class TestGroupBackfillCardinalityGuard:
         with pytest.raises(ValueError, match="group_backfill group cardinality"):
             group_backfill(x, continuous_group, 5)
 
-    def test_rejects_prefix_table_exceeding_memory_budget(self) -> None:
-        # n_groups=2500 <= max(n_cols=2500, 4096), but 16 * 2001 * 2500 = ~76.3 MiB > 64 MiB
+    def test_rejects_prefix_table_exceeding_memory_budget(self, monkeypatch) -> None:
+        from alphalab.dsl.operators import group as group_mod
+
+        # n_groups=2500 <= max(n_cols=2500, 4096), but 16 * 2001 * 2500 = ~76.3 MiB > a 64 MiB budget
         n_rows, n_cols = 2000, 2500
+        budget = 64 * 1024 * 1024
+        monkeypatch.setattr(group_mod, "MAX_GROUP_BACKFILL_TABLE_BYTES", budget)
         values = np.ones((n_rows, n_cols), dtype=np.float64)
         values[10, 0] = np.nan
         # Each column j gets group id j (2,500 distinct groups)
         groups = np.broadcast_to(np.arange(n_cols, dtype=np.int32), (n_rows, n_cols)).copy()
 
         with pytest.raises(ValueError, match="memory budget"):
-            group_backfill_kernel(values, groups, 5, 4.0)
+            group_backfill_kernel(values, groups, 5, 4.0, MAX_GROUP_BACKFILL_GROUPS_MIN, budget // 16)
+        # The default 256 MiB budget admits this (~76 MiB) legitimate high-cardinality grouping.
+        assert group_backfill_kernel(values, groups, 5, 4.0).shape == (n_rows, n_cols)
 
         x = _make_wide_df(values)
         g = _make_wide_df(groups.astype(np.float64))

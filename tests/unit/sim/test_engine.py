@@ -1187,3 +1187,20 @@ def test_group_codes_edge_cases():
     assert n_groups_z == 1
     assert (codes_z == 0).all()
 
+
+
+def test_inspected_runs_share_prepared_inputs_and_match_plain_runs(make):
+    """Dashboard previews (``inspect_output``) reuse the prepared-input cache instead of reloading every field."""
+    uni = {"top3000": [(d, s) for d in D for s in (1, 2, 3, 4)]}
+    store = make({"sig": [[1, 2, 3, 4]] * 6}, universe=uni)
+    loads: list[str] = []
+    real_load = store.load
+    store.load = lambda name, *a, **k: (loads.append(name), real_load(name, *a, **k))[1]
+    seen: list[str] = []
+    first = simulate("rank(sig)", S(), store, CONV, inspect_output=lambda name, frame, member: seen.append(name))
+    assert seen and loads.count("sig") == 1
+    second = simulate("-rank(sig)", S(), store, CONV, inspect_output=lambda name, frame, member: None)
+    assert loads.count("sig") == 1  # prepared (shifted/masked) input came from the cache
+    plain = simulate("rank(sig)", S(), store, CONV)
+    assert first.pnl.equals(plain.pnl)
+    assert second.dates == first.dates

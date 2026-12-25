@@ -1241,3 +1241,39 @@ def test_concurrent_put_file_sidecar_writes_stay_atomic_and_uncorrupted(lake, s3
     assert mirror_etag(local) in valid_etags
     s3.head_object.assert_not_called()
 
+
+def test_put_files_publishes_meta_sidecars_only_after_all_data(lake, s3):
+    """A failed data upload must never leave a published ``*.meta.json`` describing it."""
+    items = []
+    for year in (2020, 2021, 2022):
+        for name in (f"year={year}.parquet", f"year={year}.meta.json"):
+            key = f"alphalab/equity/daily/{name}"
+            p = lake.local_path(key)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(name.encode())
+            items.append((p, key))
+    order: list[str] = []
+
+    def put_object(*, Bucket, Key, Body):
+        if hasattr(Body, "read"):
+            Body.read()
+        order.append(Key)
+        return {"ETag": f'"etag-{len(order)}"'}
+
+    s3.put_object.side_effect = put_object
+    lake.put_files(items, max_workers=4)
+    first_meta = min(i for i, k in enumerate(order) if k.endswith(".json"))
+    assert all(k.endswith(".parquet") for k in order[:first_meta])
+    assert sum(k.endswith(".parquet") for k in order) == first_meta == 3
+
+    order.clear()
+
+    def failing(*, Bucket, Key, Body):
+        if Key.endswith("year=2021.parquet"):
+            raise RuntimeError("boom")
+        return put_object(Bucket=Bucket, Key=Key, Body=Body)
+
+    s3.put_object.side_effect = failing
+    with pytest.raises(RuntimeError, match="boom"):
+        lake.put_files(items, max_workers=4)
+    assert not any(k.endswith(".json") for k in order)

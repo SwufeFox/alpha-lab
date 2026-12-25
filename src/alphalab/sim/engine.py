@@ -367,7 +367,11 @@ def _decay(a: np.ndarray, n: int) -> np.ndarray:
 def _group_codes(
     store: FeatureStore, group: str, delay: int, lo: date, hi: date, cols: list[str],
 ) -> tuple[np.ndarray, int]:
-    """Encode the shifted neutralization group frame once into dense int32 codes (-1 for null) and group count."""
+    """Encode the shifted neutralization group frame once into dense int32 codes and group count.
+
+    Codes are first-seen dense labels; non-finite group ids (null/NaN/+-inf) are missing (-1), as in the DSL group
+    operators, so those cells are left out of neutralization.
+    """
 
     def encode() -> tuple[np.ndarray, int]:
         raw = store.matrix(group, lo, hi, cols)
@@ -676,7 +680,8 @@ def _signal(
                    else store.load(src, lo, hi, adjust=conv.price_adjustment))
             return _mask(raw, member, delay) if masked else _shift(raw, delay)
 
-        if inspect_output is not None or (not delay and not masked):
+        # Prepared inputs are immutable frames, so runs that sample assignments (dashboard previews) share them too.
+        if not delay and not masked:
             return load()
         key = (src, lo, hi, conv.price_adjustment, delay, universe if masked else None)
         return store._inputs.lookup(key, load)

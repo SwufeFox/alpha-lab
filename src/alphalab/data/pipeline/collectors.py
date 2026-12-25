@@ -23,8 +23,14 @@ from alphalab.data.universe.current import fetch_all_stocks
 from alphalab.utils.logger import setup_logger
 
 
-@functools.lru_cache(maxsize=16)
 def _load_concepts_from_config(resolved_path: Path) -> tuple[str, ...]:
+    """Concept names of a custom field config, re-read whenever the file changes (mtime or size)."""
+    stat = resolved_path.stat()
+    return _parse_concepts(resolved_path, stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=16)
+def _parse_concepts(resolved_path: Path, _mtime_ns: int, _size: int) -> tuple[str, ...]:
     with open(resolved_path, encoding="utf-8") as f:
         mappings = yaml.safe_load(f)
         return tuple(mappings.keys())

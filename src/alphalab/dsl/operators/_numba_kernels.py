@@ -2553,14 +2553,27 @@ def group_mean_rows(
     return result
 
 
+GROUP_BACKFILL_MIN_GROUPS = 4096
+"""Floor of the group_backfill cardinality cap (the cap is ``max(n_cols, GROUP_BACKFILL_MIN_GROUPS)``)."""
+GROUP_BACKFILL_CELL_BYTES = 16
+"""Bytes per (row, group) cell of the group_backfill prefix tables: float64 cum_sum + intp cum_count."""
+GROUP_BACKFILL_DEFAULT_TABLE_BYTES = 256 * 1024 * 1024
+
+
 @njit(cache=True, parallel=True)
 def group_backfill_kernel(
     values: np.ndarray,
     groups: np.ndarray,
     d: int,
     std: float,
+    min_groups: int = GROUP_BACKFILL_MIN_GROUPS,
+    max_table_cells: int = GROUP_BACKFILL_DEFAULT_TABLE_BYTES // GROUP_BACKFILL_CELL_BYTES,
 ) -> np.ndarray:
-    """Fill missing values using each group's time-ordered history."""
+    """Fill missing values using each group's time-ordered history.
+
+    ``min_groups``/``max_table_cells`` bound the prefix tables (``(n_rows + 1) * n_groups`` cells); callers pass the
+    configured limits so the Python-side guard and the kernel never disagree.
+    """
     if d < 1:
         raise ValueError("rolling window must be positive")
     n_rows, n_cols = values.shape
@@ -2578,10 +2591,10 @@ def group_backfill_kernel(
         return result
     n_groups = max_gid + 1
 
-    max_groups = n_cols if n_cols > 4096 else 4096
+    max_groups = n_cols if n_cols > min_groups else min_groups
     if n_groups > max_groups:
         raise ValueError("group_backfill group cardinality exceeds maximum allowed limit")
-    if np.int64(n_rows + 1) * np.int64(n_groups) > np.int64(4194304):  # 64 MiB / 16 bytes
+    if np.int64(n_rows + 1) * np.int64(n_groups) > np.int64(max_table_cells):
         raise ValueError("group_backfill prefix table exceeds maximum memory budget")
 
     cum_sum = np.zeros((n_rows + 1, n_groups), dtype=np.float64)

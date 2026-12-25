@@ -584,7 +584,7 @@ class TestFundamentalDataCollector:
         custom_cfg = tmp_path / "custom_sec_mapping.yaml"
         custom_cfg.write_text("rev:\n  - Revenues\nassets:\n  - Assets\n", encoding="utf-8")
 
-        dc._load_concepts_from_config.cache_clear()
+        dc._parse_concepts.cache_clear()
         collector = dc.FundamentalDataCollector(logger=Mock(spec=logging.Logger))
 
         try:
@@ -601,13 +601,32 @@ class TestFundamentalDataCollector:
             first.append('extra')
             assert collector._load_concepts(config_path=custom_cfg) == ['rev', 'assets']
         finally:
-            dc._load_concepts_from_config.cache_clear()
+            dc._parse_concepts.cache_clear()
+
+    def test_load_concepts_custom_config_edit_is_picked_up(self, tmp_path):
+        """Editing a custom YAML in a long-running process invalidates the cached concepts."""
+        import os
+
+        from alphalab.data.pipeline import collectors as dc
+
+        custom_cfg = tmp_path / "custom_sec_mapping.yaml"
+        custom_cfg.write_text("rev:\n  - Revenues\n", encoding="utf-8")
+        dc._parse_concepts.cache_clear()
+        collector = dc.FundamentalDataCollector(logger=Mock(spec=logging.Logger))
+        try:
+            assert collector._load_concepts(config_path=custom_cfg) == ['rev']
+            custom_cfg.write_text("rev:\n  - Revenues\nnet:\n  - NetIncomeLoss\n", encoding="utf-8")
+            st = custom_cfg.stat()
+            os.utime(custom_cfg, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            assert collector._load_concepts(config_path=custom_cfg) == ['rev', 'net']
+        finally:
+            dc._parse_concepts.cache_clear()
 
     def test_load_concepts_custom_config_missing_and_empty_not_cached(self, tmp_path):
         """Missing or empty custom YAML files fail cleanly without polluting the LRU cache."""
         from alphalab.data.pipeline import collectors as dc
 
-        dc._load_concepts_from_config.cache_clear()
+        dc._parse_concepts.cache_clear()
         collector = dc.FundamentalDataCollector(logger=Mock(spec=logging.Logger))
 
         try:
@@ -628,7 +647,7 @@ class TestFundamentalDataCollector:
             empty_cfg.write_text("cash:\n  - Cash\n", encoding="utf-8")
             assert collector._load_concepts(config_path=empty_cfg) == ['cash']
         finally:
-            dc._load_concepts_from_config.cache_clear()
+            dc._parse_concepts.cache_clear()
 
     def test_get_or_create_fundamental_cache(self):
         """Cache hit returns same object; LRU eviction occurs."""
