@@ -331,10 +331,7 @@ def hump(x: pl.DataFrame, hump_factor: float = 0.01) -> pl.DataFrame:
     values = np.ascontiguousarray(
         x.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
     )
-    row_limits = np.ascontiguousarray(
-        hump_factor * np.nansum(np.abs(values), axis=0),
-        dtype=np.float64,
-    )
+    row_limits = kernels.hump_row_limits(values, float(hump_factor))
     result = kernels.hump_columns(values, row_limits)
     return pl.DataFrame(result.T, schema=columns, orient="row").insert_column(0, x[date_col])
 
