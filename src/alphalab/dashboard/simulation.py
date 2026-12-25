@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import asdict
+from collections import OrderedDict
+from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from math import isfinite
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 import polars as pl
 
@@ -22,6 +23,87 @@ from alphalab.sim.store import UNIVERSES, FeatureStore
 
 PREVIEW_INSTRUMENTS = 8
 PREVIEW_ASSIGNMENTS = 8
+SIMULATION_CACHE_MAX_ENTRIES = 32
+SIMULATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+SimCacheKey = tuple[str, float, str, date, date, bool]
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedRun:
+    result: SimResult
+    preview: tuple[PreviewRow, ...]
+
+
+class _InFlight:
+    __slots__ = ("done", "value", "error")
+
+    def __init__(self) -> None:
+        self.done = Event()
+        self.value: _CachedRun | None = None
+        self.error: Exception | None = None
+
+
+def _estimated_size(obj: object) -> int:
+    estimator = getattr(obj, "estimated_size", None)
+    return int(estimator()) if callable(estimator) else 0
+
+
+def _estimate_entry_bytes(entry: _CachedRun) -> int:
+    result = entry.result
+    size = (
+        _estimated_size(result.weights)
+        + _estimated_size(result.pnl)
+        + _estimated_size(result.pnl_extended)
+        + _estimated_size(result.traded)
+        + _estimated_size(result.long_count)
+        + _estimated_size(result.short_count)
+        + len(result.dates) * 56
+    )
+    for row in entry.preview:
+        size += len(row.name) + 64 + len(row.instruments) * 64
+    return size
+
+
+class _SimulationCache:
+    """Bounded LRU cache for compact simulation results and preview rows."""
+
+    def __init__(self, *, max_entries: int, max_bytes: int) -> None:
+        if max_entries < 0:
+            raise ValueError(f"max_entries must be >= 0, got {max_entries}")
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self._entries: OrderedDict[SimCacheKey, tuple[_CachedRun, int]] = OrderedDict()
+        self.bytes = 0
+        self.evictions = 0
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def get(self, key: SimCacheKey) -> _CachedRun | None:
+        found = self._entries.get(key)
+        if found is None:
+            return None
+        self._entries.move_to_end(key)
+        return found[0]
+
+    def put(self, key: SimCacheKey, entry: _CachedRun) -> None:
+        size = _estimate_entry_bytes(entry)
+        existing = self._entries.pop(key, None)
+        if existing is not None:
+            self.bytes -= existing[1]
+        if self.max_entries == 0 or self.max_bytes == 0 or size > self.max_bytes:
+            return
+        while self._entries and (
+            len(self._entries) >= self.max_entries or self.bytes + size > self.max_bytes
+        ):
+            _, (_, old_size) = self._entries.popitem(last=False)
+            self.bytes -= old_size
+            self.evictions += 1
+        self._entries[key] = (entry, size)
+        self.bytes += size
 
 
 class DashboardDataError(ValueError):
@@ -60,11 +142,21 @@ def _simulation_expression(expression: str) -> tuple[str, float]:
 
 
 class DashboardSimulation:
-    def __init__(self, storage_root: Path, conventions: Conventions | None = None):
+    def __init__(
+        self,
+        storage_root: Path,
+        conventions: Conventions | None = None,
+        *,
+        cache_max_entries: int = SIMULATION_CACHE_MAX_ENTRIES,
+        cache_max_bytes: int = SIMULATION_CACHE_MAX_BYTES,
+    ):
         root = storage_root / "lake" / "alphalab"
         self.store = FeatureStore(root)
         self.conventions = Conventions.load() if conventions is None else conventions
         self._lock = Lock()
+        self._cache_lock = Lock()
+        self._cache = _SimulationCache(max_entries=cache_max_entries, max_bytes=cache_max_bytes)
+        self._inflight: dict[SimCacheKey, _InFlight] = {}
         if not (root / "master" / "calendar.parquet").is_file():
             raise DashboardDataError(f"missing simulator calendar under {root / 'master'}; run alab build master")
         self._returns = _partitions(root / "features" / "returns")
@@ -122,20 +214,59 @@ class DashboardSimulation:
         if query.endDate < self.config.endDate:
             next_session = self.store.sessions(query.endDate + timedelta(days=1), self.config.endDate)[:1]
             include_next_session = len(next_session) > 0 and next_session[0].item() in self._available_dates
-        out: list[PreviewRow] = []
-        with self._lock:
-            result = simulate(
-                expression, settings, self.store, self.conventions,
-                inspect_output=(lambda name, frame, members: _sample_output(
-                    name, frame, members, query, self.conventions, out
-                ))
-                if preview else None,
-                include_next_session=include_next_session,
-                keep_weights=False,
-            )
-        if not result.dates:
-            raise ValueError("the chosen window contains no sessions after applying simulator conventions")
-        return result, out
+
+        key: SimCacheKey = (
+            expression, truncation, query.universe, query.startDate, query.endDate, include_next_session,
+        )
+        while True:
+            with self._cache_lock:
+                cached = self._cache.get(key)
+                if cached is not None:
+                    return cached.result, (list(cached.preview) if preview else [])
+                flight = self._inflight.get(key)
+                if flight is None:
+                    flight = _InFlight()
+                    self._inflight[key] = flight
+                    break
+            flight.done.wait()
+            if flight.error is not None:
+                raise flight.error  # like Future.result(): every waiter sees the leader's exception
+            if flight.value is not None:
+                return flight.value.result, (list(flight.value.preview) if preview else [])
+            # The leader was aborted by a non-Exception (e.g. KeyboardInterrupt); retry, possibly as the new leader.
+
+        entry: _CachedRun | None = None
+        error: Exception | None = None
+        try:
+            out: list[PreviewRow] = []
+            with self._lock:
+                result = simulate(
+                    expression, settings, self.store, self.conventions,
+                    inspect_output=lambda name, frame, members: _sample_output(
+                        name, frame, members, query, self.conventions, out
+                    ),
+                    include_next_session=include_next_session,
+                    keep_weights=False,
+                )
+            if not result.dates:
+                raise ValueError("the chosen window contains no sessions after applying simulator conventions")
+            entry = _CachedRun(result=result, preview=tuple(out))
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            with self._cache_lock:
+                try:
+                    if entry is not None:
+                        flight.value = entry
+                        self._cache.put(key, entry)
+                    else:
+                        flight.error = error
+                finally:
+                    self._inflight.pop(key, None)
+                    flight.done.set()
+
+        return entry.result, (list(entry.preview) if preview else [])
 
 
 def _sample_output(
