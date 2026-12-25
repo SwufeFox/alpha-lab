@@ -95,16 +95,22 @@ def _old_simulate(expr, settings, store, conv, universe_override=None, read_unti
         ext_days, ext_pnl = np.append(ext_days, nxt), np.append(ext_pnl, extra)
     w = w[keep]
     return {"dates": sess[keep], "weights": w, "pnl": pnl[keep], "ext_days": ext_days, "ext_pnl": ext_pnl,
-            "traded": traded[keep], "long": (w > 0).sum(axis=1), "short": (w < 0).sum(axis=1), "cols": cols}
+            "traded": traded[keep], "long": (w > 0).sum(axis=1), "short": (w < 0).sum(axis=1),
+            "max_abs_weight": float(np.abs(w).max(initial=0.0)), "cols": cols}
 
 
 def _same_run(new, old, weights=True) -> bool:
+    pnl = new.pnl["pnl"].to_numpy()
+    traded = new.traded.to_numpy()
+    ext_pnl = new.pnl_extended["pnl"].to_numpy()
     ok = (np.array_equal(np.array(new.dates, dtype="datetime64[D]"), old["dates"])
-          and _same(new.pnl["pnl"].to_numpy(), old["pnl"]) and _same(new.traded.to_numpy(), old["traded"])
+          and pnl.shape == old["pnl"].shape and np.allclose(pnl, old["pnl"], rtol=1e-12, atol=1e-12)
+          and traded.shape == old["traded"].shape and np.allclose(traded, old["traded"], rtol=1e-12, atol=1e-12)
           and np.array_equal(new.pnl_extended["date"].to_numpy(), old["ext_days"])
-          and _same(new.pnl_extended["pnl"].to_numpy(), old["ext_pnl"])
+          and ext_pnl.shape == old["ext_pnl"].shape and np.allclose(ext_pnl, old["ext_pnl"], rtol=1e-12, atol=1e-12)
           and np.array_equal(new.long_count.to_numpy(), old["long"])
-          and np.array_equal(new.short_count.to_numpy(), old["short"]))
+          and np.array_equal(new.short_count.to_numpy(), old["short"])
+          and new.max_abs_weight == old["max_abs_weight"])
     if weights:
         return ok and new.weights.columns[1:] == old["cols"] and _same(new.weights.drop("date").to_numpy(),
                                                                          old["weights"])
@@ -224,7 +230,8 @@ def test_book_blocks_are_the_whole_matrix_formulas(n, k, seed, lag, first, vwap)
     for lagged in ((False, True) if vwap else (False,)):
         new = E._book(w, ret, fill, lag, min(first, n), lagged_vwap=lagged)
         old = _old_book(w, ret, fill, lag, min(first, n), lagged_vwap=lagged)
-        assert _same(new[0], old[0]) and _same(new[1], old[1])
+        assert new[0].shape == old[0].shape and np.allclose(new[0], old[0], rtol=1e-12, atol=1e-12)
+        assert new[1].shape == old[1].shape and np.allclose(new[1], old[1], rtol=1e-12, atol=1e-12)
 
 
 @given(n=st.one_of(st.integers(1, 3 * E._BOOK_ROWS + 3), _rows(3)), size=st.integers(2, 300))
