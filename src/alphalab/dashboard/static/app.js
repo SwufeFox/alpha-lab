@@ -217,7 +217,8 @@ async function perform(progress, operation, fallbackFocus = []) {
   } finally {
     busy = false;
     syncControls();
-    if (document.activeElement === document.body && focused instanceof HTMLElement && focused !== document.body) {
+    if ((!document.activeElement || document.activeElement === document.body || !canFocus(document.activeElement)) &&
+        focused instanceof HTMLElement && focused !== document.body) {
       const fallbacks = Array.isArray(fallbackFocus) ? fallbackFocus : fallbackFocus ? [fallbackFocus] : [];
       const target = [focused, ...fallbacks, ui.main].find(canFocus);
       target?.focus({preventScroll: true});
