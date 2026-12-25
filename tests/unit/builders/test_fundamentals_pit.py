@@ -250,8 +250,8 @@ def test_spill_and_publish_per_table_year(tmp_path):
         def local_path(self, key):
             return tmp_path / "mirror" / key
 
-        def put_file(self, local, key):
-            self.put.append(key)
+        def put_files(self, items, max_workers=None):
+            self.put.extend(key for _, key in items)
 
     sq = snap_q([{"pitdate1": D(2020, 5, 1)}, {"pitdate1": D(2021, 5, 3), "datadate": D(2021, 3, 31)}])
     parts = tmp_path / "parts"
@@ -364,8 +364,8 @@ def test_build_fundamentals_mirrors_id_map_and_calendar(tmp_path):
             self.mirrored.append(prefix)
             return self.local_path(prefix)
 
-        def put_file(self, local, key):
-            self.put.append(key)
+        def put_files(self, items, max_workers=None):
+            self.put.extend(key for _, key in items)
 
     lake = Lake()
     frames = {fp.SNAP_Q_PREFIX: _snap_q_fyr([{"pitdate1": D(2020, 5, 1)}]), fp.SNAP_A_PREFIX: empty_snap_a(),
@@ -379,3 +379,66 @@ def test_build_fundamentals_mirrors_id_map_and_calendar(tmp_path):
     counts, paths = fp.build_fundamentals(lake, ITEMS)
     assert fp.ID_MAP_KEY in lake.mirrored and fp.CALENDAR_KEY in lake.mirrored
     assert counts == {"q": 1, "a": 0} and pl.read_parquet(paths[0])["fyr"].to_list() == [12]
+
+
+def test_build_fundamentals_uploads_via_put_files_with_valid_etags(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from unittest.mock import MagicMock
+
+    from alphalab.build import fundamentals_pit as fp
+    from alphalab.lake.client import LakeClient, mirror_etag
+
+    s3 = MagicMock()
+    uploaded: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    def put_object(*, Bucket, Key, Body):
+        data = Body.read() if hasattr(Body, "read") else Body
+        etag = hashlib.md5(data).hexdigest()
+        with lock:
+            uploaded[Key] = data
+        return {"ETag": f'"{etag}"'}
+
+    s3.put_object.side_effect = put_object
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+    monkeypatch.setattr("alphalab.lake.client.boto3.Session", MagicMock(return_value=MagicMock(client=MagicMock(return_value=s3))))
+
+    client = LakeClient(bucket="b", profile="p", endpoint="http://e", mirror_root=tmp_path)
+    monkeypatch.setattr(client, "put_file", lambda *a, **kw: pytest.fail("build_fundamentals must use put_files"))
+    batches: list[list[str]] = []
+    real_put_files = client.put_files
+
+    def spy_put_files(items, max_workers=None):
+        pairs = list(items)
+        batches.append([key for _, key in pairs])
+        return real_put_files(pairs, max_workers=max_workers)
+
+    monkeypatch.setattr(client, "put_files", spy_put_files)
+
+    sq = _snap_q_fyr([{"pitdate1": D(2020, 5, 1)}, {"pitdate1": D(2021, 5, 3), "datadate": D(2021, 3, 31)}])
+    frames = {fp.SNAP_Q_PREFIX: sq, fp.SNAP_A_PREFIX: empty_snap_a(),
+              fp.FUNDQ_PREFIX: fundq([]), fp.FUNDA_PREFIX: empty_funda()}
+    for prefix, lf in frames.items():
+        d = client.local_path(prefix)
+        d.mkdir(parents=True, exist_ok=True)
+        lf.collect().write_parquet(d / "part-0.parquet")
+    for key, df in ((fp.ID_MAP_KEY, ID_MAP), (fp.CALENDAR_KEY, pl.DataFrame({"date": CAL}))):
+        p = client.local_path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(p)
+
+    counts, _ = fp.build_fundamentals(client, ITEMS)
+    assert counts == {"q": 2, "a": 0}
+    assert len(batches) == 1
+    expected_keys = {
+        f"{fp.UPLOAD_PREFIX}table=q/year={year}.{suf}"
+        for year in (2020, 2021)
+        for suf in ("parquet", "meta.json")
+    }
+    assert set(uploaded) == expected_keys
+    s3.head_object.assert_not_called()
+    for key, payload in uploaded.items():
+        local = client.local_path(key)
+        assert local.read_bytes() == payload
+        assert mirror_etag(local) == hashlib.md5(payload).hexdigest()
