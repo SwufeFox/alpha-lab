@@ -31,6 +31,8 @@ from alphalab.dsl.operators._numba_kernels import (
 from alphalab.dsl.validation import validate_int_param, validate_same_height
 
 DEFAULT_GROUP_CODE_CACHE_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB
+MAX_GROUP_BACKFILL_GROUPS_MIN = 4096
+MAX_GROUP_BACKFILL_TABLE_BYTES = 64 * 1024 * 1024  # 64 MiB for cum_sum + cum_count
 
 _CacheKey = tuple[int, int, int, tuple[str, ...], tuple[str, ...], tuple[pl.DataType, ...]]
 
@@ -172,6 +174,22 @@ class _GroupCodeCache:
 
 _GROUP_CODE_CACHE = _GroupCodeCache()
 
+
+def _validate_group_backfill_cardinality(n_rows: int, n_cols: int, n_groups: int) -> None:
+    """Reject high-cardinality group inputs that would allocate excessive prefix tables."""
+    max_groups = max(n_cols, MAX_GROUP_BACKFILL_GROUPS_MIN)
+    if n_groups > max_groups:
+        raise ValueError(
+            f"group_backfill group cardinality ({n_groups:,}) exceeds maximum allowed ({max_groups:,}); "
+            "use a categorical or bucketed group field instead of a continuous series"
+        )
+    table_bytes = 16 * (n_rows + 1) * n_groups
+    if table_bytes > MAX_GROUP_BACKFILL_TABLE_BYTES:
+        raise ValueError(
+            f"group_backfill prefix table ({table_bytes / (1024 * 1024):.1f} MiB for "
+            f"{n_rows}x{n_groups}) exceeds {MAX_GROUP_BACKFILL_TABLE_BYTES // (1024 * 1024)} MiB budget; "
+            "use a lower-cardinality group field"
+        )
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
@@ -425,5 +443,11 @@ def group_backfill(
     date_col, *value_cols = x.columns
     values = fortran_values(x, value_cols)
     groups = _aligned_codes(group, value_cols, expected_height=x.height)
+    n_groups = int(groups.max(initial=-1)) + 1
+    if n_groups == 0:
+        if np.isinf(values).any():
+            values = np.asfortranarray(np.where(np.isfinite(values), values, np.nan))
+        return _rebuild_dataframe(values, x, date_col, value_cols, nan_to_null=True)
+    _validate_group_backfill_cardinality(groups.shape[0], groups.shape[1], n_groups)
     result = group_backfill_kernel(values, groups, d, std)
     return _rebuild_dataframe(result, x, date_col, value_cols, nan_to_null=True)

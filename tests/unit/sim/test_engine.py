@@ -18,6 +18,7 @@ from alphalab.sim.engine import (
     TRUNCATION_MODES,
     SimResult,
     _decay,
+    _group_codes,
     _neutralize,
     _position_targets,
     _scale,
@@ -1075,3 +1076,114 @@ def test_neutralize_rejects_mismatched_group_codes_shape():
     bad_codes = np.zeros((4, 2), dtype=np.int32)
     with pytest.raises(ValueError, match="group codes shape"):
         _neutralize(arr, (bad_codes, 1))
+
+
+class _MatrixStoreStub:
+    """Minimal FeatureStore stub for testing _group_codes on arbitrary matrices."""
+
+    def __init__(self, mat: np.ndarray) -> None:
+        self._mat = mat
+        self._derived: dict = {}
+
+    def matrix(self, group: str, lo: date, hi: date, cols: list[str]) -> np.ndarray:
+        return self._mat
+
+    def derived(self, key: tuple, compute_fn):
+        if key not in self._derived:
+            self._derived[key] = compute_fn()
+        return self._derived[key]
+
+
+def _group_codes_np_unique_reference(raw: np.ndarray, delay: int) -> tuple[np.ndarray, int]:
+    codes = np.full(raw.shape, -1, dtype=np.int32)
+    n_groups = 0
+    if delay < raw.shape[0]:
+        src = raw if delay == 0 else raw[:-delay]
+        valid = ~np.isnan(src)
+        if valid.any():
+            uniq, inv = np.unique(src[valid], return_inverse=True)
+            target = codes if delay == 0 else codes[delay:]
+            target[valid] = inv.astype(np.int32, copy=False)
+            n_groups = len(uniq)
+    return codes, n_groups
+
+
+@pytest.mark.parametrize("shape", [(20, 15), (256, 300)])
+@pytest.mark.parametrize("delay", [0, 1, 2])
+def test_group_codes_matches_np_unique_neutralization(shape, delay):
+    rng = np.random.default_rng(2025)
+    gics = np.array([10101010.0, 15101010.0, 20101010.0, 25101010.0, 30101010.0, 45102010.0, 50101010.0, 60101010.0])
+    raw = rng.choice(gics, size=shape).astype(np.float64)
+    raw[rng.random(shape) < 0.12] = np.nan
+    sig = rng.standard_normal(shape)
+    sig[rng.random(shape) < 0.15] = np.nan
+
+    store = _MatrixStoreStub(raw)
+    codes, n_groups = _group_codes(store, "subindustry", delay, D[0], D[-1], [])
+    ref_codes, ref_n_groups = _group_codes_np_unique_reference(raw, delay)
+
+    assert codes.dtype == np.int32
+    assert codes.flags.writeable is False
+    assert codes.flags.c_contiguous is True
+    assert codes.shape == shape
+    assert n_groups == ref_n_groups
+    assert np.array_equal(codes < 0, ref_codes < 0)
+    if delay > 0:
+        assert (codes[:delay] == -1).all()
+
+    got = _neutralize(sig, (codes, n_groups))
+    want = _neutralize(sig, (ref_codes, ref_n_groups))
+    assert np.array_equal(got, want, equal_nan=True)
+
+
+def test_group_codes_edge_cases():
+    # delay >= n_rows
+    raw = np.array([[10.0, 20.0], [20.0, 10.0], [10.0, np.nan]], dtype=np.float64)
+    for delay in (3, 5):
+        codes, n_groups = _group_codes(_MatrixStoreStub(raw), "sector", delay, D[0], D[-1], [])
+        assert codes.shape == raw.shape
+        assert codes.dtype == np.int32
+        assert codes.flags.writeable is False
+        assert (codes == -1).all()
+        assert n_groups == 0
+
+    # Empty matrices
+    for shape in ((0, 4), (4, 0), (0, 0)):
+        empty = np.empty(shape, dtype=np.float64)
+        for delay in (0, 1):
+            codes, n_groups = _group_codes(_MatrixStoreStub(empty), "sector", delay, D[0], D[-1], [])
+            assert codes.shape == shape
+            assert codes.dtype == np.int32
+            assert codes.flags.writeable is False
+            assert n_groups == 0
+
+    # All-NaN matrices (both serial and parallel thresholds)
+    for shape in ((5, 4), (256, 300)):
+        all_nan = np.full(shape, np.nan, dtype=np.float64)
+        for delay in (0, 1):
+            codes, n_groups = _group_codes(_MatrixStoreStub(all_nan), "sector", delay, D[0], D[-1], [])
+            assert codes.shape == shape
+            assert codes.dtype == np.int32
+            assert codes.flags.writeable is False
+            assert (codes == -1).all()
+            assert n_groups == 0
+
+    # -0.0 and +0.0 normalize to the same group code; +-inf map to -1
+    signed_zero = np.array(
+        [[-0.0, +0.0, np.inf, -np.inf], [1.0, -0.0, np.nan, +0.0]],
+        dtype=np.float64,
+    )
+    codes, n_groups = _group_codes(_MatrixStoreStub(signed_zero), "sector", 0, D[0], D[-1], [])
+    assert codes.dtype == np.int32
+    assert codes.flags.writeable is False
+    assert n_groups == 2
+    assert codes[0, 0] == codes[0, 1] == codes[1, 1] == codes[1, 3] == 0
+    assert codes[1, 0] == 1
+    assert codes[0, 2] == -1 and codes[0, 3] == -1 and codes[1, 2] == -1
+
+    # Only -0.0 and +0.0 -> single group
+    only_zeros = np.array([[-0.0, +0.0], [+0.0, -0.0]], dtype=np.float64)
+    codes_z, n_groups_z = _group_codes(_MatrixStoreStub(only_zeros), "sector", 0, D[0], D[-1], [])
+    assert n_groups_z == 1
+    assert (codes_z == 0).all()
+

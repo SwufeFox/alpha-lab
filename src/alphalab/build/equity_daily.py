@@ -276,6 +276,5 @@ def build_equity_daily(
         )
         paths.append(path)
         uploads += [(path, UPLOAD_PREFIX + path.name), (meta, UPLOAD_PREFIX + meta.name)]
-    for local, key in uploads:
-        client.put_file(local, key)
+    client.put_files(uploads)
     return paths

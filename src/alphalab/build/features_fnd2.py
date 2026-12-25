@@ -227,19 +227,27 @@ def field_state(facts: pl.DataFrame, recipe: Recipe, rates: pl.DataFrame, sessio
 
 # --- build ---------------------------------------------------------------------------------------------------------
 
-def _stage_facts(files: list[Path], tags: set[str], out_dir: Path) -> list[Path]:
+def _stage_facts(files: list[Path], tags: set[str], out_dir: Path) -> dict[str, list[Path]]:
     """Copy the us-gaap facts of ``tags`` in annual/quarterly forms out of each facts file (one file at a time, lazy
-    filtered scans) into ``out_dir``; returns the staged files."""
-    staged = []
+    filtered scans) into concept-partitioned subdirectories under ``out_dir``; returns ``concept -> staged files``."""
+    sorted_tags = sorted(tags)
+    staged: dict[str, list[Path]] = {}
+    if not sorted_tags:
+        return staged
+    tag_idx = {tag: idx for idx, tag in enumerate(sorted_tags)}
     for i, src in enumerate(files):
         df = (pl.scan_parquet(src)
-              .filter((pl.col("taxonomy") == "us-gaap") & pl.col("concept").is_in(sorted(tags))
+              .filter((pl.col("taxonomy") == "us-gaap") & pl.col("concept").is_in(sorted_tags)
                       & pl.col("form").str.contains(QUARTER_FORMS))
               .select(FACT_COLS).collect())
-        if df.height:
-            path = out_dir / f"part-{i:04d}.parquet"
-            df.write_parquet(path)
-            staged.append(path)
+        if not df.height:
+            continue
+        for (concept,), part in df.partition_by("concept", as_dict=True).items():
+            concept_dir = out_dir / f"c{tag_idx[concept]:04d}"
+            concept_dir.mkdir(exist_ok=True)
+            path = concept_dir / f"part-{i:04d}.parquet"
+            part.write_parquet(path)
+            staged.setdefault(concept, []).append(path)
     return staged
 
 
@@ -269,13 +277,14 @@ def build_features_fnd2(client: LakeClient, years: range = DEFAULT_YEARS, fields
     written: dict[str, None] = {}
     with tempfile.TemporaryDirectory(prefix="fnd2_", dir=base) as tmp:
         staged = _stage_facts(files, {t for r in want.values() for t in r.tags}, Path(tmp))
-        log.info("staged %d facts files for %d fields", len(staged), len(want))
+        log.info("staged %d facts files across %d concepts for %d fields",
+                 sum(len(paths) for paths in staged.values()), len(staged), len(want))
         for field, recipe in want.items():
-            facts = (pl.scan_parquet(staged).filter(pl.col("concept").is_in(list(recipe.tags))).collect()
-                     if staged else pl.DataFrame())
-            if facts.is_empty():
+            tag_files = [p for tag in dict.fromkeys(recipe.tags) for p in staged.get(tag, ())]
+            if not tag_files:
                 log.warning("%s: no facts for %s", field, ", ".join(recipe.tags))
                 continue
+            facts = pl.read_parquet(tag_files)
             st = field_state(facts, recipe, rates, sessions)
             del facts
             meta = {**meta0, "rule": {"family": "xbrl_companyfacts", "freq": recipe.freq, "tags": list(recipe.tags),

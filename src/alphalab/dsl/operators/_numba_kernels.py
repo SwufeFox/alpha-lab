@@ -1007,6 +1007,48 @@ def hump_columns(values: np.ndarray, row_limits: np.ndarray) -> np.ndarray:
     return result
 
 
+@njit(cache=True, parallel=True, nogil=True)
+def hump_row_limits(values: np.ndarray, hump_factor: float) -> np.ndarray:
+    """Compute per-row hump limits from a contiguous (n_cols, n_rows) array.
+
+    Uses a two-stage parallel block reduction so each thread scans contiguous
+    ``values[c]`` rows with unit stride instead of striding across columns.
+    """
+    n_cols, n_rows = values.shape
+    if n_rows == 0:
+        return np.empty(0, dtype=np.float64)
+    if n_cols == 0:
+        return np.full(n_rows, 0.0 * hump_factor, dtype=np.float64)
+
+    n_blocks = 16
+    if n_cols < n_blocks:
+        n_blocks = n_cols
+
+    block_sums = np.zeros((n_blocks, n_rows), dtype=np.float64)
+    base_cols = n_cols // n_blocks
+    rem_cols = n_cols % n_blocks
+
+    for b in prange(n_blocks):
+        start_c = b * base_cols + (b if b < rem_cols else rem_cols)
+        end_c = start_c + base_cols + (1 if b < rem_cols else 0)
+        acc = block_sums[b]
+        for c in range(start_c, end_c):
+            col_data = values[c]
+            for i in range(n_rows):
+                v = col_data[i]
+                if not np.isnan(v):
+                    acc[i] += abs(v)
+
+    row_limits = np.empty(n_rows, dtype=np.float64)
+    for i in prange(n_rows):
+        total = 0.0
+        for b in range(n_blocks):
+            total += block_sums[b, i]
+        row_limits[i] = total * hump_factor
+
+    return row_limits
+
+
 @njit(cache=True, nogil=True)
 def _values_are_same(
     curr_val: float, prev_val: float, curr_is_null: bool, prev_is_null: bool
@@ -1775,6 +1817,57 @@ def transpose_c_to_f_float64(arr: np.ndarray) -> np.ndarray:
     return out_t
 
 
+@njit(cache=True, nogil=True)
+def _next_pow2(n: int) -> int:
+    """Return the smallest power of 2 >= n (at least 16)."""
+    p = 16
+    while p < n:
+        p <<= 1
+    return p
+
+
+@njit(cache=True, nogil=True)
+def _compact_row_groups(
+    groups: np.ndarray,
+    row: int,
+    n_cols: int,
+    local_gids: np.ndarray,
+    ht_keys: np.ndarray,
+    ht_vals: np.ndarray,
+    ht_used: np.ndarray,
+    ht_mask: int,
+) -> int:
+    """Map non-negative group IDs in a single row to dense local IDs 0..local_k-1 (local_k <= n_cols).
+
+    ht_keys must be all -1 on entry and is restored to all -1 on exit in O(local_k) time.
+    """
+    local_k = 0
+    mask_i64 = np.int64(ht_mask)
+    mult_i64 = np.int64(2654435761)
+    for j in range(n_cols):
+        gid = groups[row, j]
+        if gid < 0:
+            local_gids[j] = -1
+            continue
+        slot = np.intp((np.int64(gid) * mult_i64) & mask_i64)
+        while True:
+            k = ht_keys[slot]
+            if k == gid:
+                local_gids[j] = ht_vals[slot]
+                break
+            if k == -1:
+                ht_keys[slot] = gid
+                ht_vals[slot] = local_k
+                ht_used[local_k] = slot
+                local_gids[j] = local_k
+                local_k += 1
+                break
+            slot = (slot + 1) & ht_mask
+    for u in range(local_k):
+        ht_keys[ht_used[u]] = -1
+    return local_k
+
+
 @njit(cache=True, parallel=True)
 def group_neutralize_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     """Subtract group mean from each value, row by row, returning Fortran-contiguous output."""
@@ -1836,7 +1929,7 @@ def group_neutralize_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                         out_t[j, start + r] = np.nan
             continue
 
-        # High-cardinality fallback: stage 64-row tile into C-order and reuse 1D buffers.
+        # High-cardinality fallback: stage 64-row tile into C-order and reuse O(n_cols) buffers.
         val_tile = np.empty((b_rows, n_cols), dtype=np.float64)
         grp_tile = np.empty((b_rows, n_cols), dtype=np.int32)
         out_tile = np.empty((b_rows, n_cols), dtype=np.float64)
@@ -1845,60 +1938,89 @@ def group_neutralize_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                 val_tile[r, j] = values[start + r, j]
                 grp_tile[r, j] = groups[start + r, j]
 
-        g_sum = np.zeros(cap, dtype=np.float64)
-        g_count = np.zeros(cap, dtype=np.int32)
-        g_mean = np.empty(cap, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            g_sum = np.zeros(cap, dtype=np.float64)
+            g_count = np.zeros(cap, dtype=np.int32)
+            g_mean = np.empty(cap, dtype=np.float64)
 
-        for r in range(b_rows):
-            max_gid = -1
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                if gid > max_gid:
-                    max_gid = gid
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    g_sum[gid] += val
-                    g_count[gid] += 1
-
-            if max_gid < 0:
+            for r in range(b_rows):
+                max_gid = -1
                 for j in range(n_cols):
-                    out_tile[r, j] = np.nan
-                continue
+                    gid = grp_tile[r, j]
+                    if gid > max_gid:
+                        max_gid = gid
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        g_sum[gid] += val
+                        g_count[gid] += 1
 
-            n_groups = max_gid + 1
-            if n_groups <= n_cols:
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
+                n_groups = max_gid + 1
                 for g in range(n_groups):
                     if g_count[g] > 0:
                         g_mean[g] = g_sum[g] / g_count[g]
                     else:
                         g_mean[g] = np.nan
-            else:
+
                 for j in range(n_cols):
                     gid = grp_tile[r, j]
-                    if gid >= 0:
-                        if g_count[gid] > 0:
-                            g_mean[gid] = g_sum[gid] / g_count[gid]
-                        else:
-                            g_mean[gid] = np.nan
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        out_tile[r, j] = val - g_mean[gid]
+                    else:
+                        out_tile[r, j] = np.nan
 
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    out_tile[r, j] = val - g_mean[gid]
-                else:
-                    out_tile[r, j] = np.nan
-
-            if n_groups <= n_cols:
                 for g in range(n_groups):
                     g_sum[g] = 0.0
                     g_count[g] = 0
-            else:
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            g_sum = np.zeros(n_cols, dtype=np.float64)
+            g_count = np.zeros(n_cols, dtype=np.int32)
+            g_mean = np.empty(n_cols, dtype=np.float64)
+
+            for r in range(b_rows):
+                local_k = _compact_row_groups(
+                    grp_tile, r, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
                 for j in range(n_cols):
-                    gid = grp_tile[r, j]
-                    if gid >= 0:
-                        g_sum[gid] = 0.0
-                        g_count[gid] = 0
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        g_sum[gid] += val
+                        g_count[gid] += 1
+
+                for g in range(local_k):
+                    if g_count[g] > 0:
+                        g_mean[g] = g_sum[g] / g_count[g]
+                    else:
+                        g_mean[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        out_tile[r, j] = val - g_mean[gid]
+                    else:
+                        out_tile[r, j] = np.nan
+
+                for g in range(local_k):
+                    g_sum[g] = 0.0
+                    g_count[g] = 0
 
         for j in range(n_cols):
             for r in range(b_rows):
@@ -1998,90 +2120,129 @@ def group_zscore_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                 val_tile[r, j] = values[start + r, j]
                 grp_tile[r, j] = groups[start + r, j]
 
-        g_sum = np.zeros(cap, dtype=np.float64)
-        g_sq = np.zeros(cap, dtype=np.float64)
-        g_count = np.zeros(cap, dtype=np.int32)
-        g_mean = np.empty(cap, dtype=np.float64)
-        g_std = np.empty(cap, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            g_sum = np.zeros(cap, dtype=np.float64)
+            g_sq = np.zeros(cap, dtype=np.float64)
+            g_count = np.zeros(cap, dtype=np.int32)
+            g_mean = np.empty(cap, dtype=np.float64)
+            g_std = np.empty(cap, dtype=np.float64)
 
-        for r in range(b_rows):
-            max_gid = -1
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                if gid > max_gid:
-                    max_gid = gid
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    g_sum[gid] += val
-                    g_count[gid] += 1
-
-            if max_gid < 0:
+            for r in range(b_rows):
+                max_gid = -1
                 for j in range(n_cols):
-                    out_tile[r, j] = np.nan
-                continue
+                    gid = grp_tile[r, j]
+                    if gid > max_gid:
+                        max_gid = gid
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        g_sum[gid] += val
+                        g_count[gid] += 1
 
-            n_groups = max_gid + 1
-            if n_groups <= n_cols:
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
+                n_groups = max_gid + 1
                 for g in range(n_groups):
                     if g_count[g] > 0:
                         g_mean[g] = g_sum[g] / g_count[g]
                     else:
                         g_mean[g] = np.nan
-            else:
+
                 for j in range(n_cols):
                     gid = grp_tile[r, j]
-                    if gid >= 0:
-                        if g_count[gid] > 0:
-                            g_mean[gid] = g_sum[gid] / g_count[gid]
-                        else:
-                            g_mean[gid] = np.nan
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        diff = val - g_mean[gid]
+                        g_sq[gid] += diff * diff
 
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    diff = val - g_mean[gid]
-                    g_sq[gid] += diff * diff
-
-            if n_groups <= n_cols:
                 for g in range(n_groups):
                     if g_count[g] > 0:
                         g_std[g] = np.sqrt(g_sq[g] / g_count[g])
                     else:
                         g_std[g] = np.nan
-            else:
+
                 for j in range(n_cols):
                     gid = grp_tile[r, j]
-                    if gid >= 0:
-                        if g_count[gid] > 0:
-                            g_std[gid] = np.sqrt(g_sq[gid] / g_count[gid])
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        std = g_std[gid]
+                        if std > 0.0:
+                            out_tile[r, j] = (val - g_mean[gid]) / std
                         else:
-                            g_std[gid] = np.nan
-
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    std = g_std[gid]
-                    if std > 0.0:
-                        out_tile[r, j] = (val - g_mean[gid]) / std
+                            out_tile[r, j] = np.nan
                     else:
                         out_tile[r, j] = np.nan
-                else:
-                    out_tile[r, j] = np.nan
 
-            if n_groups <= n_cols:
                 for g in range(n_groups):
                     g_sum[g] = 0.0
                     g_sq[g] = 0.0
                     g_count[g] = 0
-            else:
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            g_sum = np.zeros(n_cols, dtype=np.float64)
+            g_sq = np.zeros(n_cols, dtype=np.float64)
+            g_count = np.zeros(n_cols, dtype=np.int32)
+            g_mean = np.empty(n_cols, dtype=np.float64)
+            g_std = np.empty(n_cols, dtype=np.float64)
+
+            for r in range(b_rows):
+                local_k = _compact_row_groups(
+                    grp_tile, r, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
                 for j in range(n_cols):
-                    gid = grp_tile[r, j]
-                    if gid >= 0:
-                        g_sum[gid] = 0.0
-                        g_sq[gid] = 0.0
-                        g_count[gid] = 0
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        g_sum[gid] += val
+                        g_count[gid] += 1
+
+                for g in range(local_k):
+                    if g_count[g] > 0:
+                        g_mean[g] = g_sum[g] / g_count[g]
+                    else:
+                        g_mean[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        diff = val - g_mean[gid]
+                        g_sq[gid] += diff * diff
+
+                for g in range(local_k):
+                    if g_count[g] > 0:
+                        g_std[g] = np.sqrt(g_sq[g] / g_count[g])
+                    else:
+                        g_std[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        std = g_std[gid]
+                        if std > 0.0:
+                            out_tile[r, j] = (val - g_mean[gid]) / std
+                        else:
+                            out_tile[r, j] = np.nan
+                    else:
+                        out_tile[r, j] = np.nan
+
+                for g in range(local_k):
+                    g_sum[g] = 0.0
+                    g_sq[g] = 0.0
+                    g_count[g] = 0
 
         for j in range(n_cols):
             for r in range(b_rows):
@@ -2156,50 +2317,87 @@ def group_scale_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
                 val_tile[r, j] = values[start + r, j]
                 grp_tile[r, j] = groups[start + r, j]
 
-        g_min = np.full(cap, np.inf, dtype=np.float64)
-        g_max = np.full(cap, -np.inf, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            g_min = np.full(cap, np.inf, dtype=np.float64)
+            g_max = np.full(cap, -np.inf, dtype=np.float64)
 
-        for r in range(b_rows):
-            max_gid = -1
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                if gid > max_gid:
-                    max_gid = gid
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    if val < g_min[gid]:
-                        g_min[gid] = val
-                    if val > g_max[gid]:
-                        g_max[gid] = val
-
-            if max_gid < 0:
+            for r in range(b_rows):
+                max_gid = -1
                 for j in range(n_cols):
-                    out_tile[r, j] = np.nan
-                continue
+                    gid = grp_tile[r, j]
+                    if gid > max_gid:
+                        max_gid = gid
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        if val < g_min[gid]:
+                            g_min[gid] = val
+                        if val > g_max[gid]:
+                            g_max[gid] = val
 
-            n_groups = max_gid + 1
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    rng = g_max[gid] - g_min[gid]
-                    if rng > 0.0:
-                        out_tile[r, j] = (val - g_min[gid]) / rng
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
+                n_groups = max_gid + 1
+                for j in range(n_cols):
+                    gid = grp_tile[r, j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        rng = g_max[gid] - g_min[gid]
+                        if rng > 0.0:
+                            out_tile[r, j] = (val - g_min[gid]) / rng
+                        else:
+                            out_tile[r, j] = np.nan
                     else:
                         out_tile[r, j] = np.nan
-                else:
-                    out_tile[r, j] = np.nan
 
-            if n_groups <= n_cols:
                 for g in range(n_groups):
                     g_min[g] = np.inf
                     g_max[g] = -np.inf
-            else:
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            g_min = np.full(n_cols, np.inf, dtype=np.float64)
+            g_max = np.full(n_cols, -np.inf, dtype=np.float64)
+
+            for r in range(b_rows):
+                local_k = _compact_row_groups(
+                    grp_tile, r, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
                 for j in range(n_cols):
-                    gid = grp_tile[r, j]
-                    if gid >= 0:
-                        g_min[gid] = np.inf
-                        g_max[gid] = -np.inf
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        if val < g_min[gid]:
+                            g_min[gid] = val
+                        if val > g_max[gid]:
+                            g_max[gid] = val
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        rng = g_max[gid] - g_min[gid]
+                        if rng > 0.0:
+                            out_tile[r, j] = (val - g_min[gid]) / rng
+                        else:
+                            out_tile[r, j] = np.nan
+                    else:
+                        out_tile[r, j] = np.nan
+
+                for g in range(local_k):
+                    g_min[g] = np.inf
+                    g_max[g] = -np.inf
 
         for j in range(n_cols):
             for r in range(b_rows):
@@ -2274,39 +2472,67 @@ def group_extreme_rows(values: np.ndarray, groups: np.ndarray, minimum: bool) ->
                 val_tile[r, j] = values[start + r, j]
                 grp_tile[r, j] = groups[start + r, j]
 
-        ext = np.full(cap, default, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            ext = np.full(cap, default, dtype=np.float64)
 
-        for r in range(b_rows):
-            max_gid = -1
-            for j in range(n_cols):
-                group = grp_tile[r, j]
-                value = val_tile[r, j]
-                if group > max_gid:
-                    max_gid = group
-                if group >= 0 and np.isfinite(value) and (value < ext[group] if minimum else value > ext[group]):
-                    ext[group] = value
-
-            if max_gid < 0:
-                for j in range(n_cols):
-                    out_tile[r, j] = np.nan
-                continue
-
-            n_groups = max_gid + 1
-            for j in range(n_cols):
-                group = grp_tile[r, j]
-                if group >= 0 and ext[group] != default:
-                    out_tile[r, j] = ext[group]
-                else:
-                    out_tile[r, j] = np.nan
-
-            if n_groups <= n_cols:
-                for g in range(n_groups):
-                    ext[g] = default
-            else:
+            for r in range(b_rows):
+                max_gid = -1
                 for j in range(n_cols):
                     group = grp_tile[r, j]
-                    if group >= 0:
-                        ext[group] = default
+                    value = val_tile[r, j]
+                    if group > max_gid:
+                        max_gid = group
+                    if group >= 0 and np.isfinite(value) and (value < ext[group] if minimum else value > ext[group]):
+                        ext[group] = value
+
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
+                n_groups = max_gid + 1
+                for j in range(n_cols):
+                    group = grp_tile[r, j]
+                    if group >= 0 and ext[group] != default:
+                        out_tile[r, j] = ext[group]
+                    else:
+                        out_tile[r, j] = np.nan
+
+                for g in range(n_groups):
+                    ext[g] = default
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            ext = np.full(n_cols, default, dtype=np.float64)
+
+            for r in range(b_rows):
+                local_k = _compact_row_groups(
+                    grp_tile, r, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
+                for j in range(n_cols):
+                    group = local_gids[j]
+                    value = val_tile[r, j]
+                    if group >= 0 and np.isfinite(value) and (value < ext[group] if minimum else value > ext[group]):
+                        ext[group] = value
+
+                for j in range(n_cols):
+                    group = local_gids[j]
+                    if group >= 0 and ext[group] != default:
+                        out_tile[r, j] = ext[group]
+                    else:
+                        out_tile[r, j] = np.nan
+
+                for g in range(local_k):
+                    ext[g] = default
 
         for j in range(n_cols):
             for r in range(b_rows):
@@ -2353,68 +2579,138 @@ def group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
             continue
 
         out_tile = np.empty((b_rows, n_cols), dtype=np.float64)
-        cap = chunk_max_gid + 1
-        group_count = np.zeros(cap, dtype=np.int32)
-        group_start = np.empty(cap, dtype=np.int32)
-        group_pos = np.empty(cap, dtype=np.int32)
-        active_gids = np.empty(n_cols, dtype=np.int32)
         group_vals = np.empty(n_cols, dtype=np.float64)
         group_cols = np.empty(n_cols, dtype=np.int32)
         tmp_vals = np.empty(n_cols, dtype=np.float64)
         tmp_cols = np.empty(n_cols, dtype=np.int32)
 
-        for r in range(b_rows):
-            n_active = 0
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    cnt = group_count[gid]
-                    if cnt == 0:
-                        active_gids[n_active] = gid
-                        n_active += 1
-                    group_count[gid] = cnt + 1
-                else:
-                    out_tile[r, j] = np.nan
+        if chunk_max_gid < n_cols or chunk_max_gid < 512:
+            cap = chunk_max_gid + 1
+            group_count = np.zeros(cap, dtype=np.int32)
+            group_start = np.empty(cap, dtype=np.int32)
+            group_pos = np.empty(cap, dtype=np.int32)
+            active_gids = np.empty(n_cols, dtype=np.int32)
 
-            if n_active == 0:
-                continue
+            for r in range(b_rows):
+                n_active = 0
+                for j in range(n_cols):
+                    gid = grp_tile[r, j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        cnt = group_count[gid]
+                        if cnt == 0:
+                            active_gids[n_active] = gid
+                            n_active += 1
+                        group_count[gid] = cnt + 1
+                    else:
+                        out_tile[r, j] = np.nan
 
-            offset = 0
-            for a in range(n_active):
-                g = active_gids[a]
-                group_start[g] = offset
-                group_pos[g] = offset
-                offset += group_count[g]
-
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                val = val_tile[r, j]
-                if gid >= 0 and np.isfinite(val):
-                    pos = group_pos[gid]
-                    group_vals[pos] = val
-                    group_cols[pos] = j
-                    group_pos[gid] = pos + 1
-
-            for a in range(n_active):
-                g = active_gids[a]
-                s = group_start[g]
-                cnt = group_count[g]
-                group_count[g] = 0
-                if cnt == 1:
-                    out_tile[r, group_cols[s]] = 0.5
+                if n_active == 0:
                     continue
 
-                _stable_sort_pairs(
-                    group_vals[s : s + cnt],
-                    group_cols[s : s + cnt],
-                    tmp_vals,
-                    tmp_cols,
-                    cnt,
+                offset = 0
+                for a in range(n_active):
+                    g = active_gids[a]
+                    group_start[g] = offset
+                    group_pos[g] = offset
+                    offset += group_count[g]
+
+                for j in range(n_cols):
+                    gid = grp_tile[r, j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        pos = group_pos[gid]
+                        group_vals[pos] = val
+                        group_cols[pos] = j
+                        group_pos[gid] = pos + 1
+
+                for a in range(n_active):
+                    g = active_gids[a]
+                    s = group_start[g]
+                    cnt = group_count[g]
+                    group_count[g] = 0
+                    if cnt == 1:
+                        out_tile[r, group_cols[s]] = 0.5
+                        continue
+
+                    _stable_sort_pairs(
+                        group_vals[s : s + cnt],
+                        group_cols[s : s + cnt],
+                        tmp_vals,
+                        tmp_cols,
+                        cnt,
+                    )
+                    denom = cnt - 1
+                    for k in range(cnt):
+                        out_tile[r, group_cols[s + k]] = k / denom
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            group_count = np.zeros(n_cols, dtype=np.int32)
+            group_start = np.empty(n_cols, dtype=np.int32)
+            group_pos = np.empty(n_cols, dtype=np.int32)
+
+            for r in range(b_rows):
+                local_k = _compact_row_groups(
+                    grp_tile, r, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
                 )
-                denom = cnt - 1
-                for k in range(cnt):
-                    out_tile[r, group_cols[s + k]] = k / denom
+                if local_k == 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
+                total_valid = 0
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        group_count[gid] += 1
+                        total_valid += 1
+                    else:
+                        out_tile[r, j] = np.nan
+
+                if total_valid == 0:
+                    continue
+
+                offset = 0
+                for g in range(local_k):
+                    group_start[g] = offset
+                    group_pos[g] = offset
+                    offset += group_count[g]
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    if gid >= 0 and np.isfinite(val):
+                        pos = group_pos[gid]
+                        group_vals[pos] = val
+                        group_cols[pos] = j
+                        group_pos[gid] = pos + 1
+
+                for g in range(local_k):
+                    cnt = group_count[g]
+                    if cnt == 0:
+                        continue
+                    group_count[g] = 0
+                    s = group_start[g]
+                    if cnt == 1:
+                        out_tile[r, group_cols[s]] = 0.5
+                        continue
+
+                    _stable_sort_pairs(
+                        group_vals[s : s + cnt],
+                        group_cols[s : s + cnt],
+                        tmp_vals,
+                        tmp_cols,
+                        cnt,
+                    )
+                    denom = cnt - 1
+                    for k in range(cnt):
+                        out_tile[r, group_cols[s + k]] = k / denom
 
         for j in range(n_cols):
             for r in range(b_rows):
@@ -2498,60 +2794,89 @@ def group_mean_rows(
                 w_tile[r, j] = weights[start + r, j]
                 grp_tile[r, j] = groups[start + r, j]
 
-        g_wsum = np.zeros(cap, dtype=np.float64)
-        g_wt = np.zeros(cap, dtype=np.float64)
-        g_mean = np.empty(cap, dtype=np.float64)
+        if chunk_max_gid < n_cols:
+            g_wsum = np.zeros(cap, dtype=np.float64)
+            g_wt = np.zeros(cap, dtype=np.float64)
+            g_mean = np.empty(cap, dtype=np.float64)
 
-        for r in range(b_rows):
-            max_gid = -1
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                if gid > max_gid:
-                    max_gid = gid
-                val = val_tile[r, j]
-                w = w_tile[r, j]
-                if gid >= 0 and np.isfinite(val) and np.isfinite(w):
-                    g_wsum[gid] += val * w
-                    g_wt[gid] += w
-
-            if max_gid < 0:
+            for r in range(b_rows):
+                max_gid = -1
                 for j in range(n_cols):
-                    out_tile[r, j] = np.nan
-                continue
+                    gid = grp_tile[r, j]
+                    if gid > max_gid:
+                        max_gid = gid
+                    val = val_tile[r, j]
+                    w = w_tile[r, j]
+                    if gid >= 0 and np.isfinite(val) and np.isfinite(w):
+                        g_wsum[gid] += val * w
+                        g_wt[gid] += w
 
-            n_groups = max_gid + 1
-            if n_groups <= n_cols:
+                if max_gid < 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
+                n_groups = max_gid + 1
                 for g in range(n_groups):
                     if g_wt[g] > 0.0:
                         g_mean[g] = g_wsum[g] / g_wt[g]
                     else:
                         g_mean[g] = np.nan
-            else:
+
                 for j in range(n_cols):
                     gid = grp_tile[r, j]
                     if gid >= 0:
-                        if g_wt[gid] > 0.0:
-                            g_mean[gid] = g_wsum[gid] / g_wt[gid]
-                        else:
-                            g_mean[gid] = np.nan
+                        out_tile[r, j] = g_mean[gid]
+                    else:
+                        out_tile[r, j] = np.nan
 
-            for j in range(n_cols):
-                gid = grp_tile[r, j]
-                if gid >= 0:
-                    out_tile[r, j] = g_mean[gid]
-                else:
-                    out_tile[r, j] = np.nan
-
-            if n_groups <= n_cols:
                 for g in range(n_groups):
                     g_wsum[g] = 0.0
                     g_wt[g] = 0.0
-            else:
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            g_wsum = np.zeros(n_cols, dtype=np.float64)
+            g_wt = np.zeros(n_cols, dtype=np.float64)
+            g_mean = np.empty(n_cols, dtype=np.float64)
+
+            for r in range(b_rows):
+                local_k = _compact_row_groups(
+                    grp_tile, r, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+                )
+                if local_k == 0:
+                    for j in range(n_cols):
+                        out_tile[r, j] = np.nan
+                    continue
+
                 for j in range(n_cols):
-                    gid = grp_tile[r, j]
+                    gid = local_gids[j]
+                    val = val_tile[r, j]
+                    w = w_tile[r, j]
+                    if gid >= 0 and np.isfinite(val) and np.isfinite(w):
+                        g_wsum[gid] += val * w
+                        g_wt[gid] += w
+
+                for g in range(local_k):
+                    if g_wt[g] > 0.0:
+                        g_mean[g] = g_wsum[g] / g_wt[g]
+                    else:
+                        g_mean[g] = np.nan
+
+                for j in range(n_cols):
+                    gid = local_gids[j]
                     if gid >= 0:
-                        g_wsum[gid] = 0.0
-                        g_wt[gid] = 0.0
+                        out_tile[r, j] = g_mean[gid]
+                    else:
+                        out_tile[r, j] = np.nan
+
+                for g in range(local_k):
+                    g_wsum[g] = 0.0
+                    g_wt[g] = 0.0
 
         for j in range(n_cols):
             for r in range(b_rows):
@@ -2587,11 +2912,19 @@ def group_backfill_kernel(
                 mg = gid
         col_max_gid[j] = mg
 
-    max_gid = 0
+    max_gid = -1
     for j in range(n_cols):
         if col_max_gid[j] > max_gid:
             max_gid = col_max_gid[j]
+    if max_gid < 0:
+        return out_t.T
     n_groups = max_gid + 1
+
+    max_groups = n_cols if n_cols > 4096 else 4096
+    if n_groups > max_groups:
+        raise ValueError("group_backfill group cardinality exceeds maximum allowed limit")
+    if np.int64(n_rows + 1) * np.int64(n_groups) > np.int64(4194304):  # 64 MiB / 16 bytes
+        raise ValueError("group_backfill prefix table exceeds maximum memory budget")
 
     # Stage 64-row blocks in C-order so prefix sums and (row, col)-ordered history
     # read Fortran-order columns contiguously while preserving exact summation order.

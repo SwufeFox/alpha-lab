@@ -262,6 +262,7 @@ def build_estimates_lake(client: LakeClient, names: list[str] | None = None) -> 
                                     for year in range(span[0], span[1] + 1) for suffix in ("parquet", "meta.json")))
         out_dir.mkdir(parents=True, exist_ok=True)
         inputs = {s: RAW_PREFIXES[s] for s in spec["srcs"]} | {"id_map": ID_MAP_KEY, "calendar": CALENDAR_KEY}
+        table_uploads: list[tuple[Path, str]] = []
         for year in range(span[0], span[1] + 1):
             df = build_estimates(raw, id_map, calendar, year=year, names=[name])[name]
             log.info("%s %d: %d rows", name, year, df.height)
@@ -276,7 +277,8 @@ def build_estimates_lake(client: LakeClient, names: list[str] | None = None) -> 
             }, indent=2))
             counts[name] += df.height
             paths.append(path)
-            client.put_file(path, prefix + path.name)
-            client.put_file(meta, prefix + meta.name)
+            table_uploads.extend(((path, prefix + path.name), (meta, prefix + meta.name)))
             del df
+        if table_uploads:
+            client.put_files(table_uploads)
     return counts, paths

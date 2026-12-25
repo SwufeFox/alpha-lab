@@ -8,6 +8,7 @@ This module handles fetching market data from various sources:
 """
 
 import datetime as dt
+import functools
 import logging
 import threading
 from collections import OrderedDict
@@ -17,9 +18,16 @@ import yaml
 import polars as pl
 
 from alphalab.models import DataCollector
-from alphalab.data.fundamental.client import FIELD_CONFIG_PATH, Fundamental, SECClient
+from alphalab.data.fundamental.client import FIELD_CONFIG_PATH, MAPPINGS, Fundamental, SECClient
 from alphalab.data.universe.current import fetch_all_stocks
 from alphalab.utils.logger import setup_logger
+
+
+@functools.lru_cache(maxsize=16)
+def _load_concepts_from_config(resolved_path: Path) -> tuple[str, ...]:
+    with open(resolved_path, encoding="utf-8") as f:
+        mappings = yaml.safe_load(f)
+        return tuple(mappings.keys())
 
 
 class TicksDataCollector(DataCollector):
@@ -231,10 +239,11 @@ class FundamentalDataCollector(DataCollector):
         if concepts is not None:
             return concepts
         if config_path is None:
-            config_path = FIELD_CONFIG_PATH
-        with open(config_path, encoding="utf-8") as f:
-            mappings = yaml.safe_load(f)
-            return list(mappings.keys())
+            return list(MAPPINGS.keys())
+        resolved_path = Path(config_path).resolve()
+        if resolved_path == FIELD_CONFIG_PATH.resolve():
+            return list(MAPPINGS.keys())
+        return list(_load_concepts_from_config(resolved_path))
 
     def _get_or_create_fundamental(
         self,
@@ -296,7 +305,8 @@ class FundamentalDataCollector(DataCollector):
         [symbol, as_of_date, accn, form, concept, value, start, end, frame, is_instant]
         """
         try:
-            concepts = self._load_concepts(concepts, config_path)
+            if concepts is None:
+                concepts = self._load_concepts(concepts, config_path)
 
             # Use cached Fundamental object to avoid redundant API calls
             fnd = self._get_or_create_fundamental(cik=cik, symbol=symbol)
