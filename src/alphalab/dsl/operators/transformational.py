@@ -8,11 +8,26 @@ import numpy as np
 import polars as pl
 
 from alphalab.dsl.operators import _numba_kernels as kernels
+from alphalab.dsl.operators._elementwise import _aligned_dtypes, extract_bool_mask
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
     return df.columns[1:]
+
+
+def _extract_trigger(
+    df: pl.DataFrame,
+    columns: list[str],
+    *,
+    aligned: bool = False,
+) -> np.ndarray:
+    """Extract trigger columns as 1-byte bool when all-Boolean, else float64."""
+    if all(dt == pl.Boolean for dt in _aligned_dtypes(df, columns, aligned=aligned)):
+        return extract_bool_mask(df, columns, aligned=aligned)
+    return np.ascontiguousarray(
+        df.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
+    )
 
 
 def trade_when(
@@ -49,9 +64,7 @@ def trade_when(
             }
         )
 
-    trade_values = np.ascontiguousarray(
-        trigger_trade.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
-    )
+    trade_values = _extract_trigger(trigger_trade, columns, aligned=True)
     alpha_values = np.ascontiguousarray(
         alpha.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
     )
@@ -61,8 +74,8 @@ def trade_when(
             trade_values, alpha_values, float(trigger_exit)
         )
     else:
-        exit_values = np.ascontiguousarray(
-            trigger_exit.select(columns).to_numpy(order="fortran").astype(np.float64, copy=False).T
+        exit_values = _extract_trigger(
+            trigger_exit, columns, aligned=trigger_exit.columns[1:] == columns
         )
         result = kernels.trade_when_columns(trade_values, alpha_values, exit_values)
 
