@@ -29,9 +29,18 @@ import datetime as dt
 import logging
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 
-from alphalab.build.features_option8 import ID_MAP_KEY, IV_TENORS, OM_PREFIX, STD_DAYS, map_secid
+from alphalab.build.features_option8 import (
+    ID_MAP_KEY,
+    IV_TENORS,
+    OM_PREFIX,
+    STD_DAYS,
+    _run_counts,
+    _run_starts,
+    map_secid,
+)
 from alphalab.build.features_pv1 import UPLOAD_PREFIX, _to_wide, _write
 from alphalab.build.master import _git_commit
 from alphalab.lake.client import LakeClient
@@ -90,19 +99,48 @@ def per_expiry(agg: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def at_tenors(e: pl.DataFrame, tenors: tuple[int, ...] = TENORS, metrics: tuple[str, ...] = METRICS) -> pl.DataFrame:
+    """Each metric at all requested ``tenors`` in one sort pass: linear in dte between the bracketing expiries,
+    else the one side present (or the non-null side when one side is null)."""
+    if e["dte"].null_count():
+        e = e.filter(pl.col("dte").is_not_null())
+    if e.height == 0:
+        schema = {"date": e.schema["date"], "sec_id": e.schema["sec_id"],
+                  **{f"{m}_{n}": pl.Float64 for n in tenors for m in metrics}}
+        return pl.DataFrame(schema=schema)
+    e_sorted, starts, _ = _run_starts(e.lazy().sort("sec_id", "date", "dte", maintain_order=True), ["sec_id", "date"])
+    ends = np.append(starts[1:], e_sorted.height)
+    dte = e_sorted["dte"].to_numpy()
+    metric_arrays = {}
+    for m in metrics:
+        s = e_sorted[m].cast(pl.Float64)
+        metric_arrays[m] = (s.is_not_null().to_numpy(), s.fill_null(np.nan).to_numpy())
+    cols: list[pl.Series] = []
+    last_idx = e_sorted.height - 1
+    for n in tenors:
+        n_le = _run_counts(dte <= n, starts)
+        n_ge = _run_counts(dte >= n, starts)
+        lo = np.maximum(starts + n_le - 1, 0)
+        hi = np.minimum(ends - n_ge, last_idx)
+        d_lo, d_hi = dte[lo], dte[hi]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            w = np.where(d_hi > d_lo, (n - d_lo) / (d_hi - d_lo), 0.0)
+        has_lo = n_le > 0
+        has_hi = n_ge > 0
+        for m in metrics:
+            ok, arr = metric_arrays[m]
+            has_a = has_lo & ok[lo]
+            has_b = has_hi & ok[hi]
+            a, b = arr[lo], arr[hi]
+            with np.errstate(invalid="ignore"):
+                val = np.where(has_a & has_b, a + (b - a) * w, np.where(has_a, a, b))
+            cols.append(pl.Series(f"{m}_{n}", val, dtype=pl.Float64).set(pl.Series(~(has_a | has_b)), None))
+    return e_sorted[starts].select("date", "sec_id").with_columns(cols)
+
+
 def at_tenor(e: pl.DataFrame, n: int, metrics: tuple[str, ...] = METRICS) -> pl.DataFrame:
     """Each metric at ``n`` days: linear in dte between the bracketing expiries, else the one side present."""
-    e = e.sort("sec_id", "date", "dte")
-    lo = e.filter(pl.col("dte") <= n).group_by("sec_id", "date").last()
-    hi = e.filter(pl.col("dte") >= n).group_by("sec_id", "date").first()
-    j = lo.join(hi, on=["sec_id", "date"], how="full", coalesce=True, suffix="_hi")
-    w = pl.when(pl.col("dte_hi") > pl.col("dte")).then((n - pl.col("dte")) / (pl.col("dte_hi") - pl.col("dte"))).otherwise(0.0)
-    out = []
-    for m in metrics:
-        a, b = pl.col(m), pl.col(f"{m}_hi")
-        out.append(pl.when(a.is_not_null() & b.is_not_null()).then(a + (b - a) * w)
-                   .otherwise(pl.coalesce(a, b)).alias(f"{m}_{n}"))
-    return j.select("date", "sec_id", *out)
+    return at_tenors(e, (n,), metrics)
 
 
 def forward_fields(std: pl.DataFrame) -> pl.DataFrame:
@@ -165,13 +203,13 @@ def build_features_option9(client: LakeClient, years: range = DEFAULT_YEARS, fie
                 "oi_x_strike_minus_mid"]), id_map)
             e = per_expiry(agg)
             del agg
-            for n in TENORS:
-                fs = [f for f in tenor_want if f.endswith(f"_{n}")]
-                if fs:
-                    t = at_tenor(e, n)
-                    for f in fs:
-                        emit(t, f, year, src, year_uploads)
+            req_tenors = tuple(n for n in TENORS if any(f.endswith(f"_{n}") for f in tenor_want))
+            req_metrics = tuple(m for m in METRICS if any(f.startswith(f"{m}_") for f in tenor_want))
+            t = at_tenors(e, req_tenors, req_metrics)
             del e
+            for f in tenor_want:
+                emit(t, f, year, src, year_uploads)
+            del t
         fwd_want = [f for f in want if f.startswith("forward_price_")]
         std_src = f"{OM_PREFIX}stdopd{year}/"
         if fwd_want and client.list_keys(std_src):
