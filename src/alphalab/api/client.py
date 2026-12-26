@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
+import os
+import threading
 from typing import TYPE_CHECKING
 
 import polars as pl
+
+_UNIVERSE_SID_CACHE_MAX = 64
 
 from alphalab.api.data.calendar_master import CalendarMaster
 from alphalab.api.data.security_master import SecurityMaster
@@ -61,6 +66,22 @@ class AlphaLabClient:
         self._storage = StorageBackend(data_path=data_path)
         self._security_master = SecurityMaster(self._storage)
         self._calendar_master = CalendarMaster(self._storage)
+        self._cache_lock = threading.Lock()
+        self._universe_cache: dict[str, tuple[tuple[int, int], tuple[str, ...]]] = {}
+        self._universe_sid_cache: OrderedDict[
+            tuple[str, date], tuple[tuple[int, int], dict[str, str]]
+        ] = OrderedDict()
+
+    def _universe_file_sig(self, name: str) -> tuple[int, int] | None:
+        """Return (st_mtime_ns, st_size) for a local universe parquet, or None if unavailable."""
+        resolve = getattr(self._storage, "_resolve_path", None)
+        if resolve is None:
+            return None
+        try:
+            st = os.stat(resolve(f"data/meta/universe/{name}.parquet"))
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     @property
     def security_master(self) -> SecurityMaster:
@@ -91,8 +112,17 @@ class AlphaLabClient:
         as_of: date,
     ) -> dict[str, str] | None:
         """Resolve universe or symbol list to a security_id -> symbol mapping."""
+        sig: tuple[int, int] | None = None
         if universe:
+            cache_key = (universe, as_of)
+            sig = self._universe_file_sig(universe)
+            with self._cache_lock:
+                entry = self._universe_sid_cache.get(cache_key)
+                if entry is not None and sig is not None and entry[0] == sig:
+                    self._universe_sid_cache.move_to_end(cache_key)
+                    return dict(entry[1])
             symbol_list = self.universe(universe)
+            sig = self._universe_file_sig(universe)
         elif symbols is not None:
             symbol_list = list(symbols)
         else:
@@ -103,6 +133,15 @@ class AlphaLabClient:
             info = self._security_master.resolve(sym, as_of=as_of)
             if info is not None:
                 sid_to_symbol[info.security_id] = sym
+
+        if universe and sig is not None:
+            with self._cache_lock:
+                cache_key = (universe, as_of)
+                self._universe_sid_cache[cache_key] = (sig, sid_to_symbol)
+                self._universe_sid_cache.move_to_end(cache_key)
+                while len(self._universe_sid_cache) > _UNIVERSE_SID_CACHE_MAX:
+                    self._universe_sid_cache.popitem(last=False)
+            return dict(sid_to_symbol)
         return sid_to_symbol
 
     def _get_field(
@@ -310,15 +349,39 @@ class AlphaLabClient:
 
     def universe(self, name: str = "top3000") -> list[str]:
         """Load universe of symbols."""
+        sig = self._universe_file_sig(name)
+        with self._cache_lock:
+            entry = self._universe_cache.get(name)
+            if entry is not None and sig is not None and entry[0] == sig:
+                return list(entry[1])
+
         path = f"data/meta/universe/{name}.parquet"
         try:
-            df = self._storage.read_parquet(path)
-            return df["symbol"].to_list()
+            df = self._storage.read_parquet(path, columns=["symbol"])
+            symbols = tuple(df["symbol"].unique(maintain_order=True).to_list())
         except Exception as e:
             raise DataNotFoundError("universe", name) from e
 
+        sig = self._universe_file_sig(name)
+        with self._cache_lock:
+            stale = [k for k in self._universe_sid_cache if k[0] == name]
+            for k in stale:
+                del self._universe_sid_cache[k]
+            if sig is not None:
+                self._universe_cache[name] = (sig, symbols)
+            else:
+                self._universe_cache.pop(name, None)
+        return list(symbols)
+
+    def clear_cache(self) -> None:
+        """Clear cached universe symbol lists and resolved security mappings."""
+        with self._cache_lock:
+            self._universe_cache.clear()
+            self._universe_sid_cache.clear()
+
     def close(self) -> None:
         """Clean up resources."""
+        self.clear_cache()
 
     def __enter__(self) -> AlphaLabClient:
         return self

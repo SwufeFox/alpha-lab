@@ -443,7 +443,6 @@ class _Search:
                  pool_inputs: tuple[Others, Others] | None = None):
         self.state, self.snapshot, self.router, self.plan = state, _Simulating(snapshot), router, plan
         self.pool, self.view, self.cfg, self.progress = pool, view, cfg, progress
-        self.pool_inputs = pool_inputs
         self.corr_index: PoolCorrIndex | None = (
             PoolCorrIndex({**pool_inputs[0], **pool_inputs[1]})
             if view is not None and pool is not None and pool_inputs is not None
@@ -463,7 +462,7 @@ class _Search:
             try:
                 return screen_generation(self.state, gen, self.snapshot, self.pool, cfg=self.cfg,
                                          against=self.plan.against, view=self.view,
-                                         pool_inputs=self.pool_inputs, _corr_index=self.corr_index,
+                                         pool_inputs=None, _corr_index=self.corr_index,
                                          _inputs_tracker=self._inputs_tracker)
             except _SimulationFailed as e:  # the candidate's simulation failed: record it, never simulate it again
                 key = _raised(self.state, gen)

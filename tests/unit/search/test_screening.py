@@ -1086,3 +1086,62 @@ def test_accepts_signal_cache_checks_outer_wrapper_signature(snap):
     assert _accepts_signal_cache(StrictWrapper(snap)) is False
 
 
+def test_screen_generation_skips_double_hash_and_catches_in_place_pool_inputs_mutation(snap, tmp_path, monkeypatch):
+    from alphalab.brain.pool.admission import PoolCorrIndex
+    from alphalab.search import screening as screening_mod
+    from alphalab.search.screening import _InputsTracker
+
+    monkeypatch.setattr(SearchSnapshot, "simulate", _fake_simulate())
+    pool = Pool(tmp_path / "pool")
+    add_member(pool, _series(_pnl(2.0, 41)), status="pooled")
+    add_member(pool, _series(_pnl(2.2, 42)), status="submitted")
+
+    view = PoolView.of(pool)
+    pool_inputs = view.inputs(pool)
+    shared_index = PoolCorrIndex({**pool_inputs[0], **pool_inputs[1]})
+
+    digest_calls = [0]
+    orig_digest = screening_mod._digest
+
+    def spy_digest(against, submitted):
+        digest_calls[0] += 1
+        return orig_digest(against, submitted)
+
+    monkeypatch.setattr(screening_mod, "_digest", spy_digest)
+
+    tracker = _InputsTracker()
+    state = _run(snap, tmp_path / "tracked")
+    g1 = _snap_gen(snap, limit=2)
+    g2 = _snap_gen(snap, limit=4)
+
+    # Caller-supplied pool_inputs is always verified via _check_preloaded
+    out1 = screen_generation(state, g1, snap, pool, cfg=CFG, view=view,
+                             pool_inputs=pool_inputs, _corr_index=shared_index,
+                             _inputs_tracker=tracker)
+    assert len(out1.results) == 2
+    assert digest_calls[0] == 1
+
+    # Mutating pool_inputs[0] in place keeps the same tuple identity and must still raise IncompatibleCheckpoint
+    first_key, (first_pnl, first_sharpe) = next(iter(pool_inputs[0].items()))
+    pool_inputs[0][first_key] = (first_pnl, first_sharpe + 1.0)
+    try:
+        with pytest.raises(IncompatibleCheckpoint, match="mismatched preloaded pool inputs"):
+            screen_generation(state, g2, snap, pool, cfg=CFG, view=view,
+                              pool_inputs=pool_inputs, _corr_index=shared_index,
+                              _inputs_tracker=tracker)
+        assert digest_calls[0] == 2
+    finally:
+        pool_inputs[0][first_key] = (first_pnl, first_sharpe)
+
+    # Passing _corr_index without pool_inputs (as _Search does after startup validation) avoids rehashing
+    digest_calls[0] = 0
+    out2 = screen_generation(state, g2, snap, pool, cfg=CFG, view=view,
+                             _corr_index=shared_index, _inputs_tracker=tracker)
+    assert len(out2.results) == 4
+    assert digest_calls[0] == 0
+
+    # Direct call without pool_inputs hashes once during PoolView._load (no redundant _check_preloaded)
+    digest_calls[0] = 0
+    screen_generation(_run(snap, tmp_path / "direct"), g1, snap, pool, cfg=CFG)
+    assert digest_calls[0] == 1
+

@@ -556,3 +556,181 @@ def test_submitted_correlation_index_matches_check_correlation_property(cand_val
     _assert_check_results_match(actual, expected)
 
 
+def test_incremental_index_updates_match_from_versions_across_operations():
+    """with_version and without_alpha match from_versions across insert, resubmit, delete, and date-axis changes."""
+    from datetime import date
+
+    from alphalab.brain.journal.correlation import SubmittedCorrelationIndex
+    from alphalab.brain.journal.models import Version
+
+    dates = [
+        date(2024, 1, 1),
+        date(2024, 1, 2),
+        date(2024, 1, 3),
+        date(2024, 1, 4),
+        date(2024, 1, 5),
+        date(2024, 1, 6),
+    ]
+    cand_pnl = pl.Series("pnl", [0.01, -0.02, 0.03, -0.01, 0.04, 0.02], dtype=pl.Float64)
+
+    v_a1 = Version(
+        "a-v1", "a", 1, "x", sharpe=1.0,
+        pnl_data=[
+            {"date": "2024-01-02", "ret": 0.01},
+            {"date": "2024-01-03", "ret": -0.02},
+            {"date": "2024-01-04", "ret": 0.03},
+        ],
+    )
+    v_b1 = Version(
+        "b-v1", "b", 1, "y", sharpe=1.4,
+        pnl_data=[
+            {"date": "2024-01-02", "ret": -0.01},
+            {"date": "2024-01-03", "ret": 0.04},
+            {"date": "2024-01-04", "ret": -0.02},
+        ],
+    )
+    # Expands date axis on both ends and includes duplicate date (last-entry-wins) + None
+    v_c1 = Version(
+        "c-v1", "c", 1, "z", sharpe=0.9,
+        pnl_data=[
+            {"date": "2024-01-01", "ret": 99.0},
+            {"date": "2024-01-01", "ret": 0.02},
+            {"date": "2024-01-03", "ret": 0.05},
+            {"date": "2024-01-05", "ret": -0.03},
+            {"date": "2024-01-06", "ret": 0.01},
+            {"date": "2024-01-04", "ret": None},
+        ],
+    )
+    # Resubmit alpha "a" with a new version, sharpe, and returns
+    v_a2 = Version(
+        "a-v2", "a", 2, "x2", sharpe=1.6,
+        pnl_data=[
+            {"date": "2024-01-02", "ret": 0.05},
+            {"date": "2024-01-03", "ret": 0.01},
+            {"date": "2024-01-04", "ret": -0.04},
+        ],
+    )
+
+    def assert_parity(inc_idx: SubmittedCorrelationIndex, current_versions: list[Version]) -> None:
+        rebuilt = SubmittedCorrelationIndex.from_versions(current_versions)
+        assert inc_idx.version_to_alpha == rebuilt.version_to_alpha
+        for new_sharpe in (1.05, 0.0, 2.0):
+            _assert_check_results_match(
+                inc_idx.check(cand_pnl, new_sharpe, dates),
+                rebuilt.check(cand_pnl, new_sharpe, dates),
+            )
+        for aid in ("a", "b", "c"):
+            _assert_check_results_match(
+                inc_idx.check(cand_pnl, 1.05, dates, exclude_alpha_id=aid),
+                rebuilt.check(cand_pnl, 1.05, dates, exclude_alpha_id=aid),
+            )
+
+    # 1. Start empty -> insert first alpha
+    idx0 = SubmittedCorrelationIndex.from_versions([])
+    idx1 = idx0.with_version(v_a1)
+    assert idx0._version_ids == ()  # immutability
+    assert idx1._all_finite is True
+    assert_parity(idx1, [v_a1])
+
+    # 2. Same-axis insert
+    idx2 = idx1.with_version(v_b1)
+    assert idx1._version_ids == ("a-v1",)  # immutability
+    assert idx2._all_finite is True
+    assert_parity(idx2, [v_a1, v_b1])
+
+    # 3. Date-axis expansion + duplicate dates + None
+    idx3 = idx2.with_version(v_c1)
+    assert idx3._all_finite is False
+    assert idx3._dates == ("2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06")
+    assert_parity(idx3, [v_a1, v_b1, v_c1])
+
+    # 4. Resubmit alpha "a" (replaces a-v1 with a-v2)
+    idx4 = idx3.with_version(v_a2)
+    assert "a-v1" not in idx4.version_to_alpha
+    assert idx4.version_to_alpha["a-v2"] == "a"
+    assert_parity(idx4, [v_a2, v_b1, v_c1])
+
+    # 5. Delete alpha "c" (extra dates pruned, _all_finite restored to True)
+    idx5 = idx4.without_alpha("c")
+    assert idx5._all_finite is True
+    assert idx5._dates == ("2024-01-02", "2024-01-03", "2024-01-04")
+    assert_parity(idx5, [v_a2, v_b1])
+
+    # 6. Deleting non-existent alpha is a no-op returning self
+    assert idx5.without_alpha("missing") is idx5
+
+    # 7. Replacing with invalid version (non-finite sharpe) removes alpha
+    idx6 = idx5.with_version(Version("b-v2", "b", 2, "y2", sharpe=float("nan"), pnl_data=v_b1.pnl_data))
+    assert_parity(idx6, [v_a2])
+
+    # 8. Deleting last alpha returns empty index
+    idx7 = idx6.without_alpha("a")
+    assert idx7._version_ids == ()
+    assert idx7._dates == ()
+    assert idx7._matrix.shape == (0, 0)
+    assert_parity(idx7, [])
+
+
+@_given(
+    cand_vals=_st.lists(
+        _st.one_of(
+            _st.just(float("nan")),
+            _st.sampled_from([0.1, 0.3, -0.1]),
+            _st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=len(_PROP_ALL_DATES),
+        max_size=len(_PROP_ALL_DATES),
+    ),
+    cand_sharpe=_PROP_SHARPE,
+    ops=_st.lists(
+        _st.one_of(
+            _st.tuples(
+                _st.just("upsert"),
+                _st.sampled_from(["a0", "a1", "a2", "a3"]),
+                _PROP_SHARPE,
+                _st.lists(_PROP_POINT, min_size=0, max_size=8),
+            ),
+            _st.tuples(
+                _st.just("delete"),
+                _st.sampled_from(["a0", "a1", "a2", "a3"]),
+            ),
+        ),
+        min_size=1,
+        max_size=10,
+    ),
+)
+@_settings(max_examples=75, deadline=None)
+def test_incremental_index_updates_match_from_versions_property(cand_vals, cand_sharpe, ops):
+    """Property test: any sequence of with_version / without_alpha updates matches from_versions."""
+    from alphalab.brain.journal.correlation import SubmittedCorrelationIndex
+    from alphalab.brain.journal.models import Version
+
+    inc = SubmittedCorrelationIndex.from_versions([])
+    state: dict[str, Version] = {}
+    ver_counter = 0
+
+    for op in ops:
+        if op[0] == "upsert":
+            _, aid, sharpe, pts = op
+            ver_counter += 1
+            version = Version(f"{aid}-v{ver_counter}", aid, ver_counter, "close", sharpe=sharpe, pnl_data=pts)
+            inc = inc.with_version(version)
+            state[aid] = version
+        else:
+            _, aid = op
+            inc = inc.without_alpha(aid)
+            state.pop(aid, None)
+
+    rebuilt = SubmittedCorrelationIndex.from_versions(list(state.values()))
+    new_pnl = pl.Series("pnl", cand_vals, dtype=pl.Float64)
+    assert inc.version_to_alpha == rebuilt.version_to_alpha
+    _assert_check_results_match(
+        inc.check(new_pnl, cand_sharpe, _PROP_ALL_DATES),
+        rebuilt.check(new_pnl, cand_sharpe, _PROP_ALL_DATES),
+    )
+    _assert_check_results_match(
+        inc.check(new_pnl, cand_sharpe, _PROP_ALL_DATES, exclude_alpha_id="a0"),
+        rebuilt.check(new_pnl, cand_sharpe, _PROP_ALL_DATES, exclude_alpha_id="a0"),
+    )
+
+
