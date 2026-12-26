@@ -1044,10 +1044,13 @@ def rolling_rank(x: np.ndarray, result: np.ndarray, d: int, constant: float, kin
         result[i] = _rank_score(less, valid, constant, kind)
 
 
+_INT32_MAX = (1 << 31) - 1
+
+
 @njit(cache=True)
 def _rank_codes(x: np.ndarray) -> tuple[np.ndarray, int]:
     """Assign one-based sorted value codes, reserving zero for NaN."""
-    codes = np.empty(len(x), dtype=np.intp)
+    codes = np.empty(len(x), dtype=np.int32)
     count, previous = 0, np.nan
     for i in np.argsort(x):
         value = x[i]
@@ -1071,14 +1074,19 @@ def _update_rank_counts(tree: np.ndarray, pos: int, change: int) -> None:
 @njit(cache=True)
 def _rolling_rank_indexed(x: np.ndarray, result: np.ndarray, d: int, constant: float, kind: int) -> None:
     """Use a Fenwick tree to count strictly smaller values in O(log n) per session."""
+    if len(x) > _INT32_MAX:
+        rolling_rank(x, result, d, constant, kind)
+        return
     codes, distinct = _rank_codes(x)
-    tree = np.zeros(distinct + 1, dtype=np.intp)
+    tree = np.zeros(distinct + 1, dtype=np.int32)
     valid = 0
     for i in range(len(codes)):
-        if i >= d and codes[i - d]:
-            _update_rank_counts(tree, codes[i - d], -1)
-            valid -= 1
-        code = codes[i]
+        if i >= d:
+            old_code = int(codes[i - d])
+            if old_code:
+                _update_rank_counts(tree, old_code, -1)
+                valid -= 1
+        code = int(codes[i])
         if code == 0:
             result[i] = np.nan
             continue
@@ -3000,6 +3008,16 @@ def quantile_transform_2d(
     return result
 
 
+@njit(parallel=True, cache=True, nogil=True)
+def clean_inf_and_mask_f64(values: np.ndarray, mask: np.ndarray) -> None:
+    """In-place replace +-inf and non-member cells with NaN on C-contiguous arrays."""
+    n_rows, n_cols = values.shape
+    for i in prange(n_rows):
+        for j in range(n_cols):
+            if not mask[i, j] or np.isinf(values[i, j]):
+                values[i, j] = np.nan
+
+
 @njit(cache=True, parallel=True, nogil=True)
 def zscore_rows(values: np.ndarray) -> np.ndarray:
     """Row-wise z-score using two-pass centered variance (ddof=0)."""
@@ -4489,15 +4507,6 @@ def elementwise_extreme_scalar_f64(
         null_counts[j] = nc
 
     return valid, null_counts
-
-
-@njit(cache=True, inline="always")
-def _next_pow2(n: int) -> int:
-    """Smallest power of 2 >= n (at least 1)."""
-    cap = 1
-    while cap < n:
-        cap <<= 1
-    return cap
 
 
 @njit(cache=True, inline="always")

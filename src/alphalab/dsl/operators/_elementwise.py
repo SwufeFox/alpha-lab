@@ -67,6 +67,29 @@ def _writable_output_buffer(arr: np.ndarray, owns_buffer: bool) -> np.ndarray:
     return np.empty_like(arr)
 
 
+def extract_bool_mask(
+    df: pl.DataFrame,
+    value_cols: list[str],
+    *,
+    aligned: bool = False,
+) -> np.ndarray:
+    """Extract all-Boolean value columns as ``(n_cols, n_rows)`` C-contiguous ``np.bool_``.
+
+    Polars ``null`` values are filled with ``False`` before NumPy conversion so
+    the result is always a 1-byte boolean array rather than an object array.
+    """
+    values_df = _select_aligned(df, value_cols, aligned=aligned)
+    if _has_any_nulls(values_df):
+        values_df = values_df.fill_null(False)
+    raw = values_df.to_numpy(order="fortran")
+    if raw.dtype != np.bool_:
+        raw = raw.astype(np.bool_)
+    arr = raw.T
+    if not arr.flags.c_contiguous:
+        arr = np.ascontiguousarray(arr)
+    return arr
+
+
 def extract_float64(
     df: pl.DataFrame,
     value_cols: list[str],
@@ -535,8 +558,13 @@ def ternary_if_else(
         pl_dt = pl.Float64 if target == "f64" else pl.Int64 if target == "i64" else pl.Boolean
         return _empty_frame(date_series, value_cols, pl_dt)
 
-    cond_all_f64 = all(dt == pl.Float64 for dt in cond_dtypes)
-    cond_arr, owns_cond = extract_float64(cond, value_cols, aligned=True, all_float64=cond_all_f64)
+    cond_all_bool = all(dt == pl.Boolean for dt in cond_dtypes)
+    cond_all_f64 = False if cond_all_bool else all(dt == pl.Float64 for dt in cond_dtypes)
+    if cond_all_bool:
+        cond_arr = extract_bool_mask(cond, value_cols, aligned=True)
+        owns_cond = False
+    else:
+        cond_arr, owns_cond = extract_float64(cond, value_cols, aligned=True, all_float64=cond_all_f64)
 
     if target == "f64":
         cond_valid_checked = False
@@ -582,14 +610,14 @@ def ternary_if_else(
             else_scalar_valid = else_ is not None
 
         # Choose an owned float64 buffer to reuse for output (without aliasing unread inputs)
-        if owns_cond and then_ is not cond and else_ is not cond:
+        if owns_cond and not cond_all_bool and then_ is not cond and else_ is not cond:
             out = cond_arr
         elif has_then_df and owns_then and then_ is not else_:
             out = then_arr
         elif has_else_df and owns_else and else_ is not then_:
             out = else_arr
         else:
-            out = np.empty_like(cond_arr)
+            out = np.empty(cond_arr.shape, dtype=np.float64)
 
         if (
             then_valid is None

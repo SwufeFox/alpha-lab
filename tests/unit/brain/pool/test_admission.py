@@ -515,3 +515,227 @@ def test_pool_corr_index_incremental_add_matches_full_rebuild():
     del raw["P000002"]
     assert inc.check(cand, 2.0) == PoolCorrIndex(raw).check(cand, 2.0)
 
+
+def test_pool_corr_index_slice_cache_hits_and_eviction(monkeypatch):
+    import alphalab.brain.pool.admission as admission_mod
+
+    n = 1500
+    days = _days(n, date(2019, 1, 1))
+    others = {f"P{i:06d}": (pl.DataFrame({"date": days, "pnl": [float(v) for v in _rand(100 + i, n)]}), 2.0) for i in range(6)}
+    idx = PoolCorrIndex(others)
+    assert idx._all_finite is True
+    assert idx._slice_cache == {}
+
+    center_calls = [0]
+    orig_center = admission_mod._unit_center_rows
+
+    def spy_center(Y):
+        center_calls[0] += 1
+        return orig_center(Y)
+
+    monkeypatch.setattr(admission_mod, "_unit_center_rows", spy_center)
+
+    cands = [pl.DataFrame({"date": days, "pnl": [float(v) for v in _rand(200 + i, n)]}) for i in range(5)]
+    first = idx.corrs(cands[0])
+    assert center_calls[0] == 1
+    assert len(idx._slice_cache) == 1
+
+    # Repeated candidates over the same contiguous window hit the slice cache
+    for cand in cands[1:]:
+        got = idx.corrs(cand)
+        expected = _reference_correlation_check(cand, 2.0, others)
+        assert max(got.values()) == pytest.approx(expected.max_corr, abs=1e-12)
+    assert center_calls[0] == 1
+
+    # A different window_years populates a second cache entry and also hits on repeat
+    idx.corrs(cands[0], window_years=2)
+    assert center_calls[0] == 2
+    assert len(idx._slice_cache) == 2
+    idx.corrs(cands[1], window_years=2)
+    assert center_calls[0] == 2
+
+    # Non-contiguous candidate dates bypass the slice cache and stay accurate
+    gap_idx = [i for i in range(n) if i % 13 != 0]
+    gap_cand = pl.DataFrame({"date": [days[i] for i in gap_idx], "pnl": [float(v) for v in _rand(300, len(gap_idx))]})
+    got_gap = idx.check(gap_cand, 2.0)
+    exp_gap = _reference_correlation_check(gap_cand, 2.0, others)
+    assert got_gap.max_corr_id == exp_gap.max_corr_id
+    assert got_gap.max_corr == pytest.approx(exp_gap.max_corr, abs=1e-12)
+    assert len(idx._slice_cache) == 2
+
+    # Cache size stays bounded by _SLICE_CACHE_MAX
+    for shift in range(admission_mod._SLICE_CACHE_MAX + 3):
+        sub_days = days[shift:shift + 400]
+        sub_cand = pl.DataFrame({"date": sub_days, "pnl": [float(v) for v in _rand(400 + shift, 400)]})
+        idx.corrs(sub_cand, window_years=10)
+    assert len(idx._slice_cache) <= admission_mod._SLICE_CACHE_MAX
+
+
+def test_pool_corr_index_slice_cache_invalidation_on_add_and_remove():
+    days = _days(350, date(2020, 1, 1))
+    a, b, c = _rand(110, 350), _rand(111, 350), _rand(112, 350)
+    cand = _series(a * 0.5 + 0.5 * _rand(113, 350))
+
+    raw: dict[str, tuple[pl.DataFrame, float]] = {
+        "P000001": (_series(a), 2.0),
+        "P000002": (_series(b), 2.0),
+    }
+    idx = PoolCorrIndex(raw)
+    assert idx._all_finite is True
+    assert idx.corrs(cand) == PoolCorrIndex(raw).corrs(cand)
+    assert len(idx._slice_cache) == 1
+
+    # Adding a short (< MIN_OVERLAP) or duplicate-date fallback member does not alter _matrix
+    short_df = _series(_rand(114, 100))
+    idx.add("P000003", short_df, 1.5)
+    raw["P000003"] = (short_df, 1.5)
+    assert idx._all_finite is True
+    assert len(idx._slice_cache) == 1
+    assert idx.corrs(cand) == PoolCorrIndex(raw).corrs(cand)
+
+    # Adding an identical-grid member keeps _all_finite=True and invalidates stale cached slices
+    idx.add("P000004", _series(c), 2.1)
+    raw["P000004"] = (_series(c), 2.1)
+    assert idx._all_finite is True
+    assert idx._slice_cache == {}
+    assert idx.corrs(cand) == PoolCorrIndex(raw).corrs(cand)
+    assert len(idx._slice_cache) == 1
+
+    # Adding a subset-grid member flips _all_finite to False and clears the cache
+    sub_df = pl.DataFrame({"date": days[:300], "pnl": [float(v) for v in _rand(115, 300)]})
+    idx.add("P000005", sub_df, 1.8)
+    raw["P000005"] = (sub_df, 1.8)
+    assert idx._all_finite is False
+    assert idx._slice_cache == {}
+    assert idx.corrs(cand) == PoolCorrIndex(raw).corrs(cand)
+    assert idx._slice_cache == {}
+
+    # Removing the ragged member restores _all_finite=True and re-enables slice caching
+    idx.remove("P000005")
+    del raw["P000005"]
+    assert idx._all_finite is True
+    assert idx._slice_cache == {}
+    assert idx.corrs(cand) == PoolCorrIndex(raw).corrs(cand)
+    assert len(idx._slice_cache) == 1
+
+    # Adding an expanded-grid member flips _all_finite to False and clears the cache
+    exp_days = _days(380, date(2019, 12, 1))
+    exp_df = pl.DataFrame({"date": exp_days, "pnl": [float(v) for v in _rand(116, 380)]})
+    idx.add("P000006", exp_df, 2.2)
+    raw["P000006"] = (exp_df, 2.2)
+    assert idx._all_finite is False
+    assert idx._slice_cache == {}
+    assert idx.corrs(cand) == PoolCorrIndex(raw).corrs(cand)
+
+    # Overwriting an existing member clears the cache and reflects updated PnL
+    idx.remove("P000006")
+    del raw["P000006"]
+    idx.corrs(cand)
+    assert len(idx._slice_cache) == 1
+    replacement = _series(_rand(117, 350))
+    idx.add("P000001", replacement, 2.5)
+    raw["P000001"] = (replacement, 2.5)
+    assert idx._slice_cache == {}
+    assert idx.corrs(cand) == PoolCorrIndex(raw).corrs(cand)
+
+
+def test_pool_corr_index_cached_exclude_and_zero_variance_parity():
+    a, b = _rand(120, 300), _rand(121, 300)
+    const = np.full(300, 7.0)
+    others = {
+        "P000001": (_series(a), 2.0),
+        "P000002": (_series(b), 2.0),
+        "P000003": (_series(const), 2.0),
+    }
+    idx = PoolCorrIndex(others)
+    assert idx._all_finite is True
+
+    cand = _series(a * 0.7 + 0.3 * b)
+    corrs_all = idx.corrs(cand)
+    assert corrs_all["P000003"] == 0.0
+    assert len(idx._slice_cache) == 1
+
+    # Constant candidate returns 0.0 for all members on cached path
+    corrs_const_cand = idx.corrs(_series(const))
+    assert corrs_const_cand == {"P000001": 0.0, "P000002": 0.0, "P000003": 0.0}
+
+    # Exclude parity on cached path matches full rebuild bit-for-bit
+    for target in ("P000001", "P000002", "P000003"):
+        raw_without = {k: v for k, v in others.items() if k != target}
+        assert idx.corrs(cand, exclude=target) == PoolCorrIndex(raw_without).corrs(cand)
+        assert idx.check(cand, 2.0, exclude=target) == PoolCorrIndex(raw_without).check(cand, 2.0)
+
+    # Excluding the sole indexed member when a fallback member also exists returns only the fallback member
+    dup_df = pl.concat([_series(b[:260]), _series(b[:10])])
+    mixed = {"P000001": (_series(a), 2.0), "P000002": (dup_df, 2.0)}
+    mixed_idx = PoolCorrIndex(mixed)
+    assert mixed_idx._all_finite is True
+    assert mixed_idx.corrs(cand, exclude="P000001") == PoolCorrIndex({"P000002": (dup_df, 2.0)}).corrs(cand)
+
+
+def test_pool_corr_index_cached_skips_recentering_and_matches_uncached(monkeypatch):
+    from alphalab.brain.pool import admission as adm_mod
+
+    n_days, n_members, n_cands = 600, 100, 15
+    days = _days(n_days, date(2020, 1, 1))
+    rng = np.random.default_rng(777)
+    others = {f"P{i:06d}": (pl.DataFrame({"date": days, "pnl": rng.normal(size=n_days)}), 2.0) for i in range(n_members)}
+    cands = [pl.DataFrame({"date": days, "pnl": rng.normal(size=n_days)}) for _ in range(n_cands)]
+
+    calls = 0
+    real_center = adm_mod._unit_center_rows
+
+    def counting_center(arr):
+        nonlocal calls
+        calls += 1
+        return real_center(arr)
+
+    monkeypatch.setattr(adm_mod, "_unit_center_rows", counting_center)
+
+    idx = PoolCorrIndex(others)
+    warm = idx.corrs(cands[0])
+    assert calls == 1
+
+    calls = 0
+    cached_results = [idx.corrs(c) for c in cands]
+    assert calls == 0
+
+    idx._all_finite = False
+    uncached_results = [idx.corrs(c) for c in cands]
+    assert calls == n_cands
+
+    assert cached_results[0] == warm
+    for got, ref in zip(cached_results, uncached_results):
+        assert got == ref
+
+
+def test_pool_corr_index_exclude_matches_rebuild_bit_exact():
+    from hypothesis import given, settings, strategies as st
+
+    days = _days(300, date(2020, 1, 1))
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        n_members=st.integers(min_value=2, max_value=12),
+        excl_ratio=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(n_members: int, excl_ratio: float, seed: int) -> None:
+        rng = np.random.default_rng(seed)
+        others = {
+            f"P{i:06d}": (pl.DataFrame({"date": days, "pnl": rng.normal(size=300)}), 2.0)
+            for i in range(n_members)
+        }
+        cand = pl.DataFrame({"date": days, "pnl": rng.normal(size=300)})
+        excl_idx = min(n_members - 1, int(excl_ratio * n_members))
+        target = f"P{excl_idx:06d}"
+        without = {k: v for k, v in others.items() if k != target}
+
+        idx = PoolCorrIndex(others)
+        rebuilt = PoolCorrIndex(without)
+        assert idx.corrs(cand, exclude=target) == rebuilt.corrs(cand)
+        assert idx.check(cand, 2.0, exclude=target) == rebuilt.check(cand, 2.0)
+
+    _check()
+
+

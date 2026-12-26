@@ -21,6 +21,38 @@ MIN_OVERLAP = 250
 DEFAULT_AGAINST = frozenset({"pooled", "handed_off", "brain_checked", "submitted"})
 CORR_LINE = "correlation"
 _EPOCH = date(1970, 1, 1)
+_SLICE_CACHE_MAX = 8
+
+
+def _unit_center_rows(Y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Center each row of ``Y`` and normalize to unit L2 norm; return ``(unit_rows, zero_var)``."""
+    dY = Y - Y.mean(axis=1, keepdims=True)
+    y_ss = np.einsum("ij,ij->i", dY, dY)
+    y_norm = np.sqrt(y_ss)
+    zero_var = (y_ss == 0.0) | (y_norm == 0.0) | (~np.isfinite(y_norm))
+    safe_norm = np.where(zero_var, 1.0, y_norm)
+    dY /= safe_norm[:, None]
+    if bool(zero_var.any()):
+        dY[zero_var] = 0.0
+    return dY, zero_var
+
+
+def _corrs_against_unit(unit_rows: np.ndarray, zero_var: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Compute Pearson correlations of vector ``x`` against pre-centered unit-norm rows."""
+    dx = x - x.mean()
+    x_ss = float(np.dot(dx, dx))
+    if x_ss == 0.0:
+        return np.zeros(unit_rows.shape[0], dtype=np.float64)
+    x_norm = math.sqrt(x_ss)
+    if x_norm == 0.0 or not math.isfinite(x_norm):
+        return np.zeros(unit_rows.shape[0], dtype=np.float64)
+    # Use einsum instead of matmul so per-row accumulation order is independent
+    # of row count (BLAS dgemv row-blocking can shift results by 1 ULP between
+    # M rows and M-1 rows when excluding a member without copying).
+    corrs_arr = np.clip(np.einsum("ij,j->i", unit_rows, dx / x_norm), -1.0, 1.0)
+    if bool(zero_var.any()):
+        corrs_arr[zero_var] = 0.0
+    return corrs_arr
 
 
 def _window_start(last, years: int):
@@ -118,6 +150,7 @@ class PoolCorrIndex:
             if all(d.shape == first_dates.shape and np.array_equal(d, first_dates) for _, d, _ in entries[1:]):
                 self._dates = first_dates.copy()
                 self._matrix = np.vstack([v for _, _, v in entries])
+                self._all_finite = True
             else:
                 self._dates = np.unique(np.concatenate([d for _, d, _ in entries]))
                 mat = np.full((len(entries), self._dates.size), np.nan, dtype=np.float64)
@@ -125,14 +158,17 @@ class PoolCorrIndex:
                     pos = np.searchsorted(self._dates, d)
                     mat[row, pos] = v
                 self._matrix = mat
+                self._all_finite = False
             self._indexed_ids: list[str] = [oid for oid, _, _ in entries]
         else:
             self._dates = np.empty(0, dtype=np.int32)
             self._matrix = np.empty((0, 0), dtype=np.float64)
             self._indexed_ids = []
+            self._all_finite = False
         self._buf = self._matrix
         self._n_rows = self._matrix.shape[0]
         self._row_of: dict[str, int] = {oid: i for i, oid in enumerate(self._indexed_ids)}
+        self._slice_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
     def __len__(self) -> int:
         return len(self._ids)
@@ -181,6 +217,8 @@ class PoolCorrIndex:
             self._matrix = self._buf[:1]
             self._row_of[pool_id] = 0
             self._indexed_ids.append(pool_id)
+            self._all_finite = True
+            self._slice_cache.clear()
             return
         if dates.shape == self._dates.shape and np.array_equal(dates, self._dates):
             self._ensure_row_capacity()
@@ -189,6 +227,7 @@ class PoolCorrIndex:
             self._n_rows += 1
             self._matrix = self._buf[:self._n_rows]
             self._indexed_ids.append(pool_id)
+            self._slice_cache.clear()
             return
         pos = np.searchsorted(self._dates, dates)
         if bool((pos < self._dates.size).all()) and bool(np.array_equal(self._dates[pos], dates)):
@@ -199,6 +238,8 @@ class PoolCorrIndex:
             self._n_rows += 1
             self._matrix = self._buf[:self._n_rows]
             self._indexed_ids.append(pool_id)
+            self._all_finite = False
+            self._slice_cache.clear()
             return
         new_dates = np.union1d(self._dates, dates)
         new_cap = max(self._n_rows + 1, self._n_rows + min(32, max(8, self._n_rows // 8)))
@@ -213,6 +254,20 @@ class PoolCorrIndex:
         self._n_rows += 1
         self._matrix = self._buf[:self._n_rows]
         self._indexed_ids.append(pool_id)
+        self._all_finite = False
+        self._slice_cache.clear()
+
+    def _get_unit_slice(self, col_start: int, col_stop: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return cached ``(unit_rows, zero_var)`` for contiguous slice ``[col_start:col_stop]``."""
+        key = (col_start, col_stop)
+        cached = self._slice_cache.get(key)
+        if cached is not None:
+            return cached
+        entry = _unit_center_rows(self._matrix[:, col_start:col_stop])
+        if len(self._slice_cache) >= _SLICE_CACHE_MAX:
+            self._slice_cache.pop(next(iter(self._slice_cache)))
+        self._slice_cache[key] = entry
+        return entry
 
     def remove(self, pool_id: str) -> None:
         """Remove ``pool_id`` from the index if present."""
@@ -269,57 +324,53 @@ class PoolCorrIndex:
             if n_hit >= MIN_OVERLAP:
                 col_idx = idx[hit]
                 x = cand_vals[hit]
-                if col_idx[-1] - col_idx[0] + 1 == n_hit:
-                    Y = self._matrix[:, col_idx[0]:col_idx[-1] + 1]
-                else:
-                    Y = self._matrix[:, col_idx]
-                valid = ~np.isnan(Y)
-                counts = valid.sum(axis=1)
-                eligible = counts >= MIN_OVERLAP
+                contiguous = int(col_idx[-1] - col_idx[0] + 1) == n_hit
                 excl_row = self._row_of.get(exclude) if exclude is not None else None
-                if excl_row is not None:
-                    eligible[excl_row] = False
-                if np.any(eligible):
-                    all_elig = bool(eligible.all())
-                    Y_e = Y if all_elig else Y[eligible]
-                    valid_e = valid if all_elig else valid[eligible]
-                    x_e = x
-                    if excl_row is not None and not bool(valid_e.all()):
-                        col_keep = valid_e.any(axis=0)
-                        if not bool(col_keep.all()):
-                            Y_e = Y_e[:, col_keep]
-                            valid_e = valid_e[:, col_keep]
-                            x_e = x[col_keep]
-                    if bool(valid_e.all()):
-                        dx = x_e - x_e.mean()
-                        x_ss = float(np.dot(dx, dx))
-                        if x_ss == 0.0:
-                            corrs_arr = np.zeros(Y_e.shape[0], dtype=np.float64)
+                if self._all_finite and contiguous:
+                    if excl_row is None or self._n_rows > 1:
+                        unit_rows, zero_var = self._get_unit_slice(int(col_idx[0]), int(col_idx[-1]) + 1)
+                        corrs_arr = _corrs_against_unit(unit_rows, zero_var, x)
+                        out.update(zip(self._indexed_ids, corrs_arr.tolist()))
+                        if excl_row is not None:
+                            out.pop(self._indexed_ids[excl_row], None)
+                else:
+                    Y = self._matrix[:, col_idx[0]:col_idx[-1] + 1] if contiguous else self._matrix[:, col_idx]
+                    valid = ~np.isnan(Y)
+                    counts = valid.sum(axis=1)
+                    eligible = counts >= MIN_OVERLAP
+                    if excl_row is not None:
+                        eligible[excl_row] = False
+                    if np.any(eligible):
+                        all_elig = bool(eligible.all())
+                        Y_e = Y if all_elig else Y[eligible]
+                        valid_e = valid if all_elig else valid[eligible]
+                        x_e = x
+                        if excl_row is not None and not bool(valid_e.all()):
+                            col_keep = valid_e.any(axis=0)
+                            if not bool(col_keep.all()):
+                                Y_e = Y_e[:, col_keep]
+                                valid_e = valid_e[:, col_keep]
+                                x_e = x[col_keep]
+                        if bool(valid_e.all()):
+                            unit_rows, zero_var = _unit_center_rows(Y_e)
+                            corrs_arr = _corrs_against_unit(unit_rows, zero_var, x_e)
                         else:
-                            dY = Y_e - Y_e.mean(axis=1, keepdims=True)
-                            y_ss = np.einsum("ij,ij->i", dY, dY)
-                            cov = dY @ dx
-                            denom = math.sqrt(x_ss) * np.sqrt(y_ss)
-                            zero_var = (y_ss == 0.0) | (denom == 0.0)
+                            n_e = counts[eligible].astype(np.float64)
+                            x_row = x_e[None, :]
+                            x_mean = ((x_row * valid_e).sum(axis=1) / n_e)[:, None]
+                            y_mean = (np.where(valid_e, Y_e, 0.0).sum(axis=1) / n_e)[:, None]
+                            dx = np.where(valid_e, x_row - x_mean, 0.0)
+                            dy = np.where(valid_e, Y_e - y_mean, 0.0)
+                            x_ss = np.einsum("ij,ij->i", dx, dx)
+                            y_ss = np.einsum("ij,ij->i", dy, dy)
+                            cov = np.einsum("ij,ij->i", dx, dy)
+                            denom = np.sqrt(x_ss) * np.sqrt(y_ss)
+                            zero_var = (x_ss == 0.0) | (y_ss == 0.0) | (denom == 0.0)
                             safe_denom = np.where(zero_var, 1.0, denom)
                             corrs_arr = np.where(zero_var, 0.0, np.clip(cov / safe_denom, -1.0, 1.0))
-                    else:
-                        n_e = counts[eligible].astype(np.float64)
-                        x_row = x_e[None, :]
-                        x_mean = ((x_row * valid_e).sum(axis=1) / n_e)[:, None]
-                        y_mean = (np.where(valid_e, Y_e, 0.0).sum(axis=1) / n_e)[:, None]
-                        dx = np.where(valid_e, x_row - x_mean, 0.0)
-                        dy = np.where(valid_e, Y_e - y_mean, 0.0)
-                        x_ss = np.einsum("ij,ij->i", dx, dx)
-                        y_ss = np.einsum("ij,ij->i", dy, dy)
-                        cov = np.einsum("ij,ij->i", dx, dy)
-                        denom = np.sqrt(x_ss) * np.sqrt(y_ss)
-                        zero_var = (x_ss == 0.0) | (y_ss == 0.0) | (denom == 0.0)
-                        safe_denom = np.where(zero_var, 1.0, denom)
-                        corrs_arr = np.where(zero_var, 0.0, np.clip(cov / safe_denom, -1.0, 1.0))
-                    elig_idx = range(len(self._indexed_ids)) if all_elig else np.flatnonzero(eligible)
-                    for idx_pos, c_val in zip(elig_idx, corrs_arr.tolist()):
-                        out[self._indexed_ids[idx_pos]] = c_val
+                        elig_idx = range(len(self._indexed_ids)) if all_elig else np.flatnonzero(eligible)
+                        for idx_pos, c_val in zip(elig_idx, corrs_arr.tolist()):
+                            out[self._indexed_ids[idx_pos]] = c_val
 
         if self._fallback:
             new_df = (

@@ -21,7 +21,12 @@ from typing import Any
 import polars as pl
 
 from alphalab.dsl.core import Alpha
-from alphalab.dsl.operators.arithmetic import extreme
+from alphalab.dsl.operators.arithmetic import (
+    MAX_SCALAR_INT_BITS,
+    _bounded_scalar_binop,
+    _check_scalar_int,
+    extreme,
+)
 from alphalab.dsl.operators.logical import if_else
 from alphalab.dsl.types import AlphaLike, Scalar
 
@@ -30,28 +35,55 @@ class AlphaParseError(Exception):
     """Raised when expression parsing fails."""
 
 
-# Maximum AST depth allowed before running recursive visitors or unparsing.
-# Matches alphalab.sim.expr.MAX_DEPTH.
+# Maximum AST depth, total node count, and top-level statements allowed before
+# running recursive visitors or unparsing. MAX_AST_DEPTH matches alphalab.sim.expr.MAX_DEPTH.
 MAX_AST_DEPTH = 100
+MAX_AST_NODES = 2000
+MAX_AST_STATEMENTS = 100
+
+
+def _ast_stats(tree: ast.AST) -> tuple[int, int]:
+    """Return ``(depth, node_count)`` of an AST iteratively without recursion."""
+    depth = 0
+    nodes = 0
+    stack: list[tuple[ast.AST, int]] = [(tree, 1)]
+    while stack:
+        node, current = stack.pop()
+        nodes += 1
+        if current > depth:
+            depth = current
+        stack.extend((child, current + 1) for child in ast.iter_child_nodes(node))
+    return depth, nodes
 
 
 def _ast_depth(tree: ast.AST) -> int:
     """Return the depth of an AST iteratively without recursion."""
-    depth = 0
-    stack: list[tuple[ast.AST, int]] = [(tree, 1)]
-    while stack:
-        node, current = stack.pop()
-        if current > depth:
-            depth = current
-        stack.extend((child, current + 1) for child in ast.iter_child_nodes(node))
+    depth, _ = _ast_stats(tree)
     return depth
 
 
-def _validate_ast_depth(tree: ast.AST, max_depth: int = MAX_AST_DEPTH) -> None:
-    """Raise AlphaParseError if an AST exceeds ``max_depth`` levels."""
-    depth = _ast_depth(tree)
+def _validate_ast_limits(
+    tree: ast.AST,
+    *,
+    max_depth: int = MAX_AST_DEPTH,
+    max_nodes: int = MAX_AST_NODES,
+    max_statements: int = MAX_AST_STATEMENTS,
+) -> None:
+    """Raise AlphaParseError if an AST exceeds depth, node, or statement limits."""
+    if isinstance(tree, ast.Module) and len(tree.body) > max_statements:
+        raise AlphaParseError(
+            f"Expression has {len(tree.body)} statements (at most {max_statements})"
+        )
+    depth, nodes = _ast_stats(tree)
     if depth > max_depth:
         raise AlphaParseError(f"Expression nested {depth} levels deep (at most {max_depth})")
+    if nodes > max_nodes:
+        raise AlphaParseError(f"Expression has {nodes} AST nodes (at most {max_nodes})")
+
+
+def _validate_ast_depth(tree: ast.AST, max_depth: int = MAX_AST_DEPTH) -> None:
+    """Raise AlphaParseError if an AST exceeds AST limits (including ``max_depth``)."""
+    _validate_ast_limits(tree, max_depth=max_depth)
 
 
 # Safe binary operators
@@ -70,6 +102,9 @@ _BINARY_OPS: dict[type, Callable[[Any, Any], Any]] = {
     ast.BitAnd: operator.and_,
     ast.BitOr: operator.or_,
 }
+
+# Scalar binary operators whose Python int/float arithmetic must be magnitude-bounded
+_BOUNDED_SCALAR_OPS = (ast.Add, ast.Sub, ast.Mult, ast.Div)
 
 # Safe unary operators
 _UNARY_OPS: dict[type, Callable[[Any], Any]] = {
@@ -192,6 +227,10 @@ class SafeEvaluator(ast.NodeVisitor):
 
     def visit_Module(self, node: ast.Module) -> Any:
         """Handle multi-statement sequences (exec mode)."""
+        if len(node.body) > MAX_AST_STATEMENTS:
+            raise AlphaParseError(
+                f"Expression has {len(node.body)} statements (at most {MAX_AST_STATEMENTS})"
+            )
         result = None
         for stmt in node.body:
             result = self.visit(stmt)
@@ -215,7 +254,13 @@ class SafeEvaluator(ast.NodeVisitor):
         return self.visit(node.body)
 
     def visit_Constant(self, node: ast.Constant) -> int | float:
-        if isinstance(node.value, (int, float)):
+        if isinstance(node.value, bool):
+            return node.value
+        if isinstance(node.value, int):
+            return _check_scalar_int(node.value)
+        if isinstance(node.value, float):
+            if not math.isfinite(node.value):
+                raise OverflowError("Scalar constant is not finite")
             return node.value
         raise AlphaParseError(f"Unsupported constant type: {type(node.value)}")
 
@@ -225,6 +270,8 @@ class SafeEvaluator(ast.NodeVisitor):
             val = self.variables[name]
             if isinstance(val, pl.DataFrame):
                 return Alpha(val)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return _check_scalar_int(val)
             return val
         if name in _BUILTINS:
             return _BUILTINS[name]  # type: ignore[return-value]
@@ -249,8 +296,11 @@ class SafeEvaluator(ast.NodeVisitor):
         op_type = type(node.op)
         if op_type not in _BINARY_OPS:
             raise AlphaParseError(f"Unsupported operator: {op_type.__name__}")
-        if op_type is ast.Pow and isinstance(left, (int, float)) and isinstance(right, (int, float)):
-            return math.pow(left, right)
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+            if op_type is ast.Pow:
+                return math.pow(left, right)
+            if op_type in _BOUNDED_SCALAR_OPS:
+                return _bounded_scalar_binop(_BINARY_OPS[op_type], left, right)
         return _BINARY_OPS[op_type](left, right)
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> Any:
@@ -371,7 +421,7 @@ def _evaluate(
     except RecursionError as e:
         raise AlphaParseError(f"Invalid expression syntax: {e}") from e
 
-    _validate_ast_depth(tree)
+    _validate_ast_limits(tree)
 
     eval_vars: dict[str, Any] = dict(variables)
     if ops is not None:
@@ -431,7 +481,7 @@ def alpha_eval(
     except (SyntaxError, RecursionError) as e:
         raise AlphaParseError(f"Invalid expression syntax: {e}") from e
 
-    _validate_ast_depth(tree)
+    _validate_ast_limits(tree)
 
     # Inject ops as a variable if provided
     eval_vars: dict[str, Any] = dict(variables)
@@ -471,7 +521,7 @@ def alpha_query(
     except (SyntaxError, RecursionError) as e:
         raise AlphaParseError(f"Invalid expression syntax: {e}") from e
 
-    _validate_ast_depth(tree)
+    _validate_ast_limits(tree)
 
     eval_vars: dict[str, Any] = dict(variables)
     if ops is not None:
