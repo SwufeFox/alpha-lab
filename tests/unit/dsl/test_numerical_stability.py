@@ -83,5 +83,10 @@ def test_ts_count_nans_counts_both_null_and_float_nan() -> None:
         }
     )
     out = ops.ts_count_nans(df, 3)
+    assert out.columns == ["Date", "F", "I"]
     assert out["F"].to_list() == [0, 1, 2, 2, 2, 1]
     assert out["I"].to_list() == [0, 1, 1, 2, 1, 1]
+    rev = ops.ts_count_nans(df.select("Date", "I", "F"), 3)
+    assert rev.columns == ["Date", "I", "F"]
+    assert rev["I"].to_list() == [0, 1, 1, 2, 1, 1]
+    assert rev["F"].to_list() == [0, 1, 2, 2, 2, 1]
