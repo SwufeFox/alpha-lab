@@ -19,9 +19,12 @@ from alphalab.dsl.operators import _numba_kernels as kernels
 from alphalab.dsl.operators._elementwise import (
     _writable_output_buffer,
     binary_power,
+    binary_signed_power,
     extract_float64,
     multi_extreme,
     reconstruct_float64,
+    signed_power_df_scalar,
+    signed_power_scalar_df,
 )
 
 
@@ -353,11 +356,25 @@ def signed_power(x: pl.DataFrame | float | int, y: pl.DataFrame | float | int) -
     if isinstance(x, (int, float)) and isinstance(y, (int, float)):
         return sign(x) * power(abs(x), y)
 
-    # x scalar, y DataFrame: sign(x) is scalar, power returns DataFrame
+    # x scalar, y DataFrame: fused kernel with Polars fallback
     if isinstance(x, (int, float)):
+        assert isinstance(y, pl.DataFrame)
+        fast = signed_power_scalar_df(x, y)
+        if fast is not None:
+            return fast
         return multiply(sign(x), power(abs(x), y))
 
-    # x DataFrame, y scalar or DataFrame: use multiply
+    # x DataFrame, y scalar: fused kernel with Polars fallback
+    if isinstance(y, (int, float)):
+        fast = signed_power_df_scalar(x, y)
+        if fast is not None:
+            return fast
+        return multiply(sign(x), power(abs(x), y))
+
+    # Both DataFrames: fused kernel with Polars fallback
+    fast = binary_signed_power(x, y)
+    if fast is not None:
+        return fast
     return multiply(sign(x), power(abs(x), y))
 
 
