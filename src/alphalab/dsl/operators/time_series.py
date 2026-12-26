@@ -173,6 +173,23 @@ def ts_product(x: pl.DataFrame, d: int) -> pl.DataFrame:
 def ts_count_nans(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Count missing values (Polars null and floating-point NaN) in rolling window of d periods."""
     date_col = x.columns[0]
+    val_dtypes = x.dtypes[1:]
+    if all(dt.is_float() for dt in val_dtypes):
+        vals = pl.exclude(date_col)
+        return x.select(
+            pl.first(),
+            (vals.is_null() | vals.is_nan())
+            .cast(pl.Int64)
+            .rolling_sum(window_size=d, min_samples=1),
+        )
+    if not any(dt.is_float() for dt in val_dtypes):
+        return x.select(
+            pl.first(),
+            pl.exclude(date_col)
+            .is_null()
+            .cast(pl.Int64)
+            .rolling_sum(window_size=d, min_samples=1),
+        )
     exprs = [
         (
             (pl.col(c).is_null() | pl.col(c).is_nan())
