@@ -1037,3 +1037,43 @@ def test_run_search_reuses_single_pool_view_and_corr_index_across_generations(sn
     assert len(pnl_calls) == len(expected_members)
     assert {pid for pid, _ in pnl_calls} == expected_members
 
+
+def test_run_search_hashes_pool_digest_once_across_generations(snap, tmp_path, monkeypatch, fake_sim):
+    from alphalab.search import screening as screening_mod
+
+    pool = Pool(tmp_path / "pool")
+    for i in range(3):
+        add_member(pool, sim(2.0 + 0.1 * i, seed=110 + i).pnl, sharpe=2.0 + 0.1 * i, status="pooled")
+    add_member(pool, sim(2.4, seed=210).pnl, sharpe=2.4, status="submitted")
+
+    digest_calls = [0]
+    orig_digest = screening_mod._digest
+
+    def spy_digest(against, submitted):
+        digest_calls[0] += 1
+        return orig_digest(against, submitted)
+
+    monkeypatch.setattr(screening_mod, "_digest", spy_digest)
+
+    plan = plan_for(CARDS, pool=True, revisions=1)
+    state = RunState.open(RunConfig("digest-once-run", snap.ref(), CARDS, snap.settings(), 60), root=tmp_path / "runs")
+    answers = {c.hypothesis_id: [BAD, GOOD if c.fields == ("returns",) else GOOD_2] for c in CARDS}
+    out = run_search(state, snap, router(FakeProvider(answers=answers)), plan, pool=pool)
+    assert out.status == "finished"
+    assert len(state.generations()) >= 3
+    assert digest_calls[0] == 1
+
+    # Resumed multi-generation run also hashes only once on startup
+    digest_calls[0] = 0
+    state2 = RunState.open(RunConfig("digest-resume-run", snap.ref(), CARDS, snap.settings(), 60), root=tmp_path / "runs")
+    out_stop = run_search(state2, snap, router(FakeProvider(answers=answers, fail_from=2)), plan, pool=pool)
+    assert out_stop.status == "stopped"
+    assert digest_calls[0] == 1
+
+    digest_calls[0] = 0
+    out_done = run_search(state2, snap, router(FakeProvider(answers=answers)), plan, pool=pool)
+    assert out_done.status == "finished"
+    assert len(state2.generations()) >= 3
+    assert digest_calls[0] == 1
+
+
