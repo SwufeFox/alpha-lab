@@ -14,10 +14,11 @@ from typing import Literal
 
 import numpy as np
 import polars as pl
-from numba import njit, prange
+from numba import njit
 
 from alphalab.dsl.operators._numba_kernels import (
     bucket_rows,
+    clean_inf_and_mask_f64,
     normalize_rows,
     quantile_transform_2d,
     scale_asymmetric_rows,
@@ -47,23 +48,16 @@ def _member_mask_scope(target: pl.DataFrame, mask: np.ndarray):
     token = _ACTIVE_MEMBER_MASK.set((target, mask))
     try:
         yield
+        if target.height > 0 and target.width > 1 and _ACTIVE_MEMBER_MASK.get() is not None:
+            raise RuntimeError("operator exited _member_mask_scope without consuming the universe mask")
     finally:
         _ACTIVE_MEMBER_MASK.reset(token)
-
-
-@njit(parallel=True, cache=True, nogil=True)
-def _clean_inf_and_mask_kernel(values: np.ndarray, mask: np.ndarray) -> None:  # pragma: no cover
-    n_rows, n_cols = values.shape
-    for i in prange(n_rows):
-        for j in range(n_cols):
-            if not mask[i, j] or np.isinf(values[i, j]):
-                values[i, j] = np.nan
 
 
 def _clean_inf_and_mask(values: np.ndarray, mask: np.ndarray) -> None:
     """In-place replace +-inf and non-member cells with NaN without allocating temporary masks."""
     if values.size >= 16_384 and values.flags.c_contiguous and mask.flags.c_contiguous:
-        _clean_inf_and_mask_kernel(values, mask)
+        clean_inf_and_mask_f64(values, mask)
     else:
         values[np.isinf(values)] = np.nan
         values[~mask] = np.nan

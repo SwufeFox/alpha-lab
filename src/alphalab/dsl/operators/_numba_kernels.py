@@ -2991,6 +2991,16 @@ def quantile_transform_2d(
     return result
 
 
+@njit(parallel=True, cache=True, nogil=True)
+def clean_inf_and_mask_f64(values: np.ndarray, mask: np.ndarray) -> None:
+    """In-place replace +-inf and non-member cells with NaN on C-contiguous arrays."""
+    n_rows, n_cols = values.shape
+    for i in prange(n_rows):
+        for j in range(n_cols):
+            if not mask[i, j] or np.isinf(values[i, j]):
+                values[i, j] = np.nan
+
+
 @njit(cache=True, parallel=True, nogil=True)
 def zscore_rows(values: np.ndarray) -> np.ndarray:
     """Row-wise z-score using two-pass centered variance (ddof=0)."""

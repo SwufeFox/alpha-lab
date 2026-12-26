@@ -105,7 +105,11 @@ def _member_ops(member: pl.DataFrame | np.ndarray) -> SimpleNamespace:
 
     def masked(f):
         def g(x, *args, **kwargs):
-            if isinstance(x, pl.DataFrame) and x.shape == expected_shape:
+            if isinstance(x, pl.DataFrame) and x.height == mask.shape[0]:
+                if x.width != expected_shape[1]:
+                    raise ValueError(
+                        f"masked operator input width {x.width} does not match universe mask width {expected_shape[1]}"
+                    )
                 with _member_mask_scope(x, mask):
                     return f(x, *args, **kwargs)
             return f(x, *args, **kwargs)
@@ -713,8 +717,14 @@ def _signal(
     """Evaluate the expression and mask positions to the universe before portfolio processing."""
     rows, delay = len(store.sessions(lo, hi)), settings.delay
     cols = store.columns(lo, hi)
-    member = store.universe(universe, lo, hi, rule=conv.universe_rule)
     member_mask = store.universe_mask(universe, lo, hi, rule=conv.universe_rule)
+    member_cache: list[pl.DataFrame] = []
+
+    def _member_frame() -> pl.DataFrame:
+        if not member_cache:
+            member_cache.append(store.universe(universe, lo, hi, rule=conv.universe_rule))
+        return member_cache[0]
+
     pasteurize = settings.pasteurization == "ON" and conv.pasteurize_inputs
     mask_inputs = pasteurize and conv.pasteurize_scope == "inputs"
     ops = _member_ops(member_mask) if pasteurize and conv.pasteurize_scope == "operators" else operators
@@ -736,7 +746,7 @@ def _signal(
         def load() -> pl.DataFrame:
             raw = (store.load_vector(src, lo, hi) if name in vectors
                    else store.load(src, lo, hi, adjust=conv.price_adjustment))
-            return _mask(raw, member, delay) if masked else _shift(raw, delay)
+            return _mask(raw, _member_frame(), delay) if masked else _shift(raw, delay)
 
         # Prepared inputs are immutable frames, so runs that sample assignments (dashboard previews) share them too.
         if not delay and not masked:
@@ -746,13 +756,14 @@ def _signal(
 
     def observe_assignment(name: str, value: object) -> None:
         frame = value.data if isinstance(value, Alpha) else value
-        if (inspect_output is not None and isinstance(frame, pl.DataFrame)
-                and frame.shape == member.shape and frame.columns == member.columns):
-            inspect_output(name, frame, member)
+        if isinstance(frame, pl.DataFrame):
+            member = _member_frame()
+            if inspect_output is not None and frame.shape == member.shape and frame.columns == member.columns:
+                inspect_output(name, frame, member)
 
     def broadcast(value: Scalar) -> pl.DataFrame:
         scalar = pl.lit(float(value))
-        return member.select("date", *(pl.when(pl.col(c)).then(scalar).alias(c) for c in cols))
+        return _member_frame().select("date", *(pl.when(pl.col(c)).then(scalar).alias(c) for c in cols))
 
     out = _evaluate(
         prepare(expr), {name: field(name) for name in sources}, ops=ops, broadcast_scalar=broadcast,
@@ -761,7 +772,7 @@ def _signal(
     if out.height != rows or out.columns[1:] != cols:
         raise ValueError(f"expression output {out.shape} is not aligned with the store window ({rows} rows)")
     if inspect_output is not None:
-        inspect_output("Expression output", out, member)
+        inspect_output("Expression output", out, _member_frame())
     a = _matrix(out, cols)
     _clean_inf_and_mask(a, member_mask)  # +-inf and non-members -> NaN, whatever pasteurization
     return cols, a

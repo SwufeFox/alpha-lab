@@ -123,7 +123,7 @@ class _FrameCache:
             self.frames.move_to_end(key)
             return found[0]
         frame = make()
-        size = frame.estimated_size()
+        size = frame.nbytes if isinstance(frame, np.ndarray) else frame.estimated_size()
         if self.max_bytes > 0 and size <= self.max_bytes and (self.max_entries is None or self.max_entries > 0):
             while self.frames and (
                 self.bytes + size > self.max_bytes
@@ -301,7 +301,7 @@ class FeatureStore:
         self._arrays = _LRU(_WINDOW_CACHE)  # aligned features and corporate-action multipliers
         self._frames = _FrameCache(frame_cache_bytes)  # ("f", field, start, end, adjust) -> DataFrame
         self._masks = _FrameCache(mask_cache_bytes)  # (universe, start, end) -> Boolean DataFrame
-        self._mask_arrays = _LRU(_DERIVED_CACHE)  # (universe, start, end) -> read-only 2D bool ndarray
+        self._mask_arrays = _FrameCache(mask_cache_bytes, max_entries=_DERIVED_CACHE)  # (universe, start, end) -> bool ndarray
         self._inputs = _FrameCache(input_cache_bytes)  # prepared (shifted/masked) input DataFrames
         self._meta = _LRU(32)  # (start, end) -> (sessions, sec_ids)
         self._derived = _LRU(_DERIVED_CACHE)  # what the simulator computes once per window (``derived``)
@@ -329,6 +329,7 @@ class FeatureStore:
             self._frames.set_max_bytes(frame_bytes)
         if mask_bytes is not None:
             self._masks.set_max_bytes(mask_bytes)
+            self._mask_arrays.set_max_bytes(mask_bytes)
         if input_bytes is not None:
             self._inputs.set_max_bytes(input_bytes)
 

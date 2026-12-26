@@ -1694,3 +1694,24 @@ def test_raw_numeric_non_float64_skips_frame_and_preserves_nans(tmp_path, monkey
 
 
 
+
+
+def test_universe_mask_cache_respects_mask_cache_bytes(tmp_path):
+    days = [date(2024, 1, 2), date(2024, 1, 3)]
+    write_calendar(tmp_path, days)
+    _universe(tmp_path, "top3000", [(d, s) for d in days for s in (1, 2, 3, 4)])
+    _universe(tmp_path, "top1000", [(d, s) for d in days for s in (1, 2)])
+
+    store = FeatureStore(tmp_path, mask_cache_bytes=0)
+    m = store.universe_mask("TOP3000", days[0], days[-1])
+    assert m.shape == (2, 4) and m.dtype == bool
+    assert len(store._mask_arrays) == 0 and store._mask_arrays.bytes == 0
+
+    store.set_cache_budgets(mask_bytes=m.nbytes)
+    _ = store.universe_mask("TOP3000", days[0], days[-1])
+    assert len(store._mask_arrays) == 1 and store._mask_arrays.bytes == m.nbytes
+    _ = store.universe_mask("TOP1000", days[0], days[-1])
+    assert len(store._mask_arrays) == 1 and store._mask_arrays.bytes <= m.nbytes
+
+    store.set_cache_budgets(mask_bytes=0)
+    assert len(store._mask_arrays) == 0 and store._mask_arrays.bytes == 0

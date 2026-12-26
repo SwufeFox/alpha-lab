@@ -1482,3 +1482,56 @@ def test_member_mask_scope_is_thread_safe_and_reentrant_after_errors(make):
             fut.result()
     assert _ACTIVE_MEMBER_MASK.get() is None
 
+
+
+def test_clean_inf_and_mask_large_parallel_kernel_and_guards(make):
+    """Exercise the >= 16,384-cell Numba kernel, lazy member frame, width mismatch, and scope consumption guard."""
+    from alphalab.dsl.operators.cross_sectional import _clean_inf_and_mask, _member_mask_scope, rank
+    from alphalab.sim.engine import _member_ops
+
+    rng = np.random.default_rng(123)
+    n_rows, n_cols = 200, 100  # 20,000 >= 16,384 triggers clean_inf_and_mask_f64
+    vals = np.ascontiguousarray(rng.normal(size=(n_rows, n_cols)), dtype=np.float64)
+    vals[0, 0] = np.inf
+    vals[5, 7] = -np.inf
+    vals[9, 9] = np.nan
+    mask = np.ascontiguousarray(rng.random((n_rows, n_cols)) > 0.3, dtype=bool)
+
+    expected = vals.copy()
+    expected[np.isinf(expected)] = np.nan
+    expected[~mask] = np.nan
+
+    actual = vals.copy()
+    _clean_inf_and_mask(actual, mask)
+    np.testing.assert_array_equal(actual, expected)
+
+    # Also exercise through rank() + _member_mask_scope at >= 16,384 cells
+    df = pl.DataFrame(
+        {"date": list(range(n_rows)), **{f"c{j}": vals[:, j] for j in range(n_cols)}}
+    )
+    expected_df = pl.DataFrame(
+        {"date": list(range(n_rows)), **{f"c{j}": expected[:, j] for j in range(n_cols)}}
+    )
+    with _member_mask_scope(df, mask):
+        got_rank = rank(df)
+    ref_rank = rank(expected_df)
+    assert got_rank.equals(ref_rank)
+
+    # Width mismatch in _member_ops raises ValueError instead of silently skipping masking
+    ops = _member_ops(mask)
+    narrow = df.select("date", "c0")
+    with pytest.raises(ValueError, match="does not match universe mask width"):
+        ops.rank(narrow)
+
+    # Exiting _member_mask_scope without consuming the mask raises RuntimeError
+    with pytest.raises(RuntimeError, match="without consuming the universe mask"):
+        with _member_mask_scope(df, mask):
+            pass
+
+    # Operator-scope pasteurization does not materialize store._masks Polars DataFrame
+    uni = {"top3000": [(d, s) for d in D for s in (1, 3, 4)] + [(D[5], 2)]}
+    store = make({"sig": [[1, 2, 3, 4]] * 6}, universe=uni)
+    conv_op = replace(CONV, pasteurize_scope="operators")
+    _ = simulate("rank(sig)", S(), store, conv_op)
+    assert len(store._mask_arrays) == 1
+    assert len(store._masks) == 0
