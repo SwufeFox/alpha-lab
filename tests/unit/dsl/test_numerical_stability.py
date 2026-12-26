@@ -85,3 +85,39 @@ def test_ts_count_nans_counts_both_null_and_float_nan() -> None:
     out = ops.ts_count_nans(df, 3)
     assert out["F"].to_list() == [0, 1, 2, 2, 2, 1]
     assert out["I"].to_list() == [0, 1, 1, 2, 1, 1]
+
+
+def test_ts_count_nans_mixed_dtypes_preserves_order_and_constant_expr_count() -> None:
+    """Mixed float/non-float frames preserve column order and use constant expression counts."""
+    from hypothesis import given, settings, strategies as st
+
+    @settings(max_examples=20, deadline=None)
+    @given(
+        is_float_flags=st.lists(st.booleans(), min_size=1, max_size=8),
+        window=st.integers(min_value=1, max_value=5),
+    )
+    def _check(is_float_flags: list[bool], window: int) -> None:
+        n_rows = 6
+        dates = [f"2026-01-{i + 1:02d}" for i in range(n_rows)]
+        data: dict[str, list[object]] = {"Date": dates}
+        expected: dict[str, list[int]] = {}
+        for idx, is_flt in enumerate(is_float_flags):
+            col = f"c{idx}"
+            if is_flt:
+                vals: list[object] = [1.0, float("nan"), None, 4.0, float("nan"), 6.0]
+                missing = [0, 1, 1, 0, 1, 0]
+            else:
+                vals = [1, None, 3, None, 5, 6]
+                missing = [0, 1, 0, 1, 0, 0]
+            data[col] = vals
+            expected[col] = [
+                sum(missing[max(0, i - window + 1) : i + 1]) for i in range(n_rows)
+            ]
+
+        df = pl.DataFrame(data)
+        out = ops.ts_count_nans(df, window)
+        assert out.columns == df.columns
+        for col, exp in expected.items():
+            assert out[col].to_list() == exp
+
+    _check()
