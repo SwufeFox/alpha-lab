@@ -603,6 +603,53 @@ def _blocks(n: int, size: int) -> list[tuple[int, int]]:
     return out
 
 
+@njit(parallel=True, cache=True, nogil=True)
+def _weight_stats_kernel(
+    w: np.ndarray, idx: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:  # pragma: no cover
+    m = idx.shape[0]
+    k = w.shape[1]
+    long_count = np.empty(m, dtype=np.int64)
+    short_count = np.empty(m, dtype=np.int64)
+    row_max = np.empty(m, dtype=np.float64)
+    for p in prange(m):
+        r = idx[p]
+        lc = 0
+        sc = 0
+        rmin = 0.0
+        rmax = 0.0
+        for j in range(k):
+            v = w[r, j]
+            lc += 1 if v > 0.0 else 0
+            sc += 1 if v < 0.0 else 0
+            if v > rmax:
+                rmax = v
+            if v < rmin:
+                rmin = v
+        long_count[p] = lc
+        short_count[p] = sc
+        neg_min = -rmin
+        row_max[p] = rmax if rmax >= neg_min else neg_min
+    max_abs = 0.0
+    for p in range(m):
+        v = row_max[p]
+        if v > max_abs:
+            max_abs = v
+    return long_count, short_count, max_abs
+
+
+def _weight_stats(w: np.ndarray, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute per-row long/short counts and overall max(|w|) over kept rows ``idx`` in one parallel pass."""
+    if idx.size == 0 or w.shape[1] == 0:
+        return np.zeros(idx.size, dtype=np.int64), np.zeros(idx.size, dtype=np.int64), 0.0
+    if not w.flags.c_contiguous or w.dtype != np.float64:
+        w = np.ascontiguousarray(w, dtype=np.float64)
+    if not idx.flags.c_contiguous or idx.dtype != np.int64:
+        idx = np.ascontiguousarray(idx, dtype=np.int64)
+    long_count, short_count, max_abs = _weight_stats_kernel(w, idx)
+    return long_count, short_count, float(max_abs)
+
+
 def _book(w: np.ndarray, ret: np.ndarray, fill: np.ndarray | None, lag: int, first: int,
           *, lagged_vwap: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Compute PnL and turnover with one block of target changes at a time.
@@ -794,46 +841,20 @@ def simulate(
     sim = _simulate(settings, store, conv, include_next_session, weights, read_until=read_until)
     days = pl.Series("date", sim.dates)
     idx = np.flatnonzero(sim.keep)
-    if idx.size == 0 or sim.targets.shape[1] == 0:
-        long_count = np.zeros(idx.size, dtype=np.int64)
-        short_count = np.zeros(idx.size, dtype=np.int64)
-        max_abs_weight = 0.0
-        result_weights = (
-            pl.DataFrame(
+    long_count, short_count, max_abs_weight = _weight_stats(sim.targets, idx)
+    if keep_weights:
+        if idx.size == 0 or sim.targets.shape[1] == 0:
+            result_weights = pl.DataFrame(
                 np.empty((idx.size, sim.targets.shape[1]), dtype=np.float64),
                 schema=sim.cols,
                 orient="row",
             ).insert_column(0, days)
-            if keep_weights
-            else pl.DataFrame([days])
-        )
-    elif idx[-1] - idx[0] + 1 == idx.size:
-        kept_view = sim.targets[int(idx[0]) : int(idx[-1]) + 1]
-        long_count = (kept_view > 0).sum(axis=1)
-        short_count = (kept_view < 0).sum(axis=1)
-        max_abs_weight = max(abs(float(kept_view.min())), abs(float(kept_view.max())))
-        result_weights = (
-            pl.DataFrame(kept_view, schema=sim.cols, orient="row").insert_column(0, days)
-            if keep_weights
-            else pl.DataFrame([days])
-        )
-    elif keep_weights:
-        kept = sim.targets[sim.keep]
-        long_count = (kept > 0).sum(axis=1)
-        short_count = (kept < 0).sum(axis=1)
-        max_abs_weight = max(abs(float(kept.min())), abs(float(kept.max())))
-        result_weights = pl.DataFrame(kept, schema=sim.cols, orient="row").insert_column(0, days)
+        elif idx[-1] - idx[0] + 1 == idx.size:
+            kept_view = sim.targets[int(idx[0]) : int(idx[-1]) + 1]
+            result_weights = pl.DataFrame(kept_view, schema=sim.cols, orient="row").insert_column(0, days)
+        else:
+            result_weights = pl.DataFrame(sim.targets[sim.keep], schema=sim.cols, orient="row").insert_column(0, days)
     else:
-        long_count = np.empty(idx.size, dtype=np.int64)
-        short_count = np.empty(idx.size, dtype=np.int64)
-        max_abs_weight = 0.0
-        for pos, row_idx in enumerate(idx):
-            row = sim.targets[int(row_idx)]
-            long_count[pos] = int((row > 0).sum())
-            short_count[pos] = int((row < 0).sum())
-            row_max = max(abs(float(row.min())), abs(float(row.max())))
-            if row_max > max_abs_weight:
-                max_abs_weight = row_max
         result_weights = pl.DataFrame([days])
     return SimResult(
         dates=sim.dates.tolist(),
