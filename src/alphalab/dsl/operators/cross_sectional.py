@@ -19,8 +19,12 @@ from numba import njit
 from alphalab.dsl.operators._numba_kernels import (
     bucket_rows,
     clean_inf_and_mask_f64,
+    cs_winsorize_pct_rows,
+    inv_vol_scale_rows,
     normalize_rows,
     quantile_transform_2d,
+    rank_gauss_rows,
+    robust_zscore_rows,
     scale_asymmetric_rows,
     scale_down_rows,
     scale_symmetric_rows,
@@ -393,3 +397,130 @@ def bucket(x: pl.DataFrame, range_spec: str) -> pl.DataFrame:
     values = finite_values(x, value_cols)
     result = bucket_rows(values, start, end, step)
     return _rebuild_dataframe(result, x, date_col, value_cols)
+
+
+def rank_gauss(x: pl.DataFrame, method: str = "blom") -> pl.DataFrame:
+    """Tie-averaged cross-sectional rank mapped through the standard normal inverse CDF.
+
+    Args:
+        x: Wide DataFrame with date + symbol columns
+        method: Plotting-position formula:
+            - ``"blom"``: ``Phi^{-1}((r - 0.375) / (N + 0.25))`` (unbiased for small N)
+            - ``"vdw"`` or ``"van_der_waerden"``: ``Phi^{-1}(r / (N + 1))``
+
+    Returns:
+        Wide DataFrame with Gaussian normal scores (0.0 for single valid element, NaN for missing)
+    """
+    method_map = {"blom": 0, "vdw": 1, "van_der_waerden": 1}
+    if method not in method_map:
+        raise ValueError(f"Unknown method: {method!r}. Expected 'blom', 'vdw', or 'van_der_waerden'.")
+    method_int = method_map[method]
+
+    date_col = x.columns[0]
+    value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
+
+    values = finite_values(x, value_cols)
+    result = rank_gauss_rows(values, method_int)
+    return _rebuild_dataframe(result, x, date_col, value_cols)
+
+
+def robust_zscore(x: pl.DataFrame, limit: float = 3.0) -> pl.DataFrame:
+    """Cross-sectional MAD robust z-score clipped to ``[-limit, +limit]``.
+
+    Computes ``(x - median) / scale`` with a 3-tier zero-dispersion fallback:
+      1. ``1.4826 * MAD`` when ``MAD > 1e-12``
+      2. ``IQR / 1.3489795`` when ``> 1e-12``
+      3. population ``std`` (ddof=0) when ``> 1e-12``
+      4. ``0.0`` when all valid entries are constant (or N == 1)
+
+    Args:
+        x: Wide DataFrame with date + symbol columns
+        limit: Symmetric clipping bound (default: 3.0; 0 disables clipping)
+
+    Returns:
+        Wide DataFrame with robust z-scored values
+    """
+    limit_f = float(limit)
+    if np.isnan(limit_f) or limit_f < 0.0:
+        raise ValueError(f"limit must be non-negative, got: {limit}")
+
+    date_col = x.columns[0]
+    value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
+
+    values = finite_values(x, value_cols)
+    result = robust_zscore_rows(values, limit_f)
+    return _rebuild_dataframe(result, x, date_col, value_cols)
+
+
+def cs_winsorize_pct(
+    x: pl.DataFrame,
+    low: float = 0.05,
+    high: float = 0.95,
+) -> pl.DataFrame:
+    """Cross-sectional percentile winsorization clipping each row to ``[Q(low), Q(high)]``.
+
+    Immune to small-N Samuelson masking where extreme outliers inflate sample std.
+
+    Args:
+        x: Wide DataFrame with date + symbol columns
+        low: Lower quantile in [0.0, 1.0] (default: 0.05)
+        high: Upper quantile in [low, 1.0] (default: 0.95)
+
+    Returns:
+        Wide DataFrame with percentile-winsorized values
+    """
+    low_f = float(low)
+    high_f = float(high)
+    if not (np.isfinite(low_f) and np.isfinite(high_f)) or low_f < 0.0 or high_f > 1.0 or low_f > high_f:
+        raise ValueError(f"Require 0.0 <= low <= high <= 1.0, got low={low}, high={high}")
+
+    date_col = x.columns[0]
+    value_cols = _get_value_cols(x)
+    if not value_cols:
+        return x.select(date_col)
+
+    values = finite_values(x, value_cols)
+    result = cs_winsorize_pct_rows(values, low_f, high_f)
+    return _rebuild_dataframe(result, x, date_col, value_cols)
+
+
+def inv_vol_scale(
+    x: pl.DataFrame,
+    vol: pl.DataFrame,
+    floor: float = 0.01,
+) -> pl.DataFrame:
+    """Inverse-volatility risk scaling with median vol imputation and cross-sectional centering.
+
+    Divides each finite entry of ``x`` by ``max(vol, floor)`` (filling missing ``vol`` with the
+    cross-sectional median positive volatility among finite ``x`` entries, or ``floor`` if none
+    is available), then subtracts the row mean so each date is centered at 0.
+
+    Args:
+        x: Wide DataFrame with date + symbol columns
+        vol: Wide DataFrame of volatility estimates aligned with ``x``
+        floor: Positive lower floor applied to volatility (default: 0.01)
+
+    Returns:
+        Wide DataFrame with centered inverse-volatility-scaled values
+    """
+    floor_f = float(floor)
+    if not np.isfinite(floor_f) or floor_f <= 0.0:
+        raise ValueError(f"floor must be positive and finite, got: {floor}")
+
+    _validate_alignment(x, vol)
+    if not x.to_series(0).equals(vol.to_series(0)):
+        raise ValueError("inv_vol_scale requires matching dates")
+
+    date_col = x.columns[0]
+    cols = _get_value_cols(x)
+    if not cols:
+        return x.select(date_col)
+
+    values = finite_values(x, cols)
+    vol_values = finite_values(vol, cols)
+    result = inv_vol_scale_rows(values, vol_values, floor_f)
+    return _rebuild_dataframe(result, x, date_col, cols)

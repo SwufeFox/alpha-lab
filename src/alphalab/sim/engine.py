@@ -83,8 +83,10 @@ EXECUTIONS = ("close", "vwap")
 PASTEURIZE_SCOPES = ("inputs", "operators")
 # operators whose first argument is masked to each row's universe members under pasteurize_scope "operators"
 MASKED_OPERATORS = frozenset({
-    "rank", "zscore", "scale", "normalize", "quantile", "winsorize", "bucket",
-    "group_neutralize", "group_zscore", "group_scale", "group_rank", "group_mean", "group_backfill",
+    "rank", "rank_gauss", "zscore", "robust_zscore", "scale", "normalize", "quantile", "winsorize",
+    "cs_winsorize_pct", "inv_vol_scale", "bucket",
+    "group_neutralize", "group_zscore", "group_robust_zscore", "group_scale", "group_rank",
+    "group_rank_gauss", "group_mean", "group_backfill",
 })
 
 

@@ -225,7 +225,7 @@ class FundamentalFeatureBuilder:
             lhs = pl.col(f"{sid}{lhs_suffix}")
             rhs = pl.col(f"{sid}{rhs_suffix}")
             if op == "/":
-                return pl.when(rhs != 0).then(lhs / rhs).otherwise(None)
+                return pl.when(rhs.is_finite() & (rhs != 0)).then(lhs / rhs).otherwise(None)
             if op == "+":
                 return lhs + rhs
             if op == "-":

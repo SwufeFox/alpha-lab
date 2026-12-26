@@ -222,6 +222,45 @@ def ts_zscore(x: pl.DataFrame, d: int) -> pl.DataFrame:
     )
 
 
+def ts_robust_zscore(x: pl.DataFrame, d: int, limit: float = 3.0) -> pl.DataFrame:
+    """Rolling MAD robust z-score with IQR -> std -> 0 fallback and +/-limit clipping.
+
+    Treats non-finite inputs (+-inf, NaN) as missing in the trailing window. Returns NaN
+    when the current value is non-finite or fewer than 2 finite observations exist in the window.
+
+    Args:
+        x: Wide DataFrame with date + symbol columns
+        d: Window size in periods
+        limit: Symmetric clipping bound (default: 3.0; 0 disables clipping)
+
+    Returns:
+        Wide DataFrame with rolling robust z-scored values
+    """
+    limit_f = float(limit)
+    if np.isnan(limit_f) or limit_f < 0.0:
+        raise ValueError(f"limit must be non-negative, got: {limit}")
+    return _rolling_frame(x, kernels.robust_zscore_columns, d, limit_f)
+
+
+def ts_winsorize(x: pl.DataFrame, d: int, std: float = 3.0) -> pl.DataFrame:
+    """Rolling winsorization clipping each value to [rolling_mean - std*rolling_std, rolling_mean + std*rolling_std].
+
+    Uses two-pass centered population std (ddof=0) over finite values in the trailing window.
+
+    Args:
+        x: Wide DataFrame with date + symbol columns
+        d: Window size in periods
+        std: Number of standard deviations for clipping bounds (default: 3.0)
+
+    Returns:
+        Wide DataFrame with rolling winsorized values
+    """
+    std_f = float(std)
+    if np.isnan(std_f) or std_f < 0.0:
+        raise ValueError(f"std must be non-negative, got: {std}")
+    return _rolling_frame(x, kernels.winsorize_columns, d, std_f)
+
+
 def ts_scale(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
     """Scale to [constant, 1+constant] based on rolling min/max (partial windows, min 2)."""
     date_col = x.columns[0]

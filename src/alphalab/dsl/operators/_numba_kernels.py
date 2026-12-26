@@ -974,6 +974,189 @@ RANK, GAUSSIAN_QUANTILE, UNIFORM_QUANTILE = range(3)
 
 
 @njit(cache=True, inline="always")
+def _sorted_percentile(sorted_vals: np.ndarray, n: int, q: float) -> float:
+    """Linear-interpolated quantile q in [0, 1] on ascending sorted_vals[:n] (n >= 1)."""
+    if n <= 1:
+        return sorted_vals[0]
+    pos = q * (n - 1)
+    lo = int(np.floor(pos))
+    if lo < 0:
+        lo = 0
+    elif lo >= n - 1:
+        return sorted_vals[n - 1]
+    hi = lo + 1
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+@njit(cache=True, inline="always")
+def _robust_median_and_scale(
+    sorted_vals: np.ndarray,
+    abs_dev: np.ndarray,
+    n: int,
+) -> tuple[float, float]:
+    """Compute (median, scale) on ascending finite sorted_vals[:n] (n >= 1).
+
+    Exact 3-tier zero-dispersion fallback:
+      1. 1.4826 * MAD if MAD > 1e-12
+      2. IQR / 1.3489795 if > 1e-12
+      3. population std (ddof=0, overflow-safe centered) if > 1e-12
+      4. 0.0 (constant; callers emit 0.0)
+    """
+    mid = n // 2
+    if n % 2 == 1:
+        med = sorted_vals[mid]
+    else:
+        med = 0.5 * (sorted_vals[mid - 1] + sorted_vals[mid])
+
+    if n <= 1:
+        return med, 0.0
+
+    for k in range(n):
+        abs_dev[k] = abs(sorted_vals[k] - med)
+    abs_dev[:n].sort()
+
+    if n % 2 == 1:
+        mad = abs_dev[mid]
+    else:
+        mad = 0.5 * (abs_dev[mid - 1] + abs_dev[mid])
+
+    if mad > 1e-12:
+        return med, 1.4826 * mad
+
+    q25 = _sorted_percentile(sorted_vals, n, 0.25)
+    q75 = _sorted_percentile(sorted_vals, n, 0.75)
+    iqr_scale = (q75 - q25) / 1.3489795
+    if iqr_scale > 1e-12:
+        return med, iqr_scale
+
+    shift_sum = 0.0
+    for k in range(n):
+        shift_sum += sorted_vals[k] - med
+    shift_mean = shift_sum / n
+    max_dev = max(
+        abs((sorted_vals[0] - med) - shift_mean),
+        abs((sorted_vals[n - 1] - med) - shift_mean),
+    )
+    if max_dev > 0.0:
+        sq = 0.0
+        inv_max = 1.0 / max_dev
+        for k in range(n):
+            diff = ((sorted_vals[k] - med) - shift_mean) * inv_max
+            sq += diff * diff
+        std = max_dev * np.sqrt(sq / n)
+        if std > 1e-12:
+            return med, std
+
+    return med, 0.0
+
+
+@njit(cache=True)
+def rolling_robust_zscore(
+    x: np.ndarray,
+    result: np.ndarray,
+    d: int,
+    limit: float,
+) -> None:
+    """Rolling MAD robust z-score with IQR -> std -> 0 fallback and +/-limit clipping."""
+    n = len(x)
+    if n == 0:
+        return
+    apply_limit = limit > 0.0
+    buf = np.empty(d, dtype=np.float64)
+    abs_dev = np.empty(d, dtype=np.float64)
+
+    for t in range(n):
+        cur = x[t]
+        if not np.isfinite(cur):
+            result[t] = np.nan
+            continue
+        lo = t - d + 1
+        if lo < 0:
+            lo = 0
+        cnt = 0
+        for k in range(lo, t + 1):
+            v = x[k]
+            if np.isfinite(v):
+                buf[cnt] = v
+                cnt += 1
+        if cnt < 2:
+            result[t] = np.nan
+            continue
+        buf[:cnt].sort()
+        med, scale = _robust_median_and_scale(buf, abs_dev, cnt)
+        if scale <= 1e-12:
+            result[t] = 0.0
+        else:
+            z = (cur - med) / scale
+            if apply_limit:
+                if z < -limit:
+                    z = -limit
+                elif z > limit:
+                    z = limit
+            result[t] = z
+
+
+@njit(cache=True)
+def rolling_winsorize(
+    x: np.ndarray,
+    result: np.ndarray,
+    d: int,
+    std_mult: float,
+) -> None:
+    """Rolling winsorization clipping current value to [mean - std_mult*sd, mean + std_mult*sd]."""
+    n = len(x)
+    if n == 0:
+        return
+
+    for t in range(n):
+        cur = x[t]
+        if not np.isfinite(cur):
+            result[t] = np.nan
+            continue
+        lo = t - d + 1
+        if lo < 0:
+            lo = 0
+        cnt = 0
+        shift_sum = 0.0
+        for k in range(lo, t + 1):
+            v = x[k]
+            if np.isfinite(v):
+                shift_sum += v - cur
+                cnt += 1
+        if cnt <= 1:
+            result[t] = cur
+            continue
+        shift_mean = shift_sum / cnt
+        max_dev = 0.0
+        for k in range(lo, t + 1):
+            v = x[k]
+            if np.isfinite(v):
+                ad = abs((v - cur) - shift_mean)
+                if ad > max_dev:
+                    max_dev = ad
+        if max_dev == 0.0:
+            sd = 0.0
+        else:
+            sq = 0.0
+            inv_max = 1.0 / max_dev
+            for k in range(lo, t + 1):
+                v = x[k]
+                if np.isfinite(v):
+                    diff = ((v - cur) - shift_mean) * inv_max
+                    sq += diff * diff
+            sd = max_dev * np.sqrt(sq / cnt)
+        lower_delta = shift_mean - std_mult * sd
+        upper_delta = shift_mean + std_mult * sd
+        if 0.0 < lower_delta:
+            result[t] = cur + lower_delta
+        elif 0.0 > upper_delta:
+            result[t] = cur + upper_delta
+        else:
+            result[t] = cur
+
+
+@njit(cache=True, inline="always")
 def _rank_score(less: int, valid: int, constant: float, kind: int) -> float:
     if kind == RANK:
         return constant + (less / (valid - 1) if valid > 1 else 0.5)
@@ -1170,6 +1353,16 @@ def regression_columns(y, x, d, lag, rettype):
     if lag < 0:
         raise ValueError("lag must be non-negative")
     return _rolling_pairs(y, x, rolling_regression_online_with_lag, (d, lag, rettype))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def robust_zscore_columns(values, d, limit):
+    return _rolling_columns(values, rolling_robust_zscore, (d, limit))
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def winsorize_columns(values, d, std_mult):
+    return _rolling_columns(values, rolling_winsorize, (d, std_mult))
 
 
 @njit(cache=True, nogil=True)
@@ -2670,6 +2863,275 @@ def group_rank_rows(values: np.ndarray, groups: np.ndarray) -> np.ndarray:
     return result
 
 
+@njit(cache=True)
+def _group_rank_gauss_row_with_gids(
+    values: np.ndarray,
+    row: int,
+    row_gids: np.ndarray,
+    n_cols: int,
+    n_groups: int,
+    method: int,
+    result: np.ndarray,
+) -> None:
+    """Tie-averaged normal quantile within dense group IDs 0..n_groups-1 for one row."""
+    group_count = np.zeros(n_groups, dtype=np.int32)
+    for j in range(n_cols):
+        gid = row_gids[j]
+        val = values[row, j]
+        if gid >= 0 and np.isfinite(val):
+            group_count[gid] += 1
+
+    group_start = np.zeros(n_groups + 1, dtype=np.int32)
+    for g in range(n_groups):
+        group_start[g + 1] = group_start[g] + group_count[g]
+
+    total_valid = group_start[n_groups]
+    if total_valid == 0:
+        for j in range(n_cols):
+            result[row, j] = np.nan
+        return
+
+    group_vals = np.empty(total_valid, dtype=np.float64)
+    group_cols = np.empty(total_valid, dtype=np.int32)
+    group_pos = np.zeros(n_groups, dtype=np.int32)
+
+    for j in range(n_cols):
+        gid = row_gids[j]
+        val = values[row, j]
+        if gid >= 0 and np.isfinite(val):
+            pos = group_start[gid] + group_pos[gid]
+            group_vals[pos] = val
+            group_cols[pos] = j
+            group_pos[gid] += 1
+
+    for g in range(n_groups):
+        start = group_start[g]
+        end = group_start[g + 1]
+        count = end - start
+
+        if count == 0:
+            continue
+        elif count == 1:
+            result[row, group_cols[start]] = 0.0
+            continue
+
+        group_slice_vals = group_vals[start:end]
+        group_slice_cols = group_cols[start:end]
+        n_f = float(count)
+
+        if count <= 32:
+            for k in range(1, count):
+                key_val = group_slice_vals[k]
+                key_col = group_slice_cols[k]
+                m = k - 1
+                while m >= 0 and group_slice_vals[m] > key_val:
+                    group_slice_vals[m + 1] = group_slice_vals[m]
+                    group_slice_cols[m + 1] = group_slice_cols[m]
+                    m -= 1
+                group_slice_vals[m + 1] = key_val
+                group_slice_cols[m + 1] = key_col
+
+            s = 0
+            while s < count:
+                e = s + 1
+                val = group_slice_vals[s]
+                while e < count and group_slice_vals[e] == val:
+                    e += 1
+                avg_r = 0.5 * (s + e + 1)
+                p = (avg_r - 0.375) / (n_f + 0.25) if method == 0 else avg_r / (n_f + 1.0)
+                score = norm_inv_cdf(p)
+                for m in range(s, e):
+                    result[row, group_slice_cols[m]] = score
+                s = e
+        else:
+            order = np.argsort(group_slice_vals, kind="mergesort")
+            s = 0
+            while s < count:
+                e = s + 1
+                val = group_slice_vals[order[s]]
+                while e < count and group_slice_vals[order[e]] == val:
+                    e += 1
+                avg_r = 0.5 * (s + e + 1)
+                p = (avg_r - 0.375) / (n_f + 0.25) if method == 0 else avg_r / (n_f + 1.0)
+                score = norm_inv_cdf(p)
+                for m in range(s, e):
+                    result[row, group_slice_cols[order[m]]] = score
+                s = e
+
+    for j in range(n_cols):
+        gid = row_gids[j]
+        if gid < 0 or not np.isfinite(values[row, j]):
+            result[row, j] = np.nan
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def group_rank_gauss_rows(
+    values: np.ndarray,
+    groups: np.ndarray,
+    method: int,
+) -> np.ndarray:
+    """Within-group tie-averaged normal quantile (0=Blom, 1=Van der Waerden)."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_rows == 0 or n_cols == 0:
+        return result
+
+    for i in prange(n_rows):
+        max_gid = -1
+        for j in range(n_cols):
+            if groups[i, j] > max_gid:
+                max_gid = groups[i, j]
+
+        if max_gid < 0:
+            for j in range(n_cols):
+                result[i, j] = np.nan
+            continue
+
+        if max_gid < n_cols:
+            _group_rank_gauss_row_with_gids(values, i, groups[i], n_cols, max_gid + 1, method, result)
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            local_k = _compact_row_groups(
+                groups, i, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+            )
+            if local_k == 0:
+                for j in range(n_cols):
+                    result[i, j] = np.nan
+            else:
+                _group_rank_gauss_row_with_gids(values, i, local_gids, n_cols, local_k, method, result)
+
+    return result
+
+
+@njit(cache=True)
+def _group_robust_zscore_row_with_gids(
+    values: np.ndarray,
+    row: int,
+    row_gids: np.ndarray,
+    n_cols: int,
+    n_groups: int,
+    limit: float,
+    result: np.ndarray,
+) -> None:
+    """Within-group MAD robust z-score with IQR -> std -> 0 fallback for one row."""
+    apply_limit = limit > 0.0
+    group_count = np.zeros(n_groups, dtype=np.int32)
+    for j in range(n_cols):
+        gid = row_gids[j]
+        val = values[row, j]
+        if gid >= 0 and np.isfinite(val):
+            group_count[gid] += 1
+
+    group_start = np.zeros(n_groups + 1, dtype=np.int32)
+    for g in range(n_groups):
+        group_start[g + 1] = group_start[g] + group_count[g]
+
+    total_valid = group_start[n_groups]
+    if total_valid == 0:
+        for j in range(n_cols):
+            result[row, j] = np.nan
+        return
+
+    group_vals = np.empty(total_valid, dtype=np.float64)
+    group_cols = np.empty(total_valid, dtype=np.int32)
+    group_pos = np.zeros(n_groups, dtype=np.int32)
+
+    for j in range(n_cols):
+        gid = row_gids[j]
+        val = values[row, j]
+        if gid >= 0 and np.isfinite(val):
+            pos = group_start[gid] + group_pos[gid]
+            group_vals[pos] = val
+            group_cols[pos] = j
+            group_pos[gid] += 1
+
+    sorted_buf = np.empty(total_valid, dtype=np.float64)
+    abs_dev = np.empty(total_valid, dtype=np.float64)
+
+    for g in range(n_groups):
+        start = group_start[g]
+        end = group_start[g + 1]
+        count = end - start
+
+        if count == 0:
+            continue
+        elif count == 1:
+            result[row, group_cols[start]] = 0.0
+            continue
+
+        for k in range(count):
+            sorted_buf[k] = group_vals[start + k]
+        sorted_buf[:count].sort()
+        med, scale = _robust_median_and_scale(sorted_buf, abs_dev, count)
+
+        if scale <= 1e-12:
+            for k in range(count):
+                result[row, group_cols[start + k]] = 0.0
+        else:
+            for k in range(count):
+                z = (group_vals[start + k] - med) / scale
+                if apply_limit:
+                    if z < -limit:
+                        z = -limit
+                    elif z > limit:
+                        z = limit
+                result[row, group_cols[start + k]] = z
+
+    for j in range(n_cols):
+        gid = row_gids[j]
+        if gid < 0 or not np.isfinite(values[row, j]):
+            result[row, j] = np.nan
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def group_robust_zscore_rows(
+    values: np.ndarray,
+    groups: np.ndarray,
+    limit: float,
+) -> np.ndarray:
+    """Within-group MAD robust z-score with IQR -> std -> 0 fallback, row by row."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_rows == 0 or n_cols == 0:
+        return result
+
+    for i in prange(n_rows):
+        max_gid = -1
+        for j in range(n_cols):
+            if groups[i, j] > max_gid:
+                max_gid = groups[i, j]
+
+        if max_gid < 0:
+            for j in range(n_cols):
+                result[i, j] = np.nan
+            continue
+
+        if max_gid < n_cols:
+            _group_robust_zscore_row_with_gids(values, i, groups[i], n_cols, max_gid + 1, limit, result)
+        else:
+            ht_size = _next_pow2(2 * n_cols)
+            ht_mask = ht_size - 1
+            ht_keys = np.full(ht_size, -1, dtype=np.int32)
+            ht_vals = np.empty(ht_size, dtype=np.int32)
+            ht_used = np.empty(n_cols, dtype=np.int32)
+            local_gids = np.empty(n_cols, dtype=np.int32)
+            local_k = _compact_row_groups(
+                groups, i, n_cols, local_gids, ht_keys, ht_vals, ht_used, ht_mask
+            )
+            if local_k == 0:
+                for j in range(n_cols):
+                    result[i, j] = np.nan
+            else:
+                _group_robust_zscore_row_with_gids(values, i, local_gids, n_cols, local_k, limit, result)
+
+    return result
+
+
 @njit(cache=True, parallel=True)
 def group_mean_rows(
     values: np.ndarray,
@@ -2959,35 +3421,43 @@ def quantile_transform_2d(
         row = values[i]
         out = result[i]
 
-        # Count valid values and get indices
+        # Count finite values and mark non-finite as NaN
         valid_count = 0
         for j in range(n_cols):
-            if not np.isnan(row[j]):
+            if np.isfinite(row[j]):
                 valid_count += 1
             else:
                 out[j] = np.nan
 
         if valid_count <= 1:
             for j in range(n_cols):
-                if not np.isnan(row[j]):
+                if np.isfinite(row[j]):
                     out[j] = 0.0
             continue
 
-        # Extract valid values and their indices
+        # Extract finite values and their indices
         valid_vals = np.empty(valid_count, dtype=np.float64)
         valid_idx = np.empty(valid_count, dtype=np.int64)
         k = 0
         for j in range(n_cols):
-            if not np.isnan(row[j]):
+            if np.isfinite(row[j]):
                 valid_vals[k] = row[j]
                 valid_idx[k] = j
                 k += 1
 
-        # Rank using argsort
-        order = np.argsort(valid_vals)
+        # Tie-averaged ranks (permutation-invariant across equal values)
+        order = np.argsort(valid_vals, kind="mergesort")
         ranks = np.empty(valid_count, dtype=np.float64)
-        for k in range(valid_count):
-            ranks[order[k]] = k
+        start = 0
+        while start < valid_count:
+            end = start + 1
+            val = valid_vals[order[start]]
+            while end < valid_count and valid_vals[order[end]] == val:
+                end += 1
+            avg_rank = 0.5 * (start + end - 1)
+            for m in range(start, end):
+                ranks[order[m]] = avg_rank
+            start = end
 
         # Normalize to [0, 1] and shift to [1/N, 1-1/N]
         n = float(valid_count)
@@ -3353,6 +3823,235 @@ def bucket_rows(
                 if b > upper:
                     b = upper
                 out[j] = b
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def rank_gauss_rows(values: np.ndarray, method: int) -> np.ndarray:
+    """Row-wise tie-averaged rank mapped through standard normal inverse CDF.
+
+    Args:
+        values: 2D array (rows x cols)
+        method: 0=Blom (r - 0.375) / (N + 0.25), 1=Van der Waerden r / (N + 1)
+    """
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        valid_count = 0
+        for j in range(n_cols):
+            if np.isfinite(row[j]):
+                valid_count += 1
+            else:
+                out[j] = np.nan
+
+        if valid_count <= 1:
+            for j in range(n_cols):
+                if np.isfinite(row[j]):
+                    out[j] = 0.0
+            continue
+
+        valid_vals = np.empty(valid_count, dtype=np.float64)
+        valid_idx = np.empty(valid_count, dtype=np.int64)
+        k = 0
+        for j in range(n_cols):
+            if np.isfinite(row[j]):
+                valid_vals[k] = row[j]
+                valid_idx[k] = j
+                k += 1
+
+        order = np.argsort(valid_vals, kind="mergesort")
+        n_f = float(valid_count)
+        start = 0
+        while start < valid_count:
+            end = start + 1
+            val = valid_vals[order[start]]
+            while end < valid_count and valid_vals[order[end]] == val:
+                end += 1
+            avg_r = 0.5 * (start + end + 1)
+            p = (avg_r - 0.375) / (n_f + 0.25) if method == 0 else avg_r / (n_f + 1.0)
+            score = norm_inv_cdf(p)
+            for m in range(start, end):
+                out[valid_idx[order[m]]] = score
+            start = end
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def robust_zscore_rows(values: np.ndarray, limit: float) -> np.ndarray:
+    """Row-wise MAD robust z-score with IQR -> std -> 0 fallback and +/-limit clipping."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+    apply_limit = limit > 0.0
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        valid_count = 0
+        for j in range(n_cols):
+            if np.isfinite(row[j]):
+                valid_count += 1
+            else:
+                out[j] = np.nan
+
+        if valid_count == 0:
+            continue
+        if valid_count == 1:
+            for j in range(n_cols):
+                if np.isfinite(row[j]):
+                    out[j] = 0.0
+            continue
+
+        sorted_vals = np.empty(valid_count, dtype=np.float64)
+        abs_dev = np.empty(valid_count, dtype=np.float64)
+        k = 0
+        for j in range(n_cols):
+            if np.isfinite(row[j]):
+                sorted_vals[k] = row[j]
+                k += 1
+
+        sorted_vals.sort()
+        med, scale = _robust_median_and_scale(sorted_vals, abs_dev, valid_count)
+
+        if scale <= 1e-12:
+            for j in range(n_cols):
+                if np.isfinite(row[j]):
+                    out[j] = 0.0
+        else:
+            for j in range(n_cols):
+                if np.isfinite(row[j]):
+                    z = (row[j] - med) / scale
+                    if apply_limit:
+                        if z < -limit:
+                            z = -limit
+                        elif z > limit:
+                            z = limit
+                    out[j] = z
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def cs_winsorize_pct_rows(values: np.ndarray, low: float, high: float) -> np.ndarray:
+    """Row-wise percentile winsorization clipping finite entries to [Q(low), Q(high)]."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row = values[i]
+        out = result[i]
+
+        valid_count = 0
+        for j in range(n_cols):
+            if np.isfinite(row[j]):
+                valid_count += 1
+            else:
+                out[j] = np.nan
+
+        if valid_count == 0:
+            continue
+        if valid_count == 1:
+            for j in range(n_cols):
+                if np.isfinite(row[j]):
+                    out[j] = row[j]
+            continue
+
+        sorted_vals = np.empty(valid_count, dtype=np.float64)
+        k = 0
+        for j in range(n_cols):
+            if np.isfinite(row[j]):
+                sorted_vals[k] = row[j]
+                k += 1
+
+        sorted_vals.sort()
+        lo_bound = _sorted_percentile(sorted_vals, valid_count, low)
+        hi_bound = _sorted_percentile(sorted_vals, valid_count, high)
+
+        for j in range(n_cols):
+            val = row[j]
+            if np.isfinite(val):
+                if val < lo_bound:
+                    val = lo_bound
+                elif val > hi_bound:
+                    val = hi_bound
+                out[j] = val
+
+    return result
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def inv_vol_scale_rows(
+    values: np.ndarray,
+    vol: np.ndarray,
+    floor: float,
+) -> np.ndarray:
+    """Divide finite x by max(vol, floor) (median-imputing missing vol) and center row."""
+    n_rows, n_cols = values.shape
+    result = np.empty((n_rows, n_cols), dtype=np.float64)
+
+    for i in prange(n_rows):
+        row_x = values[i]
+        row_v = vol[i]
+        out = result[i]
+
+        valid_count = 0
+        vol_count = 0
+        for j in range(n_cols):
+            if np.isfinite(row_x[j]):
+                valid_count += 1
+                if np.isfinite(row_v[j]) and row_v[j] > 0.0:
+                    vol_count += 1
+            else:
+                out[j] = np.nan
+
+        if valid_count == 0:
+            continue
+        if valid_count == 1:
+            for j in range(n_cols):
+                if np.isfinite(row_x[j]):
+                    out[j] = 0.0
+            continue
+
+        if vol_count > 0:
+            v_buf = np.empty(vol_count, dtype=np.float64)
+            k = 0
+            for j in range(n_cols):
+                if np.isfinite(row_x[j]) and np.isfinite(row_v[j]) and row_v[j] > 0.0:
+                    v_buf[k] = row_v[j]
+                    k += 1
+            v_buf.sort()
+            mid = vol_count // 2
+            if vol_count % 2 == 1:
+                v_med = v_buf[mid]
+            else:
+                v_med = 0.5 * (v_buf[mid - 1] + v_buf[mid])
+            if v_med < floor:
+                v_med = floor
+        else:
+            v_med = floor
+
+        total = 0.0
+        for j in range(n_cols):
+            if np.isfinite(row_x[j]):
+                v = row_v[j]
+                if np.isfinite(v):
+                    v_eff = v if v > floor else floor
+                else:
+                    v_eff = v_med
+                s = row_x[j] / v_eff
+                out[j] = s
+                total += s
+
+        mean = total / valid_count
+        for j in range(n_cols):
+            if np.isfinite(row_x[j]):
+                out[j] -= mean
 
     return result
 

@@ -28,9 +28,13 @@ from alphalab.dsl.operators.arithmetic import (
 )
 from alphalab.dsl.operators.cross_sectional import (
     bucket as _bucket,
+    cs_winsorize_pct as _cs_winsorize_pct,
+    inv_vol_scale as _inv_vol_scale,
     normalize as _normalize,
     quantile as _quantile,
     rank as _rank,
+    rank_gauss as _rank_gauss,
+    robust_zscore as _robust_zscore,
     scale as _scale,
     scale_down as _scale_down,
     vector_neut as _vector_neut,
@@ -45,6 +49,8 @@ from alphalab.dsl.operators.group import (
     group_min as _group_min,
     group_neutralize as _group_neutralize,
     group_rank as _group_rank,
+    group_rank_gauss as _group_rank_gauss,
+    group_robust_zscore as _group_robust_zscore,
     group_scale as _group_scale,
     group_zscore as _group_zscore,
 )
@@ -83,10 +89,12 @@ from alphalab.dsl.operators.time_series import (
     ts_quantile as _ts_quantile,
     ts_rank as _ts_rank,
     ts_regression as _ts_regression,
+    ts_robust_zscore as _ts_robust_zscore,
     ts_scale as _ts_scale,
     ts_std as _ts_std,
     ts_step as _ts_step,
     ts_sum as _ts_sum,
+    ts_winsorize as _ts_winsorize,
     ts_zscore as _ts_zscore,
 )
 from alphalab.dsl.operators.transformational import trade_when as _trade_when
@@ -121,9 +129,13 @@ to_nan = profiled(_to_nan)
 
 # Cross-sectional
 bucket = profiled(_bucket)
+cs_winsorize_pct = profiled(_cs_winsorize_pct)
+inv_vol_scale = profiled(_inv_vol_scale)
 normalize = profiled(_normalize)
 quantile = profiled(_quantile)
 rank = profiled(_rank)
+rank_gauss = profiled(_rank_gauss)
+robust_zscore = profiled(_robust_zscore)
 scale = profiled(_scale)
 scale_down = profiled(_scale_down)
 vector_neut = profiled(_vector_neut)
@@ -138,6 +150,8 @@ group_mean = profiled(_group_mean)
 group_min = profiled(_group_min)
 group_neutralize = profiled(_group_neutralize)
 group_rank = profiled(_group_rank)
+group_rank_gauss = profiled(_group_rank_gauss)
+group_robust_zscore = profiled(_group_robust_zscore)
 group_scale = profiled(_group_scale)
 group_zscore = profiled(_group_zscore)
 
@@ -176,10 +190,12 @@ ts_product = profiled(_ts_product)
 ts_quantile = profiled(_ts_quantile)
 ts_rank = profiled(_ts_rank)
 ts_regression = profiled(_ts_regression)
+ts_robust_zscore = profiled(_ts_robust_zscore)
 ts_scale = profiled(_ts_scale)
 ts_std = profiled(_ts_std)
 ts_step = profiled(_ts_step)
 ts_sum = profiled(_ts_sum)
+ts_winsorize = profiled(_ts_winsorize)
 ts_zscore = profiled(_ts_zscore)
 
 # Transformational
@@ -207,6 +223,8 @@ __all__ = [
     "ts_product",
     "ts_count_nans",
     "ts_zscore",
+    "ts_robust_zscore",
+    "ts_winsorize",
     "ts_scale",
     "ts_av_diff",
     "ts_step",
@@ -230,16 +248,22 @@ __all__ = [
     # Cross-sectional operators
     "bucket",
     "rank",
+    "rank_gauss",
     "zscore",
+    "robust_zscore",
     "normalize",
     "scale",
     "scale_down",
     "vector_neut",
     "quantile",
     "winsorize",
+    "cs_winsorize_pct",
+    "inv_vol_scale",
     # Group operators
     "group_rank",
+    "group_rank_gauss",
     "group_zscore",
+    "group_robust_zscore",
     "group_scale",
     "group_neutralize",
     "group_mean",

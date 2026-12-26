@@ -263,9 +263,26 @@ class TestCrossSectionalSmoke:
         result = ops.quantile(smoke_df, driver="gaussian", sigma=1.0)
         assert_valid_output(result, smoke_df, "quantile")
 
+    def test_rank_gauss(self, smoke_df: pl.DataFrame) -> None:
+        result = ops.rank_gauss(smoke_df)
+        assert_valid_output(result, smoke_df, "rank_gauss")
+
+    def test_robust_zscore(self, smoke_df: pl.DataFrame) -> None:
+        result = ops.robust_zscore(smoke_df)
+        assert_valid_output(result, smoke_df, "robust_zscore")
+
     def test_winsorize(self, smoke_df: pl.DataFrame) -> None:
         result = ops.winsorize(smoke_df, std=4.0)
         assert_valid_output(result, smoke_df, "winsorize")
+
+    def test_cs_winsorize_pct(self, smoke_df: pl.DataFrame) -> None:
+        result = ops.cs_winsorize_pct(smoke_df)
+        assert_valid_output(result, smoke_df, "cs_winsorize_pct")
+
+    def test_inv_vol_scale(self, smoke_df: pl.DataFrame) -> None:
+        vol_df = ops.ts_std(smoke_df, 5)
+        result = ops.inv_vol_scale(smoke_df, vol_df)
+        assert_valid_output(result, smoke_df, "inv_vol_scale")
 
 
 # =============================================================================
@@ -280,9 +297,17 @@ class TestGroupSmoke:
         result = ops.group_rank(smoke_df, smoke_group_mask)
         assert_valid_output(result, smoke_df, "group_rank")
 
+    def test_group_rank_gauss(self, smoke_df: pl.DataFrame, smoke_group_mask: pl.DataFrame) -> None:
+        result = ops.group_rank_gauss(smoke_df, smoke_group_mask)
+        assert_valid_output(result, smoke_df, "group_rank_gauss")
+
     def test_group_zscore(self, smoke_df: pl.DataFrame, smoke_group_mask: pl.DataFrame) -> None:
         result = ops.group_zscore(smoke_df, smoke_group_mask)
         assert_valid_output(result, smoke_df, "group_zscore")
+
+    def test_group_robust_zscore(self, smoke_df: pl.DataFrame, smoke_group_mask: pl.DataFrame) -> None:
+        result = ops.group_robust_zscore(smoke_df, smoke_group_mask)
+        assert_valid_output(result, smoke_df, "group_robust_zscore")
 
     def test_group_scale(self, smoke_df: pl.DataFrame, smoke_group_mask: pl.DataFrame) -> None:
         result = ops.group_scale(smoke_df, smoke_group_mask)
@@ -423,6 +448,14 @@ class TestTimeSeriesRollingSmoke:
     def test_ts_zscore(self, smoke_df: pl.DataFrame) -> None:
         result = ops.ts_zscore(smoke_df, 10)
         assert_valid_output(result, smoke_df, "ts_zscore")
+
+    def test_ts_robust_zscore(self, smoke_df: pl.DataFrame) -> None:
+        result = ops.ts_robust_zscore(smoke_df, 10)
+        assert_valid_output(result, smoke_df, "ts_robust_zscore")
+
+    def test_ts_winsorize(self, smoke_df: pl.DataFrame) -> None:
+        result = ops.ts_winsorize(smoke_df, 10)
+        assert_valid_output(result, smoke_df, "ts_winsorize")
 
     def test_ts_scale(self, smoke_df: pl.DataFrame) -> None:
         result = ops.ts_scale(smoke_df, 10)
@@ -581,16 +614,18 @@ class TestOperatorCoverage:
             "abs", "add", "subtract", "multiply", "divide", "inverse", "log",
             "max", "min", "power", "signed_power", "sqrt", "sign", "reverse", "densify", "to_nan",
             # Cross-sectional
-            "bucket", "rank", "zscore", "normalize", "scale", "quantile", "winsorize", "scale_down", "vector_neut",
+            "bucket", "rank", "rank_gauss", "zscore", "robust_zscore", "normalize", "scale", "quantile", "winsorize",
+            "cs_winsorize_pct", "inv_vol_scale", "scale_down", "vector_neut",
             # Group
-            "group_rank", "group_zscore", "group_scale", "group_neutralize",
+            "group_rank", "group_rank_gauss", "group_zscore", "group_robust_zscore", "group_scale", "group_neutralize",
             "group_mean", "group_backfill", "group_cartesian_product", "group_max", "group_min",
             # Logical (11)
             "and_", "or_", "not_", "if_else", "is_nan", "lt", "le", "gt", "ge", "eq", "ne",
             # Time-series basic (7)
             "ts_mean", "ts_sum", "ts_std", "ts_min", "ts_max", "ts_delta", "ts_delay",
-            # Time-series rolling (6)
-            "ts_product", "ts_count_nans", "ts_zscore", "ts_scale", "ts_av_diff", "ts_step",
+            # Time-series rolling (8)
+            "ts_product", "ts_count_nans", "ts_zscore", "ts_robust_zscore", "ts_winsorize",
+            "ts_scale", "ts_av_diff", "ts_step",
             # Time-series arg (2)
             "ts_arg_max", "ts_arg_min",
             # Time-series lookback (4)

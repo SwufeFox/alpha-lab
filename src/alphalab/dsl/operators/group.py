@@ -25,7 +25,9 @@ from alphalab.dsl.operators._numba_kernels import (
     group_extreme_rows,
     group_mean_rows,
     group_neutralize_rows,
+    group_rank_gauss_rows,
     group_rank_rows,
+    group_robust_zscore_rows,
     group_scale_rows,
     group_zscore_rows,
     transpose_c_to_f_float64,
@@ -224,6 +226,56 @@ def group_rank(x: pl.DataFrame, group: pl.DataFrame) -> pl.DataFrame:
     """
     values, groups, date_col, value_cols = _align_and_extract(x, group)
     result = group_rank_rows(values, groups)
+    return _rebuild_dataframe(result, x, date_col, value_cols)
+
+
+def group_rank_gauss(
+    x: pl.DataFrame,
+    group: pl.DataFrame,
+    method: str = "blom",
+) -> pl.DataFrame:
+    """Within-group tie-averaged normal quantile (Blom by default).
+
+    Single-member groups return 0.0; missing values or missing group labels return NaN.
+
+    Args:
+        x: Wide DataFrame with date + symbol columns
+        group: Wide DataFrame with group assignments (same shape as x)
+        method: ``"blom"`` (default) or ``"vdw"`` / ``"van_der_waerden"``
+
+    Returns:
+        Wide DataFrame with within-group Gaussian normal scores
+    """
+    method_map = {"blom": 0, "vdw": 1, "van_der_waerden": 1}
+    if method not in method_map:
+        raise ValueError(f"Unknown method: {method!r}. Expected 'blom', 'vdw', or 'van_der_waerden'.")
+    values, groups, date_col, value_cols = _align_and_extract(x, group)
+    result = group_rank_gauss_rows(values, groups, method_map[method])
+    return _rebuild_dataframe(result, x, date_col, value_cols)
+
+
+def group_robust_zscore(
+    x: pl.DataFrame,
+    group: pl.DataFrame,
+    limit: float = 3.0,
+) -> pl.DataFrame:
+    """Within-group MAD robust z-score with IQR -> std -> 0 fallback and +/-limit clipping.
+
+    Single-member or constant groups return 0.0; missing values or missing group labels return NaN.
+
+    Args:
+        x: Wide DataFrame with date + symbol columns
+        group: Wide DataFrame with group assignments (same shape as x)
+        limit: Symmetric clipping bound (default: 3.0; 0 disables clipping)
+
+    Returns:
+        Wide DataFrame with within-group robust z-scored values
+    """
+    limit_f = float(limit)
+    if np.isnan(limit_f) or limit_f < 0.0:
+        raise ValueError(f"limit must be non-negative, got: {limit}")
+    values, groups, date_col, value_cols = _align_and_extract(x, group)
+    result = group_robust_zscore_rows(values, groups, limit_f)
     return _rebuild_dataframe(result, x, date_col, value_cols)
 
 

@@ -168,3 +168,124 @@ other_income_nt: # other comprehensive income net of tax
 rental_expense: # rental/lease expense
 - us-gaap:OperatingLeaseExpense
 - us-gaap:LeaseAndRentalExpense
+# ── Expanded institutional XBRL concepts ──
+rd_expense: # research and development expense
+- us-gaap:ResearchAndDevelopmentExpense
+- us-gaap:ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost
+- us-gaap:ResearchAndDevelopmentExpenseSoftwareExcludingAcquiredInProcessCost
+- ifrs-full:ResearchAndDevelopmentExpense
+stock_based_comp: # stock-based compensation expense
+- us-gaap:ShareBasedCompensation
+- us-gaap:AllocatedShareBasedCompensationExpense
+- us-gaap:StockOptionPlanExpense
+- ifrs-full:ExpenseFromSharebasedPaymentTransactionsInWhichGoodsOrServicesReceivedDidNotQualifyForRecognitionAsAssets
+share_buybacks: # cash paid for share repurchases
+- us-gaap:PaymentsForRepurchaseOfCommonStock
+- us-gaap:PaymentsForRepurchaseOfEquity
+- us-gaap:StockRepurchasedAndRetiredDuringPeriodValue
+- us-gaap:TreasuryStockValueAcquiredCostMethod
+- ifrs-full:PaymentsToAcquireOrRedeemEntitysShares
+debt_issuance: # proceeds from debt issuance
+- us-gaap:ProceedsFromIssuanceOfLongTermDebt
+- us-gaap:ProceedsFromDebtMaturingInMoreThanThreeMonths
+- us-gaap:ProceedsFromIssuanceOfDebt
+- us-gaap:ProceedsFromDebtNetOfIssuanceCosts
+- us-gaap:ProceedsFromLongTermLinesOfCredit
+- ifrs-full:ProceedsFromBorrowingsClassifiedAsFinancingActivities
+debt_repayment: # repayments of debt
+- us-gaap:RepaymentsOfLongTermDebt
+- us-gaap:RepaymentsOfDebtMaturingInMoreThanThreeMonths
+- us-gaap:RepaymentsOfDebt
+- us-gaap:RepaymentsOfLongTermLinesOfCredit
+- us-gaap:RepaymentsOfShortTermDebt
+- ifrs-full:RepaymentsOfBorrowingsClassifiedAsFinancingActivities
+intangibles: # intangible assets excluding goodwill
+- us-gaap:IntangibleAssetsNetExcludingGoodwill
+- us-gaap:FiniteLivedIntangibleAssetsNet
+- ifrs-full:IntangibleAssetsOtherThanGoodwill
+accounts_payable: # accounts payable current
+- us-gaap:AccountsPayableCurrent
+- us-gaap:AccountsPayableAndAccruedLiabilitiesCurrent
+- ifrs-full:TradeAndOtherCurrentPayables
+interest_expense: # interest expense
+- us-gaap:InterestExpense
+- us-gaap:InterestExpenseNonoperating
+- us-gaap:InterestExpenseDebt
+- us-gaap:FinanceLeaseInterestExpense
+- us-gaap:InterestAndDebtExpense
+- ifrs-full:FinanceCosts
+lease_liab_curr: # current lease liabilities
+- us-gaap:OperatingLeaseLiabilityCurrent
+- us-gaap:FinanceLeaseLiabilityCurrent
+lease_liab_lt: # noncurrent lease liabilities
+- us-gaap:OperatingLeaseLiabilityNoncurrent
+- us-gaap:FinanceLeaseLiabilityNoncurrent
+- us-gaap:OperatingLeaseLiability
+deferred_tax_liab: # deferred tax liabilities
+- us-gaap:DeferredIncomeTaxLiabilitiesNet
+- us-gaap:DeferredTaxLiabilitiesNoncurrent
+- us-gaap:DeferredTaxLiabilities
+- ifrs-full:DeferredTaxLiabilities
+deferred_tax_asset: # deferred tax assets
+- us-gaap:DeferredIncomeTaxAssetsNet
+- us-gaap:DeferredTaxAssetsNet
+- us-gaap:DeferredTaxAssetsLiabilitiesNetNoncurrent
+- ifrs-full:DeferredTaxAssets
+eps_diluted: # diluted earnings per share (USD/shares)
+- us-gaap:EarningsPerShareDiluted
+- ifrs-full:DilutedEarningsLossPerShare
+shares_diluted: # weighted average diluted shares outstanding (non-additive average)
+- us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding
+- ifrs-full:AdjustedWeightedAverageShares
+preferred_stock: # preferred stock carrying value
+- us-gaap:PreferredStockValue
+- us-gaap:PreferredStockValueOutstanding
+- us-gaap:RedeemablePreferredStockCarryingAmount
+- us-gaap:TemporaryEquityCarryingAmountAttributableToParent
+minority_interest: # noncontrolling / minority interest
+- us-gaap:MinorityInterest
+- us-gaap:RedeemableNoncontrollingInterestEquityCarryingAmount
+- us-gaap:NoncontrollingInterestInVariableInterestEntity
+- ifrs-full:NoncontrollingInterests
+other_curr_assets: # other current assets
+- us-gaap:OtherAssetsCurrent
+- us-gaap:PrepaidExpenseAndOtherAssetsCurrent
+- ifrs-full:OtherCurrentNonfinancialAssets
+other_curr_liab: # other current liabilities
+- us-gaap:OtherLiabilitiesCurrent
+- us-gaap:OtherAccruedLiabilitiesCurrent
+- ifrs-full:OtherCurrentNonfinancialLiabilities
+short_term_investments: # short-term marketable investments
+- us-gaap:MarketableSecuritiesCurrent
+- us-gaap:ShortTermInvestments
+- us-gaap:AvailableForSaleSecuritiesDebtSecuritiesCurrent
+- us-gaap:AvailableForSaleSecuritiesCurrent
+- ifrs-full:CurrentFinancialAssetsAtFairValueThroughProfitOrLoss
+restricted_cash: # restricted cash
+- us-gaap:RestrictedCash
+- us-gaap:RestrictedCashCurrent
+- us-gaap:RestrictedCashAndCashEquivalents
+- us-gaap:RestrictedCashAndCashEquivalentsAtCarryingValue
+- us-gaap:RestrictedCashNoncurrent
+accrued_liabilities: # accrued liabilities current
+- us-gaap:AccruedLiabilitiesCurrent
+- us-gaap:AccruedLiabilitiesAndOtherLiabilities
+- us-gaap:EmployeeRelatedLiabilitiesCurrent
+- us-gaap:OtherAccruedLiabilitiesCurrent
+unearned_revenue: # unearned / deferred revenue
+- us-gaap:ContractWithCustomerLiabilityCurrent
+- us-gaap:DeferredRevenueCurrent
+- us-gaap:ContractWithCustomerLiability
+- us-gaap:DeferredRevenue
+amortization: # amortization of intangible assets
+- us-gaap:AmortizationOfIntangibleAssets
+- us-gaap:AdjustmentForAmortization
+- us-gaap:AmortizationOfAcquiredIntangibleAssets
+- ifrs-full:AmortisationIntangibleAssetsOtherThanGoodwill
+impairment: # asset and goodwill impairment charges
+- us-gaap:AssetImpairmentCharges
+- us-gaap:GoodwillImpairmentLoss
+- us-gaap:ImpairmentOfIntangibleAssetsExcludingGoodwill
+- us-gaap:ImpairmentOfLongLivedAssetsHeldForUse
+- us-gaap:GoodwillAndIntangibleAssetImpairment
+- ifrs-full:ImpairmentLossRecognisedInProfitOrLoss

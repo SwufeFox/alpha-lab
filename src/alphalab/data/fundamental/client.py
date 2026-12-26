@@ -11,7 +11,11 @@ import json
 import yaml
 import os
 import threading
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    def load_dotenv(*_args, **_kwargs) -> bool:
+        return False
 
 load_dotenv()
 
@@ -50,6 +54,17 @@ DURATION_CONCEPTS = {
     "income_before_extra",
     "other_income_nt",
     "rental_expense",
+    # Expanded institutional XBRL flow concepts (note: shares_diluted is a
+    # weighted average, NOT additive, so it is intentionally excluded).
+    "rd_expense",
+    "stock_based_comp",
+    "share_buybacks",
+    "debt_issuance",
+    "debt_repayment",
+    "interest_expense",
+    "eps_diluted",
+    "amortization",
+    "impairment",
 }
 
 
@@ -433,12 +448,14 @@ class EDGARDataSource(DataSource):
         if field_data is None:
             return None
 
-        # Unit selection logic (USD > shares > first available)
+        # Unit selection logic (USD > shares > USD/shares > first available)
         units = field_data['units']
         if 'USD' in units:
             raw_data = units['USD']
         elif 'shares' in units:
             raw_data = units['shares']
+        elif 'USD/shares' in units:
+            raw_data = units['USD/shares']
         else:
             raw_data = units[list(units.keys())[0]]
 
