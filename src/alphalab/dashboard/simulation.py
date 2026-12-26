@@ -14,7 +14,7 @@ import polars as pl
 
 from alphalab.dashboard.models import DashboardConfig, EvaluationRequest, InstrumentValue, PreviewRow
 from alphalab.dsl import AlphaParseError
-from alphalab.dsl.parser import _validate_ast_depth
+from alphalab.dsl.parser import _validate_ast_limits
 from alphalab.sim.engine import SimResult, simulate
 from alphalab.sim.expr import MAX_DEPTH, prepare, referenced_fields
 from alphalab.sim.metrics import Metrics, yearly
@@ -123,7 +123,7 @@ def _simulation_expression(expression: str) -> tuple[str, float]:
     except RecursionError as exc:
         raise AlphaParseError("Expression is too deeply nested") from exc
 
-    _validate_ast_depth(tree, MAX_DEPTH)
+    _validate_ast_limits(tree, max_depth=MAX_DEPTH)
 
     final = tree.body[-1] if tree.body else None
     truncation = 0.0

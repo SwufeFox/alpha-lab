@@ -10,6 +10,8 @@ They detect input types and delegate to built-ins when appropriate.
 
 import builtins
 import math
+import operator
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -23,6 +25,48 @@ from alphalab.dsl.operators._elementwise import (
     multi_extreme,
     reconstruct_float64,
 )
+
+# Maximum bit length for scalar Python ints, matching IEEE-754 finite float64 range.
+MAX_SCALAR_INT_BITS = 1024
+
+
+def _check_scalar_int(value: int) -> int:
+    """Ensure a Python int fits within IEEE-754 finite float range."""
+    if isinstance(value, bool):
+        return value
+    bits = value.bit_length()
+    if bits > MAX_SCALAR_INT_BITS:
+        raise OverflowError(
+            f"Scalar integer exceeds maximum magnitude ({MAX_SCALAR_INT_BITS} bits)"
+        )
+    if bits == MAX_SCALAR_INT_BITS:
+        # Raises OverflowError if a 1024-bit int exceeds sys.float_info.max.
+        float(value)
+    return value
+
+
+def _check_scalar_result(value: int | float) -> int | float:
+    """Validate that a scalar value is bounded and finite, preserving int/bool types."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return _check_scalar_int(value)
+    if not math.isfinite(value):
+        raise OverflowError("Scalar arithmetic result is not finite")
+    return value
+
+
+def _bounded_scalar_binop(
+    op: Callable[[Any, Any], Any],
+    left: int | float,
+    right: int | float,
+) -> int | float:
+    """Execute a scalar binary arithmetic op with pre- and post-magnitude checks."""
+    if isinstance(left, int) and not isinstance(left, bool):
+        _check_scalar_int(left)
+    if isinstance(right, int) and not isinstance(right, bool):
+        _check_scalar_int(right)
+    return _check_scalar_result(op(left, right))
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
@@ -124,7 +168,7 @@ def multiply(*args: pl.DataFrame | float | int, filter: bool = False) -> pl.Data
         scalar_result: float | int = 1
         for a in args:
             assert isinstance(a, (int, float))
-            scalar_result *= a
+            scalar_result = _bounded_scalar_binop(operator.mul, scalar_result, a)
         return scalar_result
 
     # Find first DataFrame to get structure
@@ -139,8 +183,13 @@ def multiply(*args: pl.DataFrame | float | int, filter: bool = False) -> pl.Data
 
     for arg in args:
         if isinstance(arg, (int, float)):
+            _check_scalar_result(arg)
             if df_result is None:
-                pending_scalar = arg if pending_scalar is None else pending_scalar * arg
+                pending_scalar = (
+                    arg
+                    if pending_scalar is None
+                    else _bounded_scalar_binop(operator.mul, pending_scalar, arg)
+                )
             else:
                 df_result = df_result.select(pl.all() * arg)
         else:
