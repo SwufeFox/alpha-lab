@@ -673,30 +673,38 @@ def test_pool_corr_index_cached_exclude_and_zero_variance_parity():
     assert mixed_idx.corrs(cand, exclude="P000001") == PoolCorrIndex({"P000002": (dup_df, 2.0)}).corrs(cand)
 
 
-def test_pool_corr_index_cached_speedup_over_uncached():
-    import time
+def test_pool_corr_index_cached_skips_recentering_and_matches_uncached(monkeypatch):
+    from alphalab.brain.pool import admission as adm_mod
 
-    n_days, n_members, n_cands = 600, 500, 15
+    n_days, n_members, n_cands = 600, 100, 15
     days = _days(n_days, date(2020, 1, 1))
     rng = np.random.default_rng(777)
     others = {f"P{i:06d}": (pl.DataFrame({"date": days, "pnl": rng.normal(size=n_days)}), 2.0) for i in range(n_members)}
     cands = [pl.DataFrame({"date": days, "pnl": rng.normal(size=n_days)}) for _ in range(n_cands)]
 
+    calls = 0
+    real_center = adm_mod._unit_center_rows
+
+    def counting_center(arr):
+        nonlocal calls
+        calls += 1
+        return real_center(arr)
+
+    monkeypatch.setattr(adm_mod, "_unit_center_rows", counting_center)
+
     idx = PoolCorrIndex(others)
-    # Warm up slice cache
     warm = idx.corrs(cands[0])
-    t0 = time.perf_counter()
+    assert calls == 1
+
+    calls = 0
     cached_results = [idx.corrs(c) for c in cands]
-    cached_dt = time.perf_counter() - t0
+    assert calls == 0
 
     idx._all_finite = False
-    t0 = time.perf_counter()
     uncached_results = [idx.corrs(c) for c in cands]
-    uncached_dt = time.perf_counter() - t0
+    assert calls == n_cands
 
     assert cached_results[0] == warm
     for got, ref in zip(cached_results, uncached_results):
         assert got == ref
-    assert cached_dt < uncached_dt
-
 

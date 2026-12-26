@@ -326,21 +326,10 @@ class PoolCorrIndex:
                 if self._all_finite and contiguous:
                     if excl_row is None or self._n_rows > 1:
                         unit_rows, zero_var = self._get_unit_slice(int(col_idx[0]), int(col_idx[-1]) + 1)
-                        if excl_row is None:
-                            corrs_arr = _corrs_against_unit(unit_rows, zero_var, x)
-                            out.update(zip(self._indexed_ids, corrs_arr.tolist()))
-                        else:
-                            if excl_row == 0:
-                                u_e, zv_e = unit_rows[1:], zero_var[1:]
-                            elif excl_row == self._n_rows - 1:
-                                u_e, zv_e = unit_rows[:-1], zero_var[:-1]
-                            else:
-                                keep = np.ones(self._n_rows, dtype=bool)
-                                keep[excl_row] = False
-                                u_e, zv_e = unit_rows[keep], zero_var[keep]
-                            corrs_arr = _corrs_against_unit(u_e, zv_e, x)
-                            ids_e = self._indexed_ids[:excl_row] + self._indexed_ids[excl_row + 1:]
-                            out.update(zip(ids_e, corrs_arr.tolist()))
+                        corrs_arr = _corrs_against_unit(unit_rows, zero_var, x)
+                        out.update(zip(self._indexed_ids, corrs_arr.tolist()))
+                        if excl_row is not None:
+                            out.pop(self._indexed_ids[excl_row], None)
                 else:
                     Y = self._matrix[:, col_idx[0]:col_idx[-1] + 1] if contiguous else self._matrix[:, col_idx]
                     valid = ~np.isnan(Y)
