@@ -80,8 +80,14 @@ def test_ts_count_nans_counts_both_null_and_float_nan() -> None:
             "Date": dates,
             "F": [1.0, float("nan"), None, 4.0, float("nan"), 6.0],
             "I": [1, None, 3, None, 5, 6],
+            "F2": [float("nan"), 2.0, 3.0, float("nan"), None, 6.0],
         }
     )
     out = ops.ts_count_nans(df, 3)
+    assert out.columns == ["Date", "F", "I", "F2"]
     assert out["F"].to_list() == [0, 1, 2, 2, 2, 1]
     assert out["I"].to_list() == [0, 1, 1, 2, 1, 1]
+    assert out["F2"].to_list() == [1, 1, 1, 1, 2, 2]
+    assert ops.ts_count_nans(df.select("Date", "F"), 3)["F"].to_list() == [0, 1, 2, 2, 2, 1]
+    assert ops.ts_count_nans(df.select("Date", "I"), 3)["I"].to_list() == [0, 1, 1, 2, 1, 1]
+    assert ops.ts_count_nans(df.select("Date"), 3).columns == ["Date"]
