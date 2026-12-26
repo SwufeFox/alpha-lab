@@ -1353,6 +1353,22 @@ def test_group_backfill_high_cardinality_returns_422_and_categorical_returns_200
         assert rowwise.status_code == 200, rowwise.text
 
 
+def test_evaluate_rejects_unbounded_scalar_growth_and_oversized_ast(client):
+    control = "x = 2 ** 65536\nclose"
+    mult_expr = "x = 2\n" + "x = x * x\n" * 16 + "close"
+    op_expr = "x = 2\n" + "x = multiply(x, x)\n" * 16 + "close"
+    huge_literal = f"x = {'9' * 400}\nclose"
+    too_many_stmts = "x = 1\n" * 101 + "close"
+    too_many_nodes = "add(" + ", ".join(["close"] * 1200) + ")"
+
+    for expr in (control, mult_expr, op_expr, huge_literal, too_many_stmts, too_many_nodes):
+        resp = client.post("/api/evaluate", json={**QUERY, "expression": expr})
+        assert resp.status_code == 422, f"expected 422 for {expr[:60]!r}, got {resp.status_code}: {resp.text}"
+
+    # Normal expressions with integer arithmetic in window arguments still succeed
+    ok = client.post("/api/evaluate", json={**QUERY, "expression": "ts_delta(close, 1 * 2)"})
+    assert ok.status_code == 200, ok.text
+
 def test_correlation_cache_single_flight_coalesces_concurrent_cold_misses(tmp_path, monkeypatch):
     from threading import Event
     import alphalab.dashboard.app as app_module
