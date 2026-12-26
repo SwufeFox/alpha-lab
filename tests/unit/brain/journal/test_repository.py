@@ -152,6 +152,54 @@ def test_list_versions_without_pnl_skips_json_loads(repo, monkeypatch):
     assert full_versions[1].pnl_data == [{"date": "2024-01-02", "ret": 0.01}]
 
 
+def test_latest_version_without_pnl_skips_json_loads(repo, monkeypatch):
+    """latest_version(include_pnl=False) omits pnl_data and skips JSON parsing."""
+    from types import SimpleNamespace
+    import alphalab.brain.journal.repository as repo_module
+    from alphalab.brain.journal.models import Alpha, Version
+
+    repo.create_alpha(Alpha(id="a", name="A"))
+    repo.create_version(Version(
+        id="a-v1", alpha_id="a", version_num=1, expression="close",
+        sharpe=1.2, pnl_data=[{"date": "2024-01-02", "ret": 0.01}],
+        universe="TOP3000", start_date="2024-01-02", end_date="2024-01-05",
+    ))
+    repo.create_version(Version(
+        id="a-v2", alpha_id="a", version_num=2, expression="-close",
+        sharpe=1.5, pnl_data=[{"date": "2024-01-02", "ret": -0.01}],
+        universe="TOP3000", start_date="2024-01-02", end_date="2024-01-05",
+    ))
+
+    loads_calls = 0
+    orig_json = repo_module.json
+
+    def tracking_loads(raw, *args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return orig_json.loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(
+        repo_module,
+        "json",
+        SimpleNamespace(loads=tracking_loads, dumps=orig_json.dumps),
+    )
+
+    latest = repo.latest_version("a", include_pnl=False)
+    assert loads_calls == 0
+    assert latest is not None
+    assert latest.id == "a-v2"
+    assert latest.version_num == 2
+    assert latest.expression == "-close"
+    assert latest.universe == "TOP3000"
+    assert latest.pnl_data is None
+    assert repo.latest_version("missing", include_pnl=False) is None
+
+    full_latest = repo.latest_version("a")
+    assert loads_calls == 1
+    assert full_latest is not None
+    assert full_latest.pnl_data == [{"date": "2024-01-02", "ret": -0.01}]
+
+
 def test_get_submitted_pnl_returns_lightweight_submitted_records(repo):
     """get_submitted_pnl returns only submitted versions with id, alpha_id, sharpe, and pnl_data."""
     from alphalab.brain.journal.models import Alpha, SubmittedPnl, Version
