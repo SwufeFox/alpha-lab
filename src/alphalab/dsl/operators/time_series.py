@@ -12,10 +12,10 @@ import polars as pl
 import polars.selectors as cs
 
 from alphalab.dsl.operators import _numba_kernels as kernels
+from alphalab.dsl.operators._numba_kernels import _INT32_MAX
 from alphalab.dsl.validation import validate_int_param
 
 _INDEXED_RANK_THRESHOLD = 128
-_INT32_MAX = (1 << 31) - 1
 
 
 def _select_rank_kernel(height: int, d: int) -> Callable:
