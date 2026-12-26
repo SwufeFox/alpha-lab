@@ -61,6 +61,8 @@ class AlphaLabClient:
         self._storage = StorageBackend(data_path=data_path)
         self._security_master = SecurityMaster(self._storage)
         self._calendar_master = CalendarMaster(self._storage)
+        self._universe_cache: dict[str, tuple[str, ...]] = {}
+        self._universe_sid_cache: dict[tuple[str, date], dict[str, str]] = {}
 
     @property
     def security_master(self) -> SecurityMaster:
@@ -92,6 +94,10 @@ class AlphaLabClient:
     ) -> dict[str, str] | None:
         """Resolve universe or symbol list to a security_id -> symbol mapping."""
         if universe:
+            cache_key = (universe, as_of)
+            cached = self._universe_sid_cache.get(cache_key)
+            if cached is not None:
+                return dict(cached)
             symbol_list = self.universe(universe)
         elif symbols is not None:
             symbol_list = list(symbols)
@@ -103,6 +109,10 @@ class AlphaLabClient:
             info = self._security_master.resolve(sym, as_of=as_of)
             if info is not None:
                 sid_to_symbol[info.security_id] = sym
+
+        if universe:
+            self._universe_sid_cache[(universe, as_of)] = sid_to_symbol
+            return dict(sid_to_symbol)
         return sid_to_symbol
 
     def _get_field(
@@ -310,15 +320,24 @@ class AlphaLabClient:
 
     def universe(self, name: str = "top3000") -> list[str]:
         """Load universe of symbols."""
+        cached = self._universe_cache.get(name)
+        if cached is not None:
+            return list(cached)
+
         path = f"data/meta/universe/{name}.parquet"
         try:
-            df = self._storage.read_parquet(path)
-            return df["symbol"].to_list()
+            df = self._storage.read_parquet(path, columns=["symbol"])
+            symbols = tuple(df["symbol"].unique(maintain_order=True).to_list())
         except Exception as e:
             raise DataNotFoundError("universe", name) from e
 
+        self._universe_cache[name] = symbols
+        return list(symbols)
+
     def close(self) -> None:
         """Clean up resources."""
+        self._universe_cache.clear()
+        self._universe_sid_cache.clear()
 
     def __enter__(self) -> AlphaLabClient:
         return self
