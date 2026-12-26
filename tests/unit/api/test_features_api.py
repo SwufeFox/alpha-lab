@@ -2,7 +2,9 @@
 
 import pytest
 import polars as pl
+from collections import OrderedDict
 from datetime import date
+import threading
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
 
@@ -58,6 +60,9 @@ class TestFeaturesAPI:
         client._security_master = mock_sm
         client._calendar_master = Mock()
         client._max_concurrency = 10
+        client._cache_lock = threading.Lock()
+        client._universe_cache = {}
+        client._universe_sid_cache = OrderedDict()
 
         return client
 
@@ -400,6 +405,9 @@ class TestFeaturesAPI:
         )
         client._security_master = mock_sm
         client._calendar_master = Mock()
+        client._cache_lock = threading.Lock()
+        client._universe_cache = {}
+        client._universe_sid_cache = OrderedDict()
 
         date_st = st.dates(min_value=date(2024, 1, 1), max_value=date(2024, 1, 15))
 
@@ -502,6 +510,9 @@ class TestQueryAPI:
         client._security_master = mock_sm
         client._calendar_master = Mock()
         client._max_concurrency = 10
+        client._cache_lock = threading.Lock()
+        client._universe_cache = {}
+        client._universe_sid_cache = OrderedDict()
 
         return client
 
@@ -811,6 +822,123 @@ class TestQueryAPI:
         assert "close" in started
         assert "high" in started
         assert "volume" not in started
+
+    def test_repeated_get_and_query_reuse_universe_and_sid_cache(
+        self, query_dir, query_client
+    ):
+        """Repeated get() and query() calls read universe once and resolve once per (universe, as_of)."""
+        uni_dir = query_dir / "data" / "meta" / "universe"
+        uni_dir.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({
+            "date": [date(2024, 1, 2), date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 3)],
+            "symbol": ["MSFT", "AAPL", "AAPL", "MSFT"],
+        }).write_parquet(uni_dir / "top3000.parquet")
+
+        orig_resolve = query_client._security_master.resolve
+        resolve_spy = Mock(side_effect=orig_resolve)
+        query_client._security_master.resolve = resolve_spy
+
+        with patch.object(
+            query_client._storage,
+            "read_parquet",
+            wraps=query_client._storage.read_parquet,
+        ) as read_spy:
+            r1 = query_client.get(
+                "close", universe="top3000", start="2024-01-02", end="2024-01-04"
+            )
+            r2 = query_client.get(
+                "volume", universe="top3000", start="2024-01-02", end="2024-01-04"
+            )
+            r3 = query_client.query(
+                "close + volume", universe="top3000", start="2024-01-02", end="2024-01-04"
+            )
+
+        assert read_spy.call_count == 1
+        assert resolve_spy.call_count == 2  # Deduplicated ["MSFT", "AAPL"], resolved once
+        assert r1.columns == ["Date", "MSFT", "AAPL"]
+        assert r2.columns == ["Date", "MSFT", "AAPL"]
+        assert r3.columns == ["Date", "MSFT", "AAPL"]
+
+    def test_sid_cache_keys_by_universe_and_as_of_date(
+        self, query_dir, query_client
+    ):
+        """Different start (as_of) dates resolve independently while reusing universe cache."""
+        from alphalab.api.types import SecurityInfo
+
+        uni_dir = query_dir / "data" / "meta" / "universe"
+        uni_dir.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"symbol": ["AAPL", "MSFT"]}).write_parquet(
+            uni_dir / "top3000.parquet"
+        )
+
+        # On 2024-01-02 only AAPL resolves; on 2024-01-03 both resolve
+        def pit_resolve(ident, as_of=None):
+            if ident == "AAPL":
+                return SecurityInfo(
+                    security_id="100", symbol="AAPL", company="Apple",
+                    cik=None, start_date=date(2000, 1, 1), end_date=None,
+                )
+            if ident == "MSFT" and as_of is not None and as_of >= date(2024, 1, 3):
+                return SecurityInfo(
+                    security_id="200", symbol="MSFT", company="Microsoft",
+                    cik=None, start_date=date(2024, 1, 3), end_date=None,
+                )
+            return None
+
+        resolve_spy = Mock(side_effect=pit_resolve)
+        query_client._security_master.resolve = resolve_spy
+
+        with patch.object(
+            query_client._storage,
+            "read_parquet",
+            wraps=query_client._storage.read_parquet,
+        ) as read_spy:
+            r_jan2 = query_client.get(
+                "close", universe="top3000", start="2024-01-02", end="2024-01-04"
+            )
+            r_jan3 = query_client.get(
+                "close", universe="top3000", start="2024-01-03", end="2024-01-04"
+            )
+            # Repeat both to verify both keys are cached
+            r_jan2_again = query_client.get(
+                "close", universe="top3000", start="2024-01-02", end="2024-01-04"
+            )
+            r_jan3_again = query_client.get(
+                "close", universe="top3000", start="2024-01-03", end="2024-01-04"
+            )
+
+        assert read_spy.call_count == 1
+        assert resolve_spy.call_count == 4  # 2 symbols x 2 distinct as_of dates
+        assert r_jan2.columns == ["Date", "AAPL"]
+        assert r_jan3.columns == ["Date", "AAPL", "MSFT"]
+        assert r_jan2_again.columns == ["Date", "AAPL"]
+        assert r_jan3_again.columns == ["Date", "AAPL", "MSFT"]
+
+    def test_resolve_sid_to_symbol_returns_isolated_copy_and_skips_explicit_symbols(
+        self, query_dir, query_client
+    ):
+        """Mutating returned universe sid mapping does not corrupt cache; explicit symbols stay uncached."""
+        uni_dir = query_dir / "data" / "meta" / "universe"
+        uni_dir.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"symbol": ["AAPL", "MSFT"]}).write_parquet(
+            uni_dir / "top3000.parquet"
+        )
+
+        m1 = query_client._resolve_sid_to_symbol(None, "top3000", as_of=date(2024, 1, 2))
+        assert m1 == {"100": "AAPL", "200": "MSFT"}
+        m1["999"] = "MUTATED"
+
+        m2 = query_client._resolve_sid_to_symbol(None, "top3000", as_of=date(2024, 1, 2))
+        assert m2 == {"100": "AAPL", "200": "MSFT"}
+        assert m2 is not m1
+
+        # Explicit symbols path does not populate _universe_sid_cache
+        query_client._universe_sid_cache.clear()
+        explicit = query_client._resolve_sid_to_symbol(
+            ["AAPL"], None, as_of=date(2024, 1, 2)
+        )
+        assert explicit == {"100": "AAPL"}
+        assert query_client._universe_sid_cache == {}
 
 
 class TestStorageBackendIPC:
