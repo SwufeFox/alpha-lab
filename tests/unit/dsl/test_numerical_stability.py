@@ -83,5 +83,35 @@ def test_ts_count_nans_counts_both_null_and_float_nan() -> None:
         }
     )
     out = ops.ts_count_nans(df, 3)
+    assert out.columns == ["Date", "F", "I"]
     assert out["F"].to_list() == [0, 1, 2, 2, 2, 1]
     assert out["I"].to_list() == [0, 1, 1, 2, 1, 1]
+
+
+def test_ts_count_nans_preserves_order_and_handles_edge_schemas() -> None:
+    """ts_count_nans handles date-only, all-int, and mixed-dtype schemas without reordering."""
+    dates = [f"2026-01-{i + 1:02d}" for i in range(3)]
+    date_only = pl.DataFrame({"Date": dates})
+    assert ops.ts_count_nans(date_only, 2).columns == ["Date"]
+
+    all_int = pl.DataFrame({"Date": dates, "A": [1, None, 3], "B": [None, None, 1]})
+    out_int = ops.ts_count_nans(all_int, 2)
+    assert out_int.columns == ["Date", "A", "B"]
+    assert out_int["A"].to_list() == [0, 1, 1]
+    assert out_int["B"].to_list() == [1, 2, 1]
+
+    mixed = pl.DataFrame(
+        {
+            "Date": dates,
+            "I": [1, None, 3],
+            "F64": [1.0, float("nan"), None],
+            "B": [True, None, False],
+            "F32": pl.Series([1.0, float("nan"), 2.0], dtype=pl.Float32),
+        }
+    )
+    out_mix = ops.ts_count_nans(mixed, 2)
+    assert out_mix.columns == ["Date", "I", "F64", "B", "F32"]
+    assert out_mix["I"].to_list() == [0, 1, 1]
+    assert out_mix["F64"].to_list() == [0, 1, 2]
+    assert out_mix["B"].to_list() == [0, 1, 1]
+    assert out_mix["F32"].to_list() == [0, 1, 1]
