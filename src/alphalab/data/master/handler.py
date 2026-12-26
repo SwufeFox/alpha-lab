@@ -55,6 +55,15 @@ class Top3000Handler(BaseHandler):
         """Upload top 3000 symbols for all months in a single year."""
         return self.upload_range(year, year, overwrite, auto_resolve)
 
+    def _supports_batch(self) -> bool:
+        """Return True if universe_manager provides get_top_3000_batch."""
+        um = self.universe_manager
+        if callable(getattr(type(um), "get_top_3000_batch", None)):
+            return True
+        return "get_top_3000_batch" in getattr(um, "__dict__", {}) and callable(
+            um.__dict__["get_top_3000_batch"]
+        )
+
     def upload_range(
         self,
         start_year: int,
@@ -85,6 +94,7 @@ class Top3000Handler(BaseHandler):
         ) as progress:
             task = progress.add_task("", total=len(year_months))
 
+            pending = []
             for year, month in year_months:
                 # Skip existing
                 if not overwrite and self.validator.top_3000_exists(year, month):
@@ -120,27 +130,47 @@ class Top3000Handler(BaseHandler):
                     continue
 
                 source = 'crsp' if year < self.alpaca_start_year else 'alpaca'
-                top_3000 = self.universe_manager.get_top_3000(
-                    as_of, symbols, source, auto_resolve=auto_resolve
-                )
+                pending.append((year, month, as_of, symbols, source))
 
-                result = self.publishers.publish_top_3000(
-                    year=year,
-                    month=month,
-                    as_of=as_of,
-                    symbols=top_3000,
-                    source=source
-                )
-
-                if result['status'] == 'success':
-                    self.stats['success'] += 1
-                elif result['status'] == 'skipped':
-                    self.stats['skipped'] += 1
+            if pending:
+                if self._supports_batch():
+                    batch_requests = [
+                        (as_of, symbols, source)
+                        for _, _, as_of, symbols, source in pending
+                    ]
+                    top_3000_list = self.universe_manager.get_top_3000_batch(
+                        batch_requests,
+                        calendar=self.calendar,
+                        auto_resolve=auto_resolve,
+                    )
                 else:
-                    self.stats['failed'] += 1
-                    self.logger.error(f"Failed {year}-{month:02d}: {result.get('error')}")
+                    top_3000_list = [
+                        self.universe_manager.get_top_3000(
+                            as_of, symbols, source, auto_resolve=auto_resolve
+                        )
+                        for _, _, as_of, symbols, source in pending
+                    ]
 
-                progress.advance(task)
+                for (year, month, as_of, _symbols, source), top_3000 in zip(
+                    pending, top_3000_list
+                ):
+                    result = self.publishers.publish_top_3000(
+                        year=year,
+                        month=month,
+                        as_of=as_of,
+                        symbols=top_3000,
+                        source=source
+                    )
+
+                    if result['status'] == 'success':
+                        self.stats['success'] += 1
+                    elif result['status'] == 'skipped':
+                        self.stats['skipped'] += 1
+                    else:
+                        self.stats['failed'] += 1
+                        self.logger.error(f"Failed {year}-{month:02d}: {result.get('error')}")
+
+                    progress.advance(task)
         elapsed = time.time() - start_time
         print(
             f"Downloading top3000... done "

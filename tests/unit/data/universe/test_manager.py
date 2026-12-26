@@ -726,3 +726,213 @@ class TestUniverseManagerTop3000LocalPath:
                 assert len(result) == 3
                 # Alpaca fetcher should NOT be called when local is available
                 manager.alpaca_fetcher.recent_daily_ticks.assert_not_called()
+
+    def test_calculate_adv_single_with_date_timestamps(self, tmp_path):
+        """Test _calculate_adv_single handles pl.Date timestamps and extra columns."""
+        import datetime as dt
+
+        manager = UniverseManager.__new__(UniverseManager)
+        manager.logger = Mock()
+
+        ticks_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "123"
+        ticks_dir.mkdir(parents=True)
+
+        df = pl.DataFrame({
+            "timestamp": [dt.date(2024, 1, 2), dt.date(2024, 1, 3), dt.date(2024, 2, 1)],
+            "open": [99.0, 109.0, 200.0],
+            "close": [100.0, 110.0, 210.0],
+            "volume": [1000, 2000, 5000],
+        })
+        df.write_parquet(ticks_dir / "ticks.parquet")
+
+        with patch.dict("os.environ", {"LOCAL_STORAGE_PATH": str(tmp_path)}):
+            result = manager._calculate_adv_single(
+                (123, "AAPL", ["2024-01-02", "2024-01-03"])
+            )
+            assert result == (123, "AAPL", 160000.0)
+
+    def test_get_top_3000_reuses_trading_calendar(self, tmp_path):
+        """Test repeated single-month get_top_3000 calls reuse TradingCalendar."""
+        import datetime as dt
+
+        manager = UniverseManager.__new__(UniverseManager)
+        manager.logger = Mock()
+        manager.security_master = Mock()
+        manager.alpaca_fetcher = Mock()
+        manager.security_master.get_security_id.side_effect = lambda sym, day: {"AAA": 1, "BBB": 2, "CCC": 3}[sym]
+
+        for sid in [1, 2, 3]:
+            ticks_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / str(sid)
+            ticks_dir.mkdir(parents=True)
+            pl.DataFrame({
+                "timestamp": ["2024-05-31", "2024-06-28"],
+                "close": [100.0 * sid, 100.0 * sid],
+                "volume": [1000 * sid, 1000 * sid],
+            }).write_parquet(ticks_dir / "ticks.parquet")
+
+        with patch.dict("os.environ", {"LOCAL_STORAGE_PATH": str(tmp_path)}):
+            with patch("alphalab.utils.calendar.TradingCalendar") as mock_cal:
+                mock_cal_instance = Mock()
+                mock_cal_instance.get_trading_days.return_value = [
+                    dt.date(2024, 5, 31), dt.date(2024, 6, 28)
+                ]
+                mock_cal.return_value = mock_cal_instance
+
+                r1 = manager.get_top_3000("2024-05-31", ["AAA", "BBB", "CCC"])
+                r2 = manager.get_top_3000("2024-06-28", ["AAA", "BBB", "CCC"])
+
+                assert r1 == ["CCC", "BBB", "AAA"]
+                assert r2 == ["CCC", "BBB", "AAA"]
+                # TradingCalendar must be instantiated only once and reused
+                mock_cal.assert_called_once()
+
+    def test_get_top_3000_batch_matches_single_month_across_edge_cases(self, tmp_path):
+        """Batched path matches repeated single-month get_top_3000 across edge cases."""
+        import datetime as dt
+        from collections import Counter
+
+        # Generate weekdays from 2023-10-02 to 2024-04-30
+        all_days = []
+        cur = dt.date(2023, 10, 2)
+        while cur <= dt.date(2024, 4, 30):
+            if cur.weekday() < 5:
+                all_days.append(cur)
+            cur += dt.timedelta(days=1)
+        all_day_strs = [d.strftime("%Y-%m-%d") for d in all_days]
+
+        def write_ticks(sid: int, df: pl.DataFrame) -> None:
+            d = tmp_path / "data" / "raw" / "ticks" / "daily" / str(sid)
+            d.mkdir(parents=True, exist_ok=True)
+            df.write_parquet(d / "ticks.parquet")
+
+        # sid 1: pl.String timestamps, rising volume over time
+        write_ticks(1, pl.DataFrame({
+            "timestamp": all_day_strs,
+            "open": [10.0] * len(all_days),
+            "close": [50.0 + i * 0.5 for i in range(len(all_days))],
+            "volume": [1000 + i * 20 for i in range(len(all_days))],
+        }))
+
+        # sid 2: pl.Date timestamps, falling volume over time
+        write_ticks(2, pl.DataFrame({
+            "timestamp": all_days,
+            "open": [20.0] * len(all_days),
+            "close": [200.0 - i * 0.8 for i in range(len(all_days))],
+            "volume": [3000 - i * 10 for i in range(len(all_days))],
+        }))
+
+        # sid 3: pl.String timestamps, steady high liquidity, ticker change OLD -> NEW
+        write_ticks(3, pl.DataFrame({
+            "timestamp": all_day_strs,
+            "close": [120.0] * len(all_days),
+            "volume": [2500] * len(all_days),
+        }))
+
+        # sid 4: below >1000 ADV threshold
+        write_ticks(4, pl.DataFrame({
+            "timestamp": all_day_strs,
+            "close": [2.0] * len(all_days),
+            "volume": [100] * len(all_days),
+        }))
+
+        # sid 5: corrupt parquet file
+        corrupt_dir = tmp_path / "data" / "raw" / "ticks" / "daily" / "5"
+        corrupt_dir.mkdir(parents=True, exist_ok=True)
+        (corrupt_dir / "ticks.parquet").write_text("not a parquet file")
+
+        # sid 6: empty parquet file
+        write_ticks(6, pl.DataFrame({
+            "timestamp": pl.Series([], dtype=pl.String),
+            "close": pl.Series([], dtype=pl.Float64),
+            "volume": pl.Series([], dtype=pl.Int64),
+        }))
+        # sid 7: missing ticks.parquet file entirely
+
+        def resolve_sid(sym: str, day: str) -> int:
+            mapping = {
+                "STR_UP": 1,
+                "DATE_DN": 2,
+                "OLD_TKR": 3,
+                "NEW_TKR": 3,
+                "LOW_ADV": 4,
+                "CORRUPT": 5,
+                "EMPTY": 6,
+                "MISSING": 7,
+            }
+            if sym not in mapping:
+                raise ValueError(f"Unknown symbol {sym}")
+            return mapping[sym]
+
+        calendar = Mock()
+        calendar.get_trading_days.side_effect = lambda s, e: [
+            d for d in all_days if s <= d <= e
+        ]
+
+        requests = [
+            ("2024-01-31", ["STR_UP", "DATE_DN", "OLD_TKR", "LOW_ADV", "CORRUPT", "EMPTY", "MISSING", "UNKNOWN"], "crsp"),
+            ("2024-02-29", ["STR_UP", "DATE_DN", "OLD_TKR", "LOW_ADV", "CORRUPT", "EMPTY", "MISSING", "UNKNOWN"], "crsp"),
+            ("2024-03-29", ["STR_UP", "DATE_DN", "NEW_TKR", "LOW_ADV", "CORRUPT", "EMPTY", "MISSING", "UNKNOWN"], "crsp"),
+            ("2024-04-30", ["STR_UP", "DATE_DN", "NEW_TKR", "LOW_ADV", "CORRUPT", "EMPTY", "MISSING", "UNKNOWN"], "crsp"),
+        ]
+
+        manager = UniverseManager.__new__(UniverseManager)
+        manager.logger = Mock()
+        manager.security_master = Mock()
+        manager.security_master.get_security_id.side_effect = resolve_sid
+        manager.alpaca_fetcher = Mock()
+
+        with patch.dict("os.environ", {"LOCAL_STORAGE_PATH": str(tmp_path)}):
+            # Baseline: repeated single-month calls
+            manager._calendar = calendar
+            baseline = [
+                manager.get_top_3000(day, syms, src)
+                for day, syms, src in requests
+            ]
+
+            # Batched path: count parquet scans and ensure TradingCalendar is not instantiated
+            scan_counts = Counter()
+            orig_scan = pl.scan_parquet
+
+            def counting_scan(source, *args, **kwargs):
+                scan_counts[str(source)] += 1
+                return orig_scan(source, *args, **kwargs)
+
+            calendar.get_trading_days.reset_mock()
+            manager._calendar = None
+            with patch("alphalab.utils.calendar.TradingCalendar") as mock_cal_cls:
+                with patch("alphalab.data.universe.manager.pl.scan_parquet", side_effect=counting_scan):
+                    batched = manager.get_top_3000_batch(requests, calendar=calendar)
+
+                mock_cal_cls.assert_not_called()
+
+        assert batched == baseline
+        # Calendar queried exactly once for full span
+        calendar.get_trading_days.assert_called_once()
+        # Each existing file scanned at most once
+        assert all(count == 1 for count in scan_counts.values())
+        assert len(scan_counts) == 6  # sids 1..6 exist; sid 7 missing
+        # Ranking actually changed across months (STR_UP vs DATE_DN) and ticker rename worked
+        assert "OLD_TKR" in batched[0]
+        assert "NEW_TKR" in batched[2]
+        assert all("LOW_ADV" not in r and "CORRUPT" not in r and "EMPTY" not in r and "MISSING" not in r for r in batched)
+
+    def test_get_top_3000_batch_alpaca_fallback_and_empty(self, tmp_path):
+        """Test get_top_3000_batch handles empty requests and Alpaca fallback."""
+        manager = UniverseManager.__new__(UniverseManager)
+        manager.logger = Mock()
+        manager.alpaca_fetcher = Mock()
+        manager.alpaca_fetcher.recent_daily_ticks.return_value = {
+            "AAA": pl.DataFrame({"close": [50.0], "volume": [100.0]}),
+        }
+
+        assert manager.get_top_3000_batch([]) == []
+
+        with patch.dict("os.environ", {"LOCAL_STORAGE_PATH": str(tmp_path)}):
+            results = manager.get_top_3000_batch([
+                ("2024-06-28", ["AAA"], "alpaca"),
+                ("2024-07-31", ["AAA"], "alpaca"),
+            ])
+
+        assert results == [["AAA"], ["AAA"]]
+        assert manager.alpaca_fetcher.recent_daily_ticks.call_count == 2
+
