@@ -411,6 +411,7 @@ def test_grouped_scans_and_joins_once_per_slice(tmp_path, monkeypatch):
     monkeypatch.setattr(f, "_grid", counted_grid)
 
     # 1) FY1 ibes_stat group: 4 specs (mixed int/str fpi + duplicate stat="mean")
+    # Collects consensus once (for both fpi=1 and fpi=2) + actuals once = 2 collects
     fy1_specs = [
         spec("s_mean1", "ibes_stat", measure="EPS", fpi=1, stat="mean"),
         spec("s_mean2", "ibes_stat", measure="EPS", fpi="1", stat="mean"),
@@ -419,9 +420,10 @@ def test_grouped_scans_and_joins_once_per_slice(tmp_path, monkeypatch):
     ]
     out = build(tmp_path / "fy1", e, fy1_specs, years=range(2020, 2021))
     assert out == ["s_mean1", "s_mean2", "s_med", "s_num"]
-    assert counts == {"collect": 3, "consensus": 2, "actual_avail": 1, "join_asof": 2, "grid": 1}
+    assert counts == {"collect": 2, "consensus": 2, "actual_avail": 1, "join_asof": 2, "grid": 1}
 
     # 2) Quarterly fpi=6 ibes_stat group: 3 specs (mixed int/str fpi + duplicate stat="std")
+    # Only consensus is needed (no actuals collect)
     for k in counts:
         counts[k] = 0
     q_specs = [
@@ -434,6 +436,7 @@ def test_grouped_scans_and_joins_once_per_slice(tmp_path, monkeypatch):
     assert counts == {"collect": 1, "consensus": 1, "actual_avail": 0, "join_asof": 1, "grid": 1}
 
     # 3) Guidance group: 4 specs (mid, min, max, duplicate mid) in same (measure, pdicity)
+    # Collects actuals once + guidance once = 2 collects
     for k in counts:
         counts[k] = 0
     g_specs = [
@@ -444,7 +447,223 @@ def test_grouped_scans_and_joins_once_per_slice(tmp_path, monkeypatch):
     ]
     out = build(tmp_path / "g", e, g_specs, years=range(2020, 2021))
     assert out == ["g_mid1", "g_min", "g_max", "g_mid2"]
-    assert counts == {"collect": 1, "consensus": 0, "actual_avail": 1, "join_asof": 0, "grid": 1}
+    assert counts == {"collect": 2, "consensus": 0, "actual_avail": 1, "join_asof": 0, "grid": 1}
+
+
+def test_build_anl4_collects_at_most_once_per_table_across_all_specs(tmp_path, monkeypatch):
+    from alphalab.fields.field_map import load_field_map
+
+    all_specs = [
+        s for s in load_field_map().values()
+        if s.dataset == f.DATASET and s.family in f.FAMILIES
+    ]
+    assert len(all_specs) == 292
+
+    e = est(
+        consensus=cons(
+            {"measure": "EPS", "fpi": "1", "statpers": D(2020, 3, 19), "fpedats": D(2020, 12, 31),
+             "meanest": 1.5, "medest": 1.6, "highest": 1.9, "lowest": 1.2, "stdev": 0.2,
+             "numest": 4, "numup": 2, "numdown": 1},
+            {"measure": "EPS", "fpi": "2", "statpers": D(2020, 3, 19), "fpedats": D(2021, 12, 31),
+             "meanest": 2.0, "medest": 2.1, "highest": 2.4, "lowest": 1.7, "stdev": 0.3,
+             "numest": 5, "numup": 2, "numdown": 0},
+            {"measure": "SAL", "fpi": "1", "statpers": D(2020, 3, 19), "fpedats": D(2020, 12, 31),
+             "meanest": 100.0, "medest": 101.0, "highest": 110.0, "lowest": 90.0, "stdev": 5.0,
+             "numest": 8, "numup": 3, "numdown": 1},
+            {"measure": "EPS", "fpi": "6", "statpers": D(2020, 3, 19), "fpedats": D(2020, 6, 30),
+             "meanest": 0.4, "medest": 0.4, "highest": 0.5, "lowest": 0.3, "stdev": 0.1,
+             "numest": 6, "numup": 1, "numdown": 1},
+        ),
+        actuals=acts(
+            {"measure": "EPS", "pdicity": "ANN", "pends": D(2020, 12, 31), "anndats": D(2020, 5, 10), "value": 1.4},
+            {"measure": "EPS", "pdicity": "QTR", "pends": D(2020, 3, 31), "anndats": D(2020, 5, 10), "value": 0.35},
+            {"measure": "SAL", "pdicity": "ANN", "pends": D(2020, 12, 31), "anndats": D(2020, 5, 10), "value": 99.0},
+        ),
+        guidance=guid(
+            {"measure": "EPS", "pdicity": "ANN", "prd_yr": 2020, "prd_mon": 12,
+             "anndats": D(2020, 2, 10), "val_1": 1.0, "val_2": 2.0},
+            {"measure": "SAL", "pdicity": "ANN", "prd_yr": 2020, "prd_mon": 12,
+             "anndats": D(2020, 2, 10), "val_1": 95.0, "val_2": 105.0},
+        ),
+        detail=det(
+            {"measure": "EPS", "analys": "A", "anndats": D(2020, 2, 3), "value": 1.0},
+            {"measure": "NET", "analys": "A", "anndats": D(2020, 2, 3), "value": 50.0},
+        ),
+    )
+
+    collect_calls = 0
+    actual_avail_calls = 0
+    orig_collect = pl.LazyFrame.collect
+    orig_actual_avail = f._actual_avail
+
+    def counted_collect(self, *args, **kwargs):
+        nonlocal collect_calls
+        collect_calls += 1
+        return orig_collect(self, *args, **kwargs)
+
+    def counted_actual_avail(*args, **kwargs):
+        nonlocal actual_avail_calls
+        actual_avail_calls += 1
+        return orig_actual_avail(*args, **kwargs)
+
+    monkeypatch.setattr(pl.LazyFrame, "collect", counted_collect)
+    monkeypatch.setattr(f, "_actual_avail", counted_actual_avail)
+
+    out = build(tmp_path, e, all_specs, years=range(2020, 2021))
+    assert len(out) > 0
+    assert collect_calls == 4  # at most 1 per IBES table (consensus, actuals, guidance, detail)
+    # Only (EPS, ANN) and (SAL, ANN) have non-empty consensus/guidance groups; each computed once and shared
+    assert actual_avail_calls == 2
+
+
+def test_build_features_anl4_prunes_year_files_and_skips_unneeded_tables(tmp_path, monkeypatch):
+    class _FakeClient:
+        def __init__(self, root):
+            self.root = root
+            self.uploads = []
+
+        def local_path(self, key: str):
+            return self.root / key
+
+        def mirror(self, prefix: str):
+            return self.root / prefix.rstrip("/")
+
+        def put_files(self, pairs):
+            self.uploads.append(list(pairs))
+
+    est_root = tmp_path / f.EST_PREFIX.rstrip("/")
+    cal_path = tmp_path / f.CALENDAR_KEY
+    cal_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"date": _cal(D(2018, 1, 1), D(2021, 12, 31))}).write_parquet(cal_path)
+
+    # Write year=2018..2021 parquet files for all 4 IBES tables
+    for y in range(2018, 2022):
+        for tbl, lf in [
+            ("consensus", cons({"fpi": "1", "statpers": D(y, 6, 15), "fpedats": D(y, 12, 31), "meanest": float(y)})),
+            ("actuals", acts({"pends": D(y, 12, 31), "anndats": D(y, 5, 10), "value": float(y)})),
+            ("guidance", guid({"prd_yr": y, "prd_mon": 12, "anndats": D(y, 2, 10), "val_1": float(y)})),
+            ("detail", det({"measure": "NET", "analys": "A", "anndats": D(y, 3, 2),
+                            "fpedats": D(y, 12, 31), "value": float(y)})),
+        ]:
+            d = est_root / tbl
+            d.mkdir(parents=True, exist_ok=True)
+            lf.collect().write_parquet(d / f"year={y}.parquet")
+
+    scanned: dict[str, list[str]] = {}
+    orig_scan_parquet = pl.scan_parquet
+
+    def tracking_scan_parquet(source, *args, **kwargs):
+        paths = [source] if isinstance(source, str) else list(source)
+        table_name = tmp_path.joinpath(paths[0]).parent.name
+        scanned[table_name] = [tmp_path.joinpath(p).name for p in paths]
+        return orig_scan_parquet(source, *args, **kwargs)
+
+    monkeypatch.setattr(pl, "scan_parquet", tracking_scan_parquet)
+
+    client = _FakeClient(tmp_path)
+    # Full build for target year 2020
+    f.build_features_anl4(client, years=range(2020, 2021))
+    assert scanned["consensus"] == ["year=2019.parquet", "year=2020.parquet"]
+    assert scanned["actuals"] == ["year=2018.parquet", "year=2019.parquet", "year=2020.parquet"]
+    assert scanned["guidance"] == ["year=2018.parquet", "year=2019.parquet", "year=2020.parquet"]
+    assert scanned["detail"] == ["year=2018.parquet", "year=2019.parquet", "year=2020.parquet"]
+    assert len(client.uploads) == 1 and len(client.uploads[0]) > 0
+
+    # Targeted subset: single ibes_flag field -> skips consensus, actuals, guidance
+    from alphalab.fields.field_map import load_field_map
+
+    flag_id = next(s.id for s in load_field_map().values() if s.dataset == f.DATASET and s.family == "ibes_flag")
+    scanned.clear()
+    f.build_features_anl4(client, years=range(2020, 2021), fields={flag_id})
+    assert list(scanned.keys()) == ["detail"]
+    assert scanned["detail"] == ["year=2018.parquet", "year=2019.parquet", "year=2020.parquet"]
+
+    # Edge case: actuals only has future year=2021.parquet while building year=2020 ->
+    # ibes_stat should still build using consensus (not falsely skip due to empty pruned actuals)
+    for y in (2018, 2019, 2020):
+        (est_root / "actuals" / f"year={y}.parquet").unlink()
+    stat_id = next(
+        s.id for s in load_field_map().values()
+        if s.dataset == f.DATASET and s.family == "ibes_stat"
+        and s.params["measure"] == "EPS" and str(s.params["fpi"]) == "1"
+    )
+    out = f.build_features_anl4(client, years=range(2020, 2021), fields={stat_id})
+    assert out == [stat_id]
+
+
+def test_multi_year_guidance_and_cross_year_detail_pruned_parity(tmp_path):
+    """Pruned year-file scanning matches unpruned scanning for multi-year guidance and cross-year detail history."""
+    est_root = tmp_path / "estimates"
+    cal = _cal(D(2018, 1, 1), D(2021, 12, 31))
+
+    # Write multi-year parquet files (2018..2021)
+    by_year = {
+        "consensus": {
+            2018: cons({"fpi": "1", "statpers": D(2018, 6, 15), "fpedats": D(2018, 12, 31), "meanest": 0.5}),
+            2019: cons(
+                {"fpi": "1", "statpers": D(2019, 11, 15), "fpedats": D(2019, 12, 31), "meanest": 1.0},
+                {"fpi": "2", "statpers": D(2019, 11, 15), "fpedats": D(2020, 12, 31), "meanest": 1.8},
+            ),
+            2020: cons({"fpi": "1", "statpers": D(2020, 3, 19), "fpedats": D(2020, 12, 31), "meanest": 2.1}),
+            2021: cons({"fpi": "1", "statpers": D(2021, 2, 1), "fpedats": D(2021, 12, 31), "meanest": 3.0}),
+        },
+        "actuals": {
+            2019: acts({"pends": D(2018, 12, 31), "anndats": D(2019, 2, 10), "value": 0.6}),
+            2020: acts({"pends": D(2019, 12, 31), "anndats": D(2020, 2, 10), "value": 1.1}),
+            2021: acts({"pends": D(2020, 12, 31), "anndats": D(2021, 2, 10), "value": 2.2}),
+        },
+        "guidance": {
+            # Multi-year-ahead guidance announced in 2018 for FY 2020!
+            2018: guid({"prd_yr": 2020, "prd_mon": 12, "anndats": D(2018, 5, 10), "val_1": 2.0, "val_2": 2.5}),
+            2021: guid({"prd_yr": 2021, "prd_mon": 12, "anndats": D(2021, 2, 10), "val_1": 3.0, "val_2": 3.5}),
+        },
+        "detail": {
+            # Cross-year detail: analyst A's first estimate for fpedats=2020-12-31 was made as FY3 in 2018
+            2018: det({"fpi": "3", "analys": "A", "anndats": D(2018, 10, 1), "fpedats": D(2020, 12, 31), "value": 2.0}),
+            # Same value as FY1 in 2020 -> must be coded 3.0 (reiteration), NOT 1.0 (new)
+            2020: det({"fpi": "1", "analys": "A", "anndats": D(2020, 2, 3), "fpedats": D(2020, 12, 31), "value": 2.0}),
+            2021: det({"fpi": "1", "analys": "A", "anndats": D(2021, 2, 3), "fpedats": D(2021, 12, 31), "value": 3.0}),
+        },
+    }
+    for tbl, year_map in by_year.items():
+        d = est_root / tbl
+        d.mkdir(parents=True, exist_ok=True)
+        for y, lf in year_map.items():
+            lf.collect().write_parquet(d / f"year={y}.parquet")
+
+    specs = [
+        spec("s_mean", "ibes_stat", measure="EPS", fpi=1, stat="mean"),
+        spec("a_ann", "ibes_actual", measure="EPS", pdicity="ANN"),
+        spec("g_mid", "ibes_guidance", measure="EPS", pdicity="ANN", stat="mid"),
+        spec("f_eps", "ibes_flag", measure="EPS", fpi=1),
+    ]
+
+    # Unpruned scan across all years
+    unpruned_est = {
+        tbl: pl.scan_parquet(str(est_root / tbl / "year=*.parquet"), hive_partitioning=False)
+        for tbl in f.TABLES
+    }
+    unpruned_dir = tmp_path / "unpruned"
+    f.build_anl4(unpruned_est, specs, cal, unpruned_dir, range(2020, 2021))
+
+    # Pruned scan for 2020
+    pruned_est = {
+        tbl: pl.scan_parquet([str(p) for p in f._prune_table_files(tbl, f._table_files(est_root, tbl), 2020)],
+                             hive_partitioning=False)
+        for tbl in f.TABLES
+    }
+    pruned_dir = tmp_path / "pruned"
+    f.build_anl4(pruned_est, specs, cal, pruned_dir, range(2020, 2021))
+
+    for s in specs:
+        u_df = read(unpruned_dir, s.id, 2020)
+        p_df = read(pruned_dir, s.id, 2020)
+        assert u_df.schema == p_df.schema
+        assert u_df.equals(p_df), f"Pruned vs unpruned mismatch for {s.id}"
+
+    # Explicitly verify multi-year guidance and cross-year detail semantics
+    assert at(read(pruned_dir, "g_mid", 2020), D(2020, 6, 1)) == 2.25
+    assert at(read(pruned_dir, "f_eps", 2020), D(2020, 2, 4)) == 3.0
 
 
 def test_grouped_empty_year_logs_warning_per_spec(tmp_path, caplog):

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from datetime import date
 from importlib.resources import files
 from math import isfinite
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from uuid import uuid4
 
 import polars as pl
@@ -18,7 +19,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from alphalab.brain.journal.correlation import SubmittedCorrelationIndex
-from alphalab.brain.journal.models import Alpha, Correlation, Version
+from alphalab.brain.journal.models import Alpha, Correlation, SubmittedPnl, Version
 from alphalab.brain.journal.repository import AlphaRepository, SubmittedFingerprint
 from alphalab.dashboard.models import (
     AlphaCreate,
@@ -38,35 +39,119 @@ from alphalab.sim.metrics import Metrics, metrics
 from alphalab.sim.settings import Conventions
 
 
+class _CorrelationFlight:
+    __slots__ = ("done", "index", "fingerprint", "error")
+
+    def __init__(self) -> None:
+        self.done = Event()
+        self.index: SubmittedCorrelationIndex | None = None
+        self.fingerprint: SubmittedFingerprint | None = None
+        self.error: Exception | None = None
+
+
 class SubmittedCorrelationCache:
-    """Thread-safe cache for SubmittedCorrelationIndex validated by a consistent SQLite snapshot."""
+    """Thread-safe cache for SubmittedCorrelationIndex with single-flight rebuild and incremental updates."""
 
     def __init__(self) -> None:
         self._lock = Lock()
         self._fingerprint: SubmittedFingerprint | None = None
         self._index: SubmittedCorrelationIndex | None = None
+        self._inflight: _CorrelationFlight | None = None
         self._gen = 0
 
     def get(self, repo: AlphaRepository) -> SubmittedCorrelationIndex:
         if repo.has_uncommitted_writes:
             _, pnls = repo.get_submitted_snapshot(None)
             return SubmittedCorrelationIndex.from_versions(pnls or [])
-        with self._lock:
-            cached_fp = self._fingerprint
-            cached_index = self._index
-            start_gen = self._gen
-        fingerprint, pnls = repo.get_submitted_snapshot(
-            cached_fp if cached_index is not None else None
-        )
-        if pnls is None and cached_index is not None:
-            return cached_index
-        index = SubmittedCorrelationIndex.from_versions(pnls or [])
-        with self._lock:
-            if self._gen == start_gen:
-                self._fingerprint = fingerprint
-                self._index = index
-                self._gen += 1
+
+        while True:
+            current_fp = repo.get_submitted_fingerprint()
+            with self._lock:
+                if self._index is not None and self._fingerprint == current_fp:
+                    return self._index
+                flight = self._inflight
+                if flight is None:
+                    flight = _CorrelationFlight()
+                    self._inflight = flight
+                    break
+            flight.done.wait()
+            if flight.error is not None:
+                raise flight.error
+            if (
+                flight.index is not None
+                and flight.fingerprint is not None
+                and flight.fingerprint[0] == current_fp[0]
+                and flight.fingerprint[1] >= current_fp[1]
+            ):
+                return flight.index
+
+        index: SubmittedCorrelationIndex | None = None
+        fingerprint: SubmittedFingerprint | None = None
+        error: Exception | None = None
+        try:
+            fingerprint, pnls = repo.get_submitted_snapshot(None)
+            index = SubmittedCorrelationIndex.from_versions(pnls or [])
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            with self._lock:
+                if index is not None and fingerprint is not None:
+                    if (
+                        self._fingerprint is None
+                        or self._fingerprint[0] != fingerprint[0]
+                        or fingerprint[1] >= self._fingerprint[1]
+                    ):
+                        self._fingerprint = fingerprint
+                        self._index = index
+                        self._gen += 1
+                flight.index = index
+                flight.fingerprint = fingerprint
+                flight.error = error
+                if self._inflight is flight:
+                    self._inflight = None
+                flight.done.set()
         return index
+
+    def _apply_incremental(
+        self,
+        expected_fp: SubmittedFingerprint,
+        new_fp: SubmittedFingerprint,
+        updater: Callable[[SubmittedCorrelationIndex], SubmittedCorrelationIndex],
+    ) -> bool:
+        if expected_fp[0] != new_fp[0] or new_fp[1] < expected_fp[1]:
+            return False
+        with self._lock:
+            if self._index is None or self._fingerprint != expected_fp:
+                return False
+            base_index = self._index
+            start_gen = self._gen
+        updated_index = updater(base_index)
+        with self._lock:
+            if self._gen != start_gen or self._fingerprint != expected_fp:
+                return False
+            self._index = updated_index
+            self._fingerprint = new_fp
+            self._gen += 1
+            return True
+
+    def apply_submission(
+        self,
+        expected_fp: SubmittedFingerprint,
+        new_fp: SubmittedFingerprint,
+        version: Version | SubmittedPnl,
+    ) -> bool:
+        """Incrementally insert or replace a committed submission when the fingerprint matches."""
+        return self._apply_incremental(expected_fp, new_fp, lambda idx: idx.with_version(version))
+
+    def apply_deletion(
+        self,
+        expected_fp: SubmittedFingerprint,
+        new_fp: SubmittedFingerprint,
+        alpha_id: str,
+    ) -> bool:
+        """Incrementally remove a deleted alpha when the fingerprint matches."""
+        return self._apply_incremental(expected_fp, new_fp, lambda idx: idx.without_alpha(alpha_id))
 
 
 def _correlations_for_series(
@@ -253,8 +338,12 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
     @app.delete("/api/alphas/{alpha_id}", status_code=204)
     def delete_alpha(alpha_id: str) -> Response:
         with closing(open_repo()) as repo:
-            if not repo.delete_alpha(alpha_id):
-                raise HTTPException(404, "Alpha not found.")
+            with repo.writing():
+                before_fp = repo.get_submitted_fingerprint()
+                if not repo.delete_alpha(alpha_id):
+                    raise HTTPException(404, "Alpha not found.")
+                after_fp = repo.get_submitted_fingerprint()
+            correlation_cache.apply_deletion(before_fp, after_fp, alpha_id)
         return Response(status_code=204)
 
     @app.get("/api/alphas/{alpha_id}/versions", response_model=list[VersionResponse])
@@ -297,14 +386,14 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
         with closing(open_repo()) as repo:
             if repo.get_alpha(alpha_id) is None:
                 raise HTTPException(404, "Alpha not found.")
-            version = repo.latest_version(alpha_id)
+            version = repo.latest_version(alpha_id, include_pnl=False)
             if version is None:
                 raise HTTPException(409, "Save a version before submitting.")
             result, overall, _ = run(_saved_query(version))
             # Pre-warm the correlation index before acquiring the SQLite write lock.
             correlation_cache.get(repo)
             with repo.writing():
-                latest = repo.latest_version(alpha_id)
+                latest = repo.latest_version(alpha_id, include_pnl=False)
                 if latest is None or latest.id != version.id:
                     raise HTTPException(409, "The latest saved version changed during evaluation. Submit again to use it.")
                 checks, response = _correlations(
@@ -315,12 +404,15 @@ def create_app(storage_root: Path | str, *, conventions: Conventions | None = No
                         "message": "The latest version failed the local self-correlation check.",
                         "correlations": [item.model_dump() for item in response],
                     })
+                before_fp = repo.get_submitted_fingerprint()
                 evaluated = replace(
                     version, sharpe=overall.sharpe, turnover=overall.turnover, fitness=overall.fitness,
                     returns=overall.returns, drawdown=overall.drawdown,
                     pnl_data=[{"date": day.isoformat(), "ret": pnl} for day, pnl in result.pnl.iter_rows()],
                 )
                 repo.record_submission(evaluated, [replace(item, new_alpha_id=version.id) for item in checks])
+                after_fp = repo.get_submitted_fingerprint()
+            correlation_cache.apply_submission(before_fp, after_fp, evaluated)
         return SubmissionResponse(passed=True, correlations=response)
 
     return app

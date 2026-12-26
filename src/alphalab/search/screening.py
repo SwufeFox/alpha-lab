@@ -527,7 +527,8 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
         raise ValueError("preloaded correlation index requires both pool and view")
     cfg = load_config() if cfg is None else cfg
     fixed = _check_run_inputs(state, _inputs_tracker)
-    preloaded = pool_inputs is not None or _corr_index is not None
+    caller_pool_inputs = pool_inputs is not None
+    preloaded = caller_pool_inputs or _corr_index is not None
     if view is not None:
         if pool is None:
             raise ValueError("a pool view needs its pool")
@@ -559,7 +560,7 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                 pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was screened against other pool data: {e}") from e
-    if view is not None and pool_inputs is not None:
+    if caller_pool_inputs and view is not None and pool_inputs is not None:
         try:
             _check_preloaded(view, pool_inputs)
         except PoolMismatch as e:
