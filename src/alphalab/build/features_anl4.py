@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 import datetime as dt
 import logging
 from pathlib import Path
@@ -81,37 +82,146 @@ def _older(col: str, n: int) -> pl.Expr:
     return (pl.col("date") - pl.col(col)).dt.total_days() > n
 
 
-def _actual_avail(est: dict[str, pl.LazyFrame], measure: str, pdicity: str, y0: dt.date, y1: dt.date) -> pl.LazyFrame:
+_EMPTY_ACTUAL_AVAIL = pl.DataFrame(schema={"sec_id": pl.Int64, "pends": pl.Date, "act_avail": pl.Date})
+
+
+@dataclass
+class _YearData:
+    y0: dt.date
+    consensus: dict[tuple[str, str], pl.DataFrame] = field(default_factory=dict)
+    actuals: dict[tuple[str, str], pl.DataFrame] = field(default_factory=dict)
+    guidance: dict[tuple[str, str], pl.DataFrame] = field(default_factory=dict)
+    detail: dict[tuple[str], pl.DataFrame] = field(default_factory=dict)
+    _actual_avail_cache: dict[tuple[str, str], pl.DataFrame] = field(default_factory=dict)
+
+    def actual_avail(self, measure: str, pdicity: str) -> pl.DataFrame:
+        key = (measure, pdicity)
+        if key not in self._actual_avail_cache:
+            self._actual_avail_cache[key] = _actual_avail(self.actuals.get(key), self.y0)
+        return self._actual_avail_cache[key]
+
+
+def _actual_avail(df: pl.DataFrame | None, y0: dt.date) -> pl.DataFrame:
     """(sec_id, pends, act_avail): first session an actual of the period is usable."""
+    if df is None or df.is_empty():
+        return _EMPTY_ACTUAL_AVAIL
     return (
-        est["actuals"].filter((pl.col("measure") == measure) & (pl.col("pdicity") == pdicity)
-                              & (pl.col("pends") >= y0 - _days(500)))
-        .with_columns(_avail()).filter(pl.col("avail") <= y1)
+        df.filter(pl.col("pends") >= y0 - _days(500))
         .group_by("sec_id", "pends").agg(pl.col("avail").min().alias("act_avail"))
     )
 
 
-def _consensus(est, measure: str, fpi: str, cols: list[str], y0: dt.date, y1: dt.date) -> pl.DataFrame:
-    return (
-        est["consensus"].filter((pl.col("measure") == measure) & (pl.col("fpi") == fpi)
-                                & (pl.col("statpers") >= y0 - _days(STAT_STALE_DAYS + 1)))
-        .with_columns(_avail()).filter(pl.col("avail") <= y1)
-        .select("sec_id", "avail", "statpers", "fpedats", *[pl.col(c).cast(pl.Float64) for c in cols])
-        .collect()
-    )
+def _consensus(year_data: _YearData, measure: str, fpi: str, cols: list[str]) -> pl.DataFrame:
+    df = year_data.consensus.get((measure, fpi))
+    if df is None or df.is_empty():
+        return pl.DataFrame(schema={
+            "sec_id": pl.Int64, "avail": pl.Date, "statpers": pl.Date, "fpedats": pl.Date,
+            **{c: pl.Float64 for c in cols},
+        })
+    return df.select("sec_id", "avail", "statpers", "fpedats", *cols)
+
+
+def _preload_year(
+    est: dict[str, pl.LazyFrame],
+    stat_groups: dict[tuple[str, str], list[FieldSpec]],
+    guid_groups: dict[tuple[str, str], list[FieldSpec]],
+    actual_specs: list[FieldSpec],
+    flag_specs: list[FieldSpec],
+    y0: dt.date,
+    y1: dt.date,
+) -> _YearData:
+    """Collect each required IBES table at most once for ``[y0, y1]`` and partition in memory by group key."""
+    data = _YearData(y0=y0)
+
+    if stat_groups:
+        cons_measures = sorted({m for m, _ in stat_groups})
+        cons_fpis = sorted({fpi for _, fpi in stat_groups} | ({"2"} if any(fpi == "1" for _, fpi in stat_groups) else set()))
+        cons_cols = list(dict.fromkeys(STAT_COLS[s.params["stat"]] for g in stat_groups.values() for s in g))
+        cons_df = (
+            est["consensus"]
+            .filter(
+                pl.col("measure").is_in(cons_measures)
+                & pl.col("fpi").is_in(cons_fpis)
+                & (pl.col("statpers") >= y0 - _days(STAT_STALE_DAYS + 1))
+            )
+            .with_columns(_avail())
+            .filter(pl.col("avail") <= y1)
+            .select(
+                "measure", "fpi", "sec_id", "avail", "statpers", "fpedats",
+                *[pl.col(c).cast(pl.Float64) for c in cons_cols],
+            )
+            .collect()
+        )
+        data.consensus = cons_df.partition_by(["measure", "fpi"], as_dict=True, include_key=False)
+
+    avail_keys = {(m, "ANN") for m, fpi in stat_groups if fpi == "1"} | set(guid_groups)
+    actual_keys = {(s.params["measure"], s.params["pdicity"]) for s in actual_specs}
+    if avail_keys or actual_keys:
+        act_measures = sorted({m for m, _ in avail_keys | actual_keys})
+        act_pdicities = sorted({pd for _, pd in avail_keys | actual_keys})
+        if avail_keys and actual_keys:
+            date_pred = (pl.col("pends") >= y0 - _days(500)) | (pl.col("anndats") >= y0 - _days(ACTUAL_STALE_DAYS + 1))
+        elif avail_keys:
+            date_pred = pl.col("pends") >= y0 - _days(500)
+        else:
+            date_pred = pl.col("anndats") >= y0 - _days(ACTUAL_STALE_DAYS + 1)
+        act_cols: list[str | pl.Expr] = ["measure", "pdicity", "sec_id", "avail", "pends"]
+        if actual_keys:
+            act_cols.extend(["anndats", pl.col("value").cast(pl.Float64)])
+        act_df = (
+            est["actuals"]
+            .filter(pl.col("measure").is_in(act_measures) & pl.col("pdicity").is_in(act_pdicities) & date_pred)
+            .with_columns(_avail())
+            .filter(pl.col("avail") <= y1)
+            .select(*act_cols)
+            .collect()
+        )
+        data.actuals = act_df.partition_by(["measure", "pdicity"], as_dict=True, include_key=False)
+
+    if guid_groups:
+        guid_measures = sorted({m for m, _ in guid_groups})
+        guid_pdicities = sorted({pd for _, pd in guid_groups})
+        guid_df = (
+            est["guidance"]
+            .filter(
+                pl.col("measure").is_in(guid_measures)
+                & pl.col("pdicity").is_in(guid_pdicities)
+                & pl.col("prd_yr").is_not_null()
+                & pl.col("prd_mon").is_not_null()
+            )
+            .with_columns(_avail(), pl.date(pl.col("prd_yr"), pl.col("prd_mon"), 1).dt.month_end().alias("period_end"))
+            .filter((pl.col("avail") <= y1) & (pl.col("period_end") >= y0 - _days(ACTUAL_STALE_DAYS)))
+            .select("measure", "pdicity", "sec_id", "avail", "anndats", "prd_yr", "prd_mon", "period_end", "val_1", "val_2")
+            .collect()
+        )
+        data.guidance = guid_df.partition_by(["measure", "pdicity"], as_dict=True, include_key=False)
+
+    if flag_specs:
+        flag_measures = sorted({s.params["measure"] for s in flag_specs})
+        det_df = (
+            est["detail"]
+            .filter(pl.col("measure").is_in(flag_measures) & (pl.col("fpedats") >= y0 - _days(250)))
+            .with_columns(_avail())
+            .filter(pl.col("avail") <= y1)
+            .select("measure", "sec_id", "analys", "estimator", "fpedats", "anndats", "avail", "fpi", "value")
+            .collect()
+        )
+        data.detail = det_df.partition_by("measure", as_dict=True, include_key=False)
+
+    return data
 
 
 def _stat_group_long(
-    group: list[FieldSpec], est, sessions: list[dt.date], y0: dt.date, y1: dt.date
+    group: list[FieldSpec], year_data: _YearData, sessions: list[dt.date], y0: dt.date, y1: dt.date
 ) -> Iterator[tuple[FieldSpec, pl.DataFrame]]:
     measure, fpi = group[0].params["measure"], str(group[0].params["fpi"])
     cols = list(dict.fromkeys(STAT_COLS[s.params["stat"]] for s in group))
-    prim = _consensus(est, measure, fpi, cols, y0, y1)
+    prim = _consensus(year_data, measure, fpi, cols)
     if prim.is_empty():
         return
     order = ["statpers", "fpedats"]
     if fpi == "1":
-        actual = _actual_avail(est, measure, "ANN", y0, y1).collect()
+        actual = year_data.actual_avail(measure, "ANN")
         prim = prim.join(actual, left_on=["sec_id", "fpedats"], right_on=["sec_id", "pends"], how="left").with_columns(
             pl.min_horizontal(pl.col("fpedats") + pl.duration(days=ROLL_DAYS), pl.col("act_avail")).alias("roll")
         )
@@ -127,7 +237,7 @@ def _stat_group_long(
         )
     else:
         nxt_rename = {"statpers": "statpers2", "fpedats": "fpedats2", **{c: f"{c}_2" for c in cols}}
-        nxt = _consensus(est, measure, "2", cols, y0, y1).rename(nxt_rename)
+        nxt = _consensus(year_data, measure, "2", cols).rename(nxt_rename)
         shown = shown.join_asof(
             nxt.sort("avail", "statpers2", "fpedats2"), left_on="date", right_on="avail", by="sec_id",
             strategy="backward", check_sortedness=False, suffix="_n",
@@ -154,18 +264,16 @@ def _stat_group_long(
         yield spec, shown.select("date", "sec_id", pl.col(col).alias(spec.id))
 
 
-def _stat_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
-    return next((df for _, df in _stat_group_long([spec], est, sessions, y0, y1)), None)
-
-
-def _actual_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
+def _actual_long(
+    spec: FieldSpec, year_data: _YearData, sessions: list[dt.date], y0: dt.date, y1: dt.date
+) -> pl.DataFrame | None:
     p = spec.params
+    part = year_data.actuals.get((p["measure"], p["pdicity"]))
+    if part is None or part.is_empty():
+        return None
     rows = (
-        est["actuals"].filter((pl.col("measure") == p["measure"]) & (pl.col("pdicity") == p["pdicity"])
-                              & (pl.col("anndats") >= y0 - _days(ACTUAL_STALE_DAYS + 1)))
-        .with_columns(_avail()).filter(pl.col("avail") <= y1)
+        part.filter(pl.col("anndats") >= y0 - _days(ACTUAL_STALE_DAYS + 1))
         .select("sec_id", "avail", "anndats", "pends", pl.col("value").cast(pl.Float64).alias("v"))
-        .collect()
     )
     if rows.is_empty():
         return None
@@ -176,30 +284,28 @@ def _actual_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1:
 
 
 def _guidance_group_long(
-    group: list[FieldSpec], est, sessions: list[dt.date], y0: dt.date, y1: dt.date
+    group: list[FieldSpec], year_data: _YearData, sessions: list[dt.date], y0: dt.date, y1: dt.date
 ) -> Iterator[tuple[FieldSpec, pl.DataFrame]]:
     measure, pdicity = group[0].params["measure"], group[0].params["pdicity"]
+    g_rows = year_data.guidance.get((measure, pdicity))
+    if g_rows is None or g_rows.is_empty():
+        return
     stats = list(dict.fromkeys(s.params["stat"] for s in group))
     pair = [pl.col("val_1"), pl.col("val_2")]
     stat_exprs = {
         "mid": pl.mean_horizontal(*pair), "min": pl.min_horizontal(*pair), "max": pl.max_horizontal(*pair),
     }
     val_cols = [stat_exprs[st].cast(pl.Float64).alias(st) for st in stats]
-    act = _actual_avail(est, measure, pdicity, y0, y1).with_columns(
+    act = year_data.actual_avail(measure, pdicity).with_columns(
         pl.col("pends").dt.year().alias("prd_yr"), pl.col("pends").dt.month().alias("prd_mon")
     ).group_by("sec_id", "prd_yr", "prd_mon").agg(pl.col("act_avail").min())
     rows = (
-        est["guidance"].filter((pl.col("measure") == measure) & (pl.col("pdicity") == pdicity)
-                               & pl.col("prd_yr").is_not_null() & pl.col("prd_mon").is_not_null())
-        .with_columns(_avail(), pl.date(pl.col("prd_yr"), pl.col("prd_mon"), 1).dt.month_end().alias("period_end"))
-        .filter((pl.col("avail") <= y1) & (pl.col("period_end") >= y0 - _days(ACTUAL_STALE_DAYS)))
-        .join(act, on=["sec_id", "prd_yr", "prd_mon"], how="left")
+        g_rows.join(act, on=["sec_id", "prd_yr", "prd_mon"], how="left")
         .with_columns(
             pl.coalesce("act_avail", pl.col("period_end") + pl.duration(days=ACTUAL_STALE_DAYS)).alias("expire")
         )
         .filter(pl.col("expire") > y0)
         .select("sec_id", "avail", "anndats", "period_end", "expire", *val_cols)
-        .collect()
     )
     if rows.is_empty():
         return
@@ -227,20 +333,17 @@ def _guidance_group_long(
         yield spec, long.select("date", "sec_id", pl.col(st).alias(spec.id))
 
 
-def _guidance_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
-    return next((df for _, df in _guidance_group_long([spec], est, sessions, y0, y1)), None)
-
-
-def _flag_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: dt.date) -> pl.DataFrame | None:
+def _flag_long(
+    spec: FieldSpec, year_data: _YearData, sessions: list[dt.date], y0: dt.date, y1: dt.date
+) -> pl.DataFrame | None:
     p = spec.params
+    part = year_data.detail.get((p["measure"],))
+    if part is None or part.is_empty():
+        return None
     fpi = str(p["fpi"])
     key = ["sec_id", "analys", "estimator", "fpedats"]
     rows = (
-        est["detail"].filter((pl.col("measure") == p["measure"]) & (pl.col("fpedats") >= y0 - _days(250)))
-        .with_columns(_avail()).filter(pl.col("avail") <= y1)
-        .select("sec_id", "analys", "estimator", "fpedats", "anndats", "avail", "fpi", "value")
-        .collect()
-        .sort([*key, "anndats", "avail"])
+        part.sort([*key, "anndats", "avail"])
         .with_columns(pl.col("value").shift(1).over(key).alias("prev"), pl.int_range(pl.len()).over(key).alias("n"))
         .with_columns(
             pl.when(pl.col("n") == 0).then(1.0)
@@ -256,7 +359,7 @@ def _flag_long(spec: FieldSpec, est, sessions: list[dt.date], y0: dt.date, y1: d
 
 
 _BUILDERS = {
-    "ibes_stat": _stat_long, "ibes_actual": _actual_long, "ibes_guidance": _guidance_long, "ibes_flag": _flag_long,
+    "ibes_stat": _stat_group_long, "ibes_actual": _actual_long, "ibes_guidance": _guidance_group_long, "ibes_flag": _flag_long,
 }
 
 
@@ -316,14 +419,17 @@ def build_anl4(
     specs = [s for s in specs if s.family not in skipped]
     stat_groups: dict[tuple[str, str], list[FieldSpec]] = defaultdict(list)
     guid_groups: dict[tuple[str, str], list[FieldSpec]] = defaultdict(list)
-    other_specs: list[FieldSpec] = []
+    actual_specs: list[FieldSpec] = []
+    flag_specs: list[FieldSpec] = []
     for spec in specs:
         if spec.family == "ibes_stat":
             stat_groups[(spec.params["measure"], str(spec.params["fpi"]))].append(spec)
         elif spec.family == "ibes_guidance":
             guid_groups[(spec.params["measure"], spec.params["pdicity"])].append(spec)
+        elif spec.family == "ibes_actual":
+            actual_specs.append(spec)
         else:
-            other_specs.append(spec)
+            flag_specs.append(spec)
     written: dict[str, None] = {}
     for year in years:
         y0, y1 = dt.date(year, 1, 1), dt.date(year, 12, 31)
@@ -331,9 +437,10 @@ def build_anl4(
         if not sessions:
             log.info("%d: no sessions, skipped", year)
             continue
+        year_data = _preload_year(est, stat_groups, guid_groups, actual_specs, flag_specs, y0, y1)
         for group in stat_groups.values():
             emitted: set[str] = set()
-            for spec, long in _stat_group_long(group, est, sessions, y0, y1):
+            for spec, long in _stat_group_long(group, year_data, sessions, y0, y1):
                 emitted.add(spec.id)
                 _write_spec(spec, long, year, out_root, inputs, commit, built_at, written)
             for spec in group:
@@ -341,17 +448,48 @@ def build_anl4(
                     log.warning("%s: no estimates rows for %d; no file written", spec.id, year)
         for group in guid_groups.values():
             emitted = set()
-            for spec, long in _guidance_group_long(group, est, sessions, y0, y1):
+            for spec, long in _guidance_group_long(group, year_data, sessions, y0, y1):
                 emitted.add(spec.id)
                 _write_spec(spec, long, year, out_root, inputs, commit, built_at, written)
             for spec in group:
                 if spec.id not in emitted:
                     log.warning("%s: no estimates rows for %d; no file written", spec.id, year)
-        for spec in other_specs:
-            long = _BUILDERS[spec.family](spec, est, sessions, y0, y1)
+        for spec in actual_specs:
+            long = _actual_long(spec, year_data, sessions, y0, y1)
             _write_spec(spec, long, year, out_root, inputs, commit, built_at, written)
+        for spec in flag_specs:
+            long = _flag_long(spec, year_data, sessions, y0, y1)
+            _write_spec(spec, long, year, out_root, inputs, commit, built_at, written)
+        del year_data
         log.info("%d: %d fields written so far", year, len(written))
     return [s.id for s in specs if s.id in written]
+
+
+def _parse_year_file(path: Path) -> int | None:
+    stem = path.stem
+    if not stem.startswith("year="):
+        return None
+    suffix = stem[5:]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def _table_files(est_dir: Path, table: str) -> list[tuple[int, Path]]:
+    table_dir = est_dir / table
+    if not table_dir.is_dir():
+        return []
+    files: list[tuple[int, Path]] = []
+    for p in table_dir.glob("year=*.parquet"):
+        y = _parse_year_file(p)
+        if y is not None:
+            files.append((y, p))
+    files.sort()
+    return files
+
+
+def _prune_table_files(table: str, files: list[tuple[int, Path]], year: int) -> list[Path]:
+    if table == "consensus":
+        return [p for y, p in files if year - 1 <= y <= year]
+    return [p for y, p in files if y <= year]
 
 
 def build_features_anl4(client: LakeClient, years: range = DEFAULT_YEARS, fields: set[str] | None = None) -> list[str]:
@@ -363,15 +501,23 @@ def build_features_anl4(client: LakeClient, years: range = DEFAULT_YEARS, fields
         if s.dataset == DATASET and s.family in FAMILIES and (fields is None or s.id in fields)
     ]
     est_dir = Path(client.mirror(EST_PREFIX))
-    est = {
-        n: pl.scan_parquet(str(est_dir / n / "year=*.parquet"), hive_partitioning=False)
-        for n in TABLES if any((est_dir / n).glob("year=*.parquet"))
-    }
+    needed_tables = [t for t in TABLES if any(t in FAMILY_TABLES[s.family] for s in specs)]
+    table_files = {n: files for n in needed_tables if (files := _table_files(est_dir, n))}
+    empty_schemas: dict[str, pl.Schema] = {}
     client.mirror(CALENDAR_KEY)
     calendar = pl.read_parquet(client.local_path(CALENDAR_KEY))["date"].sort().to_list()
     out_root = client.local_path(UPLOAD_PREFIX.rstrip("/"))
     names: dict[str, None] = {}
     for year in years:
+        est: dict[str, pl.LazyFrame] = {}
+        for n, files in table_files.items():
+            selected = _prune_table_files(n, files, year)
+            if selected:
+                est[n] = pl.scan_parquet([str(p) for p in selected], hive_partitioning=False)
+            else:
+                if n not in empty_schemas:
+                    empty_schemas[n] = pl.scan_parquet(str(files[0][1]), hive_partitioning=False).collect_schema()
+                est[n] = pl.LazyFrame(schema=empty_schemas[n])
         built = build_anl4(est, specs, calendar, out_root, range(year, year + 1))
         uploads = []
         for field in built:
