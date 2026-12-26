@@ -226,13 +226,13 @@ def test_build_features_option9_calls_at_tenors_once_per_year(tmp_path: Path, mo
                "oi_x_strike_plus_mid", "oi_x_strike_minus_mid"], orient="row").write_parquet(agg_dir / "part-0.parquet")
 
     calls: list[tuple[tuple[int, ...], tuple[str, ...]]] = []
-    real_at_tenors = opt9.at_tenors
+    real_iter_tenors = opt9.iter_tenors
 
     def _spy(e, tenors=TENORS, metrics=METRICS):
         calls.append((tenors, metrics))
-        return real_at_tenors(e, tenors, metrics)
+        return real_iter_tenors(e, tenors, metrics)
 
-    monkeypatch.setattr(opt9, "at_tenors", _spy)
+    monkeypatch.setattr(opt9, "iter_tenors", _spy)
     lake = _FakeLake(tmp_path)
     want = {"pcr_oi_30", "pcr_oi_60", "call_breakeven_30"}
     written = build_features_option9(lake, years=range(2022, 2023), fields=want)
@@ -259,3 +259,34 @@ def test_carry_fills_up_to_the_limit_and_across_the_year_boundary():
     assert w["1"].to_list() == [None, 2.0, 2.0, 2.0, None, None]
     assert w["2"].to_list() == [5.0, 5.0, None, None, None, None]  # carried from last year, 2 sessions
 
+
+
+def test_at_tenors_handles_float_nan_and_unsigned_dte() -> None:
+    from alphalab.build.features_option9 import at_tenors, iter_tenors
+
+    e_float = pl.DataFrame(
+        {
+            "sec_id": [1, 1, 1],
+            "date": [dt.date(2024, 1, 2)] * 3,
+            "dte": [10.0, float("nan"), 30.0],
+            "pcr_oi": [1.0, 999.0, 3.0],
+        }
+    )
+    got = at_tenors(e_float, tenors=(20,), metrics=("pcr_oi",))
+    assert got["pcr_oi_20"].to_list() == [pytest.approx(2.0)]
+
+    e_uint = pl.DataFrame(
+        {
+            "sec_id": [1, 1],
+            "date": [dt.date(2024, 1, 2)] * 2,
+            "dte": pl.Series([20, 40], dtype=pl.UInt32),
+            "pcr_oi": [1.0, 3.0],
+        }
+    )
+    got_u = at_tenors(e_uint, tenors=(10, 30), metrics=("pcr_oi",))
+    assert got_u["pcr_oi_10"].to_list() == [pytest.approx(1.0)]
+    assert got_u["pcr_oi_30"].to_list() == [pytest.approx(2.0)]
+
+    streamed = dict(iter_tenors(e_uint, tenors=(10, 30), metrics=("pcr_oi",)))
+    assert streamed[10]["pcr_oi_10"].to_list() == [pytest.approx(1.0)]
+    assert streamed[30]["pcr_oi_30"].to_list() == [pytest.approx(2.0)]
