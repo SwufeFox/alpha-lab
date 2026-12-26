@@ -3068,3 +3068,25 @@ class TestLagAndWindowBounds:
         check_non_positive_d()
         check_valid_d()
 
+
+
+def test_if_else_aliased_boolean_cond_and_then_branch() -> None:
+    """When cond and then_ alias the same Boolean DataFrame, bool extraction must not corrupt then_ or output dtype."""
+    from alphalab.dsl.operators.logical import if_else
+
+    cond = pl.DataFrame(
+        {
+            "Date": pl.date_range(date(2024, 1, 1), date(2024, 1, 4), eager=True),
+            "A": [True, False, None, True],
+            "B": [False, True, False, None],
+        }
+    )
+    out = if_else(cond, cond, 1.0)
+    assert out.schema["A"] == pl.Float64
+    assert out.schema["B"] == pl.Float64
+    assert out["A"].to_list() == [1.0, 1.0, 1.0, 1.0]
+    assert out["B"].to_list() == [1.0, 1.0, 1.0, 1.0]
+    # Also test distinct false branch to distinguish True (1.0) from False/null (2.5)
+    out2 = if_else(cond, cond, 2.5)
+    assert out2["A"].to_list() == [1.0, 2.5, 2.5, 1.0]
+    assert out2["B"].to_list() == [2.5, 1.0, 2.5, 2.5]
