@@ -12,7 +12,7 @@ import polars as pl
 import polars.selectors as cs
 
 from alphalab.dsl.operators import _numba_kernels as kernels
-from alphalab.dsl.operators._elementwise import rolling_scale, rolling_zscore
+from alphalab.dsl.operators._elementwise import rolling_zscore
 from alphalab.dsl.validation import validate_int_param
 
 
@@ -214,9 +214,6 @@ def ts_zscore(x: pl.DataFrame, d: int) -> pl.DataFrame:
 
 def ts_scale(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
     """Scale to [constant, 1+constant] based on rolling min/max (partial windows, min 2)."""
-    fast = rolling_scale(x, d, constant)
-    if fast is not None:
-        return fast
     date_col = x.columns[0]
     if len(x.columns) == 1:
         return x.select(pl.first())

@@ -617,17 +617,12 @@ def _book(w: np.ndarray, ret: np.ndarray, fill: np.ndarray | None, lag: int, fir
     fill_lag = lag if lagged_vwap else 0
     turnover_lag = lag if fill is not None and not lagged_vwap else 0
     pnl = np.zeros(n)
-    buffer = np.empty((min(n, _BOOK_ROWS + 1), k))
     if return_lag < n:
-        if n - return_lag == 1 and n > 1:
-            buffer[0] = 0.0
-            buffer[1] = w[0]
-            pnl[return_lag] = np.einsum("ij,ij->i", buffer[:2], ret[return_lag - 1:n])[1]
-        else:
-            np.einsum("ij,ij->i", w[:n - return_lag], ret[return_lag:n], out=pnl[return_lag:])
+        np.einsum("ij,ij->i", w[:n - return_lag], ret[return_lag:n], out=pnl[return_lag:])
 
     traded = np.empty(n)
     initial = first - turnover_lag
+    buffer = np.empty((min(n, _BOOK_ROWS + 1), k))
     for a, b in _blocks(n, _BOOK_ROWS):
         changes = buffer[:b - a]
         start = max(1, a)
@@ -637,13 +632,7 @@ def _book(w: np.ndarray, ret: np.ndarray, fill: np.ndarray | None, lag: int, fir
         if fill is not None and a + fill_lag < n:
             stop = min(b, n - fill_lag)
             rows = slice(a + fill_lag, stop + fill_lag)
-            if stop - a == 1 and n > 1:
-                pair = np.empty((2, k), dtype=changes.dtype)
-                pair[0] = 0.0
-                pair[1] = changes[0]
-                pnl[rows] += np.einsum("ij,ij->i", pair, fill[a + fill_lag - 1:stop + fill_lag])[1:]
-            else:
-                pnl[rows] += np.einsum("ij,ij->i", changes[:stop - a], fill[rows])
+            pnl[rows] += np.einsum("ij,ij->i", changes[:stop - a], fill[rows])
         if a <= initial < b:
             changes[initial - a] = w[initial]
         traded[a:b] = np.abs(changes, out=changes).sum(axis=1)

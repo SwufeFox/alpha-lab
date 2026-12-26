@@ -4492,782 +4492,186 @@ def _next_pow2(n: int) -> int:
 
 
 @njit(cache=True, inline="always")
-def _resync_window_stats_ring_nonull(
+def _resync_zscore_ring(
     win: np.ndarray,
+    vj: np.ndarray,
+    has_nulls: bool,
     mask: int,
     start: int,
     end: int,
 ) -> tuple[float, float, float]:
     """Exact two-pass centered mean, sum of squared deviations, and sample std (ddof=1) from ring buffer."""
-    cnt = end - start
-    s = 0.0
-    for k in range(start, end):
-        s += win[k & mask]
-    mean = s / cnt
-    ss = 0.0
-    max_adx = 0.0
-    for k in range(start, end):
-        dx = win[k & mask] - mean
-        adx = abs(dx)
-        if adx > max_adx:
-            max_adx = adx
-        ss += dx * dx
-    if np.isfinite(ss):
-        std = np.sqrt(ss / (cnt - 1))
-        return mean, ss, std
-    if max_adx == 0.0 or not np.isfinite(max_adx):
-        return mean, np.nan, np.nan
-    inv_scale = 1.0 / max_adx
-    ss_scaled = 0.0
-    for k in range(start, end):
-        ds = (win[k & mask] - mean) * inv_scale
-        ss_scaled += ds * ds
-    std = max_adx * np.sqrt(ss_scaled / (cnt - 1))
-    return mean, np.inf, std
-
-
-@njit(cache=True, inline="always")
-def _resync_window_stats_ring_with_nulls(
-    win: np.ndarray,
-    vj: np.ndarray,
-    mask: int,
-    start: int,
-    end: int,
-) -> tuple[float, float, float]:
-    """Exact two-pass centered mean, sum of squared deviations, and sample std skipping nulls."""
     cnt = 0
     s = 0.0
     for k in range(start, end):
-        if vj[k]:
+        if (not has_nulls) or vj[k]:
             s += win[k & mask]
             cnt += 1
     mean = s / cnt
     ss = 0.0
     max_adx = 0.0
     for k in range(start, end):
-        if vj[k]:
+        if (not has_nulls) or vj[k]:
             dx = win[k & mask] - mean
             adx = abs(dx)
             if adx > max_adx:
                 max_adx = adx
             ss += dx * dx
     if np.isfinite(ss):
-        std = np.sqrt(ss / (cnt - 1))
-        return mean, ss, std
+        return mean, ss, np.sqrt(ss / (cnt - 1))
     if max_adx == 0.0 or not np.isfinite(max_adx):
         return mean, np.nan, np.nan
     inv_scale = 1.0 / max_adx
     ss_scaled = 0.0
     for k in range(start, end):
-        if vj[k]:
+        if (not has_nulls) or vj[k]:
             ds = (win[k & mask] - mean) * inv_scale
             ss_scaled += ds * ds
-    std = max_adx * np.sqrt(ss_scaled / (cnt - 1))
-    return mean, np.inf, std
+    return mean, np.inf, max_adx * np.sqrt(ss_scaled / (cnt - 1))
 
 
 @njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def rolling_zscore_f64_nonull(
-    values: np.ndarray,
-    d: int,
-    out: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Single-pass parallel rolling z-score (ddof=1, min_samples=2) safe for in-place out == values."""
-    n_cols, n_rows = values.shape
-    n_bytes = (n_rows + 7) >> 3
-    valid = np.full((n_cols, n_bytes), np.uint8(0xFF), dtype=np.uint8)
-    null_counts = np.ones(n_cols, dtype=np.int64) if n_rows > 0 else np.zeros(n_cols, dtype=np.int64)
-    if n_rows == 0:
-        return valid, null_counts
-
-    d_eff = d if d < n_rows else n_rows
-    cap = _next_pow2(d_eff)
-    mask = cap - 1
-    resync_interval = max(d * 4, 64)
-
-    for j in prange(n_cols):
-        valid[j, 0] = np.uint8(0xFE)
-        xj = values[j]
-        oj = out[j]
-        v0 = xj[0]
-        oj[0] = 0.0
-        if n_rows == 1:
-            continue
-
-        win = np.empty(cap, dtype=np.float64)
-        win[0] = v0
-        if np.isfinite(v0):
-            shift = v0
-            sum_dx = 0.0
-            sum_dx2 = 0.0
-            peak_dx2 = 0.0
-            nonfinite = 0
-            need_resync = False
-        else:
-            shift = 0.0
-            sum_dx = 0.0
-            sum_dx2 = 0.0
-            peak_dx2 = 0.0
-            nonfinite = 1
-            need_resync = True
-        steps = 0
-
-        for i in range(1, n_rows):
-            start = i - d + 1 if i >= d else 0
-            cnt = i - start + 1
-
-            if i >= d:
-                v_old = win[(i - d) & mask]
-                if np.isfinite(v_old):
-                    dx_old = v_old - shift
-                    sum_dx -= dx_old
-                    sum_dx2 -= dx_old * dx_old
-                else:
-                    nonfinite -= 1
-                    if nonfinite == 0:
-                        need_resync = True
-
-            v = xj[i]
-            win[i & mask] = v
-            if np.isfinite(v):
-                dx = v - shift
-                sum_dx += dx
-                sum_dx2 += dx * dx
-                if sum_dx2 > peak_dx2:
-                    peak_dx2 = sum_dx2
-            else:
-                nonfinite += 1
-                need_resync = True
-
-            if nonfinite > 0:
-                oj[i] = np.nan
-            else:
-                steps += 1
-                if need_resync or steps >= resync_interval or not np.isfinite(sum_dx2):
-                    mean, ss, std = _resync_window_stats_ring_nonull(win, mask, start, i + 1)
-                    shift = mean
-                    sum_dx = 0.0
-                    sum_dx2 = ss
-                    peak_dx2 = ss
-                    need_resync = False
-                    steps = 0
-                    oj[i] = (v - mean) / std
-                elif peak_dx2 == 0.0:
-                    oj[i] = np.nan
-                else:
-                    mean_dx = sum_dx / cnt
-                    ss = sum_dx2 - sum_dx * mean_dx
-                    if ss <= 1e-4 * peak_dx2:
-                        mean, ss, std = _resync_window_stats_ring_nonull(win, mask, start, i + 1)
-                        shift = mean
-                        sum_dx = 0.0
-                        sum_dx2 = ss
-                        peak_dx2 = ss
-                        steps = 0
-                        oj[i] = (v - mean) / std
-                    else:
-                        mean = shift + mean_dx
-                        std = np.sqrt(ss / (cnt - 1))
-                        oj[i] = (v - mean) / std
-
-    return valid, null_counts
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def rolling_zscore_f64_with_nulls(
+def rolling_zscore_f64(
     values: np.ndarray,
     in_valid: np.ndarray,
+    has_nulls: bool,
     d: int,
+    n_threads: int,
     out: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Single-pass parallel rolling z-score (ddof=1, min_samples=2) preserving Polars nulls vs IEEE NaN."""
+    """Single-pass parallel rolling z-score (ddof=1, min_samples=2) safe for in-place out == values.
+
+    Uses a single pre-allocated per-worker ring buffer (zero per-column heap allocations inside
+    ``prange``), emits canonical Arrow validity bitmaps (trailing padding bits past ``n_rows`` are
+    always 0), and preserves exact IEEE 754 / Polars division semantics on underflow.
+    """
     n_cols, n_rows = values.shape
     n_bytes = (n_rows + 7) >> 3
     full_bytes = n_rows >> 3
     valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
-    null_counts = np.empty(n_cols, dtype=np.int64)
-    if n_rows == 0:
+    null_counts = np.zeros(n_cols, dtype=np.int64)
+    if n_rows == 0 or n_cols == 0:
         return valid, null_counts
 
     d_eff = d if d < n_rows else n_rows
     cap = _next_pow2(d_eff)
     mask = cap - 1
     resync_interval = max(d * 4, 64)
+    n_chunks = n_threads if n_threads < n_cols else n_cols
+    if n_chunks < 1:
+        n_chunks = 1
+    scratch = np.empty((n_chunks, cap), dtype=np.float64)
 
-    for j in prange(n_cols):
-        xj = values[j]
-        vj = in_valid[j]
-        oj = out[j]
-        win = np.empty(cap, dtype=np.float64)
-        nc = 0
-        cnt = 0
-        nonfinite = 0
-        shift = 0.0
-        has_shift = False
-        sum_dx = 0.0
-        sum_dx2 = 0.0
-        peak_dx2 = 0.0
-        need_resync = False
-        steps = 0
+    for tid in prange(n_chunks):
+        win = scratch[tid]
+        j_start = (tid * n_cols) // n_chunks
+        j_end = ((tid + 1) * n_cols) // n_chunks
+        for j in range(j_start, j_end):
+            xj = values[j]
+            oj = out[j]
+            vj = in_valid[j] if has_nulls else in_valid[0]
+            nc = 0
+            cnt = 0
+            nonfinite = 0
+            shift = 0.0
+            has_shift = False
+            sum_dx = 0.0
+            sum_dx2 = 0.0
+            peak_dx2 = 0.0
+            need_resync = False
+            steps = 0
 
-        for byte_idx in range(n_bytes):
-            base = byte_idx << 3
-            end_i = base + 8 if byte_idx < full_bytes else n_rows
-            vmask = np.uint8(0)
+            for byte_idx in range(n_bytes):
+                base = byte_idx << 3
+                end_i = base + 8 if byte_idx < full_bytes else n_rows
+                vmask = np.uint8(0)
 
-            for k in range(end_i - base):
-                i = base + k
-                start = i - d + 1 if i >= d else 0
+                for k in range(end_i - base):
+                    i = base + k
+                    start = i - d + 1 if i >= d else 0
 
-                if i >= d and vj[i - d]:
-                    cnt -= 1
-                    v_old = win[(i - d) & mask]
-                    if np.isfinite(v_old):
-                        dx_old = v_old - shift
-                        sum_dx -= dx_old
-                        sum_dx2 -= dx_old * dx_old
-                    else:
-                        nonfinite -= 1
-                        if nonfinite == 0:
-                            need_resync = True
-                    if cnt == 0:
-                        has_shift = False
-                        sum_dx = 0.0
-                        sum_dx2 = 0.0
-                        peak_dx2 = 0.0
-                        need_resync = False
+                    if i >= d and ((not has_nulls) or vj[i - d]):
+                        cnt -= 1
+                        v_old = win[(i - d) & mask]
+                        if np.isfinite(v_old):
+                            dx_old = v_old - shift
+                            sum_dx -= dx_old
+                            sum_dx2 -= dx_old * dx_old
+                        else:
+                            nonfinite -= 1
+                            if nonfinite == 0:
+                                need_resync = True
+                        if cnt == 0:
+                            has_shift = False
+                            sum_dx = 0.0
+                            sum_dx2 = 0.0
+                            peak_dx2 = 0.0
+                            need_resync = False
 
-                if not vj[i]:
-                    nc += 1
-                    oj[i] = 0.0
-                    continue
+                    if has_nulls and not vj[i]:
+                        nc += 1
+                        oj[i] = 0.0
+                        continue
 
-                cnt += 1
-                v = xj[i]
-                win[i & mask] = v
-                if np.isfinite(v):
-                    if not has_shift:
-                        shift = v
-                        has_shift = True
-                        sum_dx = 0.0
-                        sum_dx2 = 0.0
-                        peak_dx2 = 0.0
-                    else:
-                        dx = v - shift
-                        sum_dx += dx
-                        sum_dx2 += dx * dx
-                        if sum_dx2 > peak_dx2:
-                            peak_dx2 = sum_dx2
-                else:
-                    nonfinite += 1
-                    need_resync = True
-
-                if cnt < 2:
-                    nc += 1
-                    oj[i] = 0.0
-                else:
-                    vmask |= np.uint8(1 << k)
-                    if nonfinite > 0:
-                        oj[i] = np.nan
-                    else:
-                        steps += 1
-                        if need_resync or steps >= resync_interval or not np.isfinite(sum_dx2):
-                            mean, ss, std = _resync_window_stats_ring_with_nulls(win, vj, mask, start, i + 1)
-                            shift = mean
+                    cnt += 1
+                    v = xj[i]
+                    win[i & mask] = v
+                    if np.isfinite(v):
+                        if not has_shift:
+                            shift = v
                             has_shift = True
                             sum_dx = 0.0
-                            sum_dx2 = ss
-                            peak_dx2 = ss
-                            need_resync = False
-                            steps = 0
-                            oj[i] = (v - mean) / std
-                        elif peak_dx2 == 0.0:
+                            sum_dx2 = 0.0
+                            peak_dx2 = 0.0
+                        else:
+                            dx = v - shift
+                            sum_dx += dx
+                            sum_dx2 += dx * dx
+                            if sum_dx2 > peak_dx2:
+                                peak_dx2 = sum_dx2
+                    else:
+                        nonfinite += 1
+                        need_resync = True
+
+                    if cnt < 2:
+                        nc += 1
+                        oj[i] = 0.0
+                    else:
+                        vmask |= np.uint8(1 << k)
+                        if nonfinite > 0:
                             oj[i] = np.nan
                         else:
-                            mean_dx = sum_dx / cnt
-                            ss = sum_dx2 - sum_dx * mean_dx
-                            if ss <= 1e-4 * peak_dx2:
-                                mean, ss, std = _resync_window_stats_ring_with_nulls(win, vj, mask, start, i + 1)
+                            steps += 1
+                            if need_resync or steps >= resync_interval or not np.isfinite(sum_dx2):
+                                mean, ss, std = _resync_zscore_ring(win, vj, has_nulls, mask, start, i + 1)
                                 shift = mean
                                 has_shift = True
                                 sum_dx = 0.0
                                 sum_dx2 = ss
                                 peak_dx2 = ss
+                                need_resync = False
                                 steps = 0
                                 oj[i] = (v - mean) / std
+                            elif peak_dx2 == 0.0 and sum_dx == 0.0 and v == shift:
+                                oj[i] = np.nan
                             else:
-                                mean = shift + mean_dx
-                                std = np.sqrt(ss / (cnt - 1))
-                                oj[i] = (v - mean) / std
+                                mean_dx = sum_dx / cnt
+                                ss = sum_dx2 - sum_dx * mean_dx
+                                if peak_dx2 == 0.0 or ss <= 1e-4 * peak_dx2:
+                                    mean, ss, std = _resync_zscore_ring(win, vj, has_nulls, mask, start, i + 1)
+                                    shift = mean
+                                    has_shift = True
+                                    sum_dx = 0.0
+                                    sum_dx2 = ss
+                                    peak_dx2 = ss
+                                    steps = 0
+                                    oj[i] = (v - mean) / std
+                                else:
+                                    mean = shift + mean_dx
+                                    std = np.sqrt(ss / (cnt - 1))
+                                    oj[i] = (v - mean) / std
 
-            valid[j, byte_idx] = vmask
-        null_counts[j] = nc
-
-    return valid, null_counts
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def rolling_scale_f64_nonull(
-    values: np.ndarray,
-    d: int,
-    constant: float,
-    has_constant: bool,
-    out: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Single-pass parallel rolling min/max scale (min_samples=2) via van Herk / Gil-Werman blocks."""
-    n_cols, n_rows = values.shape
-    n_bytes = (n_rows + 7) >> 3
-    valid = np.full((n_cols, n_bytes), np.uint8(0xFF), dtype=np.uint8)
-    null_counts = np.ones(n_cols, dtype=np.int64) if n_rows > 0 else np.zeros(n_cols, dtype=np.int64)
-    if n_rows == 0:
-        return valid, null_counts
-
-    for j in prange(n_cols):
-        valid[j, 0] = np.uint8(0xFE)
-        xj = values[j]
-        oj = out[j]
-        v0 = xj[0]
-        oj[0] = 0.0
-        if n_rows == 1:
-            continue
-
-        if d >= n_rows:
-            cur_min = v0
-            cur_max = v0
-            for i in range(1, n_rows):
-                v = xj[i]
-                if v != v or cur_min != cur_min:
-                    cur_min = np.nan
-                    cur_max = np.nan
-                    oj[i] = np.nan
-                else:
-                    if v < cur_min:
-                        cur_min = v
-                    if v > cur_max:
-                        cur_max = v
-                    val = (v - cur_min) / (cur_max - cur_min)
-                    if has_constant:
-                        val += constant
-                    oj[i] = val
-            continue
-
-        prev_block = np.empty(d, dtype=np.float64)
-        suff_min = np.empty(d, dtype=np.float64)
-        suff_max = np.empty(d, dtype=np.float64)
-
-        # First partial block [0, d)
-        prev_block[0] = v0
-        cur_min = v0
-        cur_max = v0
-        for i in range(1, d):
-            v = xj[i]
-            prev_block[i] = v
-            if v != v or cur_min != cur_min:
-                cur_min = np.nan
-                cur_max = np.nan
-                oj[i] = np.nan
-            else:
-                if v < cur_min:
-                    cur_min = v
-                if v > cur_max:
-                    cur_max = v
-                val = (v - cur_min) / (cur_max - cur_min)
-                if has_constant:
-                    val += constant
-                oj[i] = val
-
-        # Subsequent blocks [b, min(b + d, n_rows))
-        b = d
-        while b < n_rows:
-            # Backward suffix scan over previous block [b - d, b)
-            s_min = prev_block[d - 1]
-            s_max = s_min
-            suff_min[d - 1] = s_min
-            suff_max[d - 1] = s_max
-            for k in range(d - 2, 0, -1):
-                v = prev_block[k]
-                if v != v or s_min != s_min:
-                    s_min = np.nan
-                    s_max = np.nan
-                else:
-                    if v < s_min:
-                        s_min = v
-                    if v > s_max:
-                        s_max = v
-                suff_min[k] = s_min
-                suff_max[k] = s_max
-
-            # Forward prefix scan over current block [b, block_end)
-            block_end = b + d if b + d < n_rows else n_rows
-            v = xj[b]
-            prev_block[0] = v
-            p_min = v
-            p_max = v
-            smin = suff_min[1]
-            smax = suff_max[1]
-            if p_min != p_min or smin != smin:
-                oj[b] = np.nan
-            else:
-                rmin = p_min if p_min < smin else smin
-                rmax = p_max if p_max > smax else smax
-                val = (v - rmin) / (rmax - rmin)
-                if has_constant:
-                    val += constant
-                oj[b] = val
-
-            for k in range(1, block_end - b):
-                i = b + k
-                v = xj[i]
-                prev_block[k] = v
-                if v != v or p_min != p_min:
-                    p_min = np.nan
-                    p_max = np.nan
-                else:
-                    if v < p_min:
-                        p_min = v
-                    if v > p_max:
-                        p_max = v
-                if k < d - 1:
-                    smin = suff_min[k + 1]
-                    smax = suff_max[k + 1]
-                    if p_min != p_min or smin != smin:
-                        oj[i] = np.nan
-                    else:
-                        rmin = p_min if p_min < smin else smin
-                        rmax = p_max if p_max > smax else smax
-                        val = (v - rmin) / (rmax - rmin)
-                        if has_constant:
-                            val += constant
-                        oj[i] = val
-                else:
-                    if p_min != p_min:
-                        oj[i] = np.nan
-                    else:
-                        val = (v - p_min) / (p_max - p_min)
-                        if has_constant:
-                            val += constant
-                        oj[i] = val
-            b += d
-
-    return valid, null_counts
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def rolling_scale_f64_with_nulls(
-    values: np.ndarray,
-    in_valid: np.ndarray,
-    d: int,
-    constant: float,
-    has_constant: bool,
-    out: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Single-pass parallel rolling min/max scale (min_samples=2) preserving Polars nulls vs IEEE NaN."""
-    n_cols, n_rows = values.shape
-    n_bytes = (n_rows + 7) >> 3
-    full_bytes = n_rows >> 3
-    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
-    null_counts = np.empty(n_cols, dtype=np.int64)
-    if n_rows == 0:
-        return valid, null_counts
-
-    d_eff = d if d < n_rows else n_rows
-    cap = _next_pow2(d_eff)
-    mask = cap - 1
-
-    for j in prange(n_cols):
-        xj = values[j]
-        vj = in_valid[j]
-        oj = out[j]
-        win = np.empty(cap, dtype=np.float64)
-        min_dq = np.empty(cap, dtype=np.int64)
-        max_dq = np.empty(cap, dtype=np.int64)
-        min_head = 0
-        min_tail = 0
-        max_head = 0
-        max_tail = 0
-        nan_count = 0
-        cnt = 0
-        nc = 0
-
-        for byte_idx in range(n_bytes):
-            base = byte_idx << 3
-            end_i = base + 8 if byte_idx < full_bytes else n_rows
-            vmask = np.uint8(0)
-
-            for k in range(end_i - base):
-                i = base + k
-
-                if i >= d and vj[i - d]:
-                    old_i = i - d
-                    cnt -= 1
-                    v_old = win[old_i & mask]
-                    if v_old != v_old:
-                        nan_count -= 1
-                    else:
-                        if min_head < min_tail and min_dq[min_head & mask] == old_i:
-                            min_head += 1
-                        if max_head < max_tail and max_dq[max_head & mask] == old_i:
-                            max_head += 1
-
-                if not vj[i]:
-                    nc += 1
-                    oj[i] = 0.0
-                    continue
-
-                cnt += 1
-                v = xj[i]
-                win[i & mask] = v
-                if v != v:
-                    nan_count += 1
-                else:
-                    while min_head < min_tail and win[min_dq[(min_tail - 1) & mask] & mask] >= v:
-                        min_tail -= 1
-                    min_dq[min_tail & mask] = i
-                    min_tail += 1
-
-                    while max_head < max_tail and win[max_dq[(max_tail - 1) & mask] & mask] <= v:
-                        max_tail -= 1
-                    max_dq[max_tail & mask] = i
-                    max_tail += 1
-
-                if cnt < 2:
-                    nc += 1
-                    oj[i] = 0.0
-                else:
-                    vmask |= np.uint8(1 << k)
-                    if nan_count > 0:
-                        oj[i] = np.nan
-                    else:
-                        rmin = win[min_dq[min_head & mask] & mask]
-                        rmax = win[max_dq[max_head & mask] & mask]
-                        val = (v - rmin) / (rmax - rmin)
-                        if has_constant:
-                            val += constant
-                        oj[i] = val
-
-            valid[j, byte_idx] = vmask
-        null_counts[j] = nc
-
-    return valid, null_counts
-
-
-@register_jitable(inline="always")
-def _signed_pow_ieee(x: float, y: float) -> float:
-    """Fused sign(x) * |x|^y preserving exact Polars / IEEE 754 semantics."""
-    if x > 0.0:
-        return _pow_ieee(x, y)
-    if x < 0.0:
-        return -_pow_ieee(-x, y)
-    return x * _pow_ieee(abs(x), y)
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def elementwise_signed_power_f64_nonull(
-    a: np.ndarray,
-    b: np.ndarray,
-    out: np.ndarray,
-) -> None:
-    """Parallel fused sign(a) * |a|^b for Float64 inputs with no Polars nulls."""
-    n_cols, n_rows = a.shape
-    for j in prange(n_cols):
-        aj = a[j]
-        bj = b[j]
-        oj = out[j]
-        for i in range(n_rows):
-            oj[i] = _signed_pow_ieee(aj[i], bj[i])
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def elementwise_signed_power_f64_with_nulls(
-    a: np.ndarray,
-    a_valid: np.ndarray,
-    has_a_valid: bool,
-    b: np.ndarray,
-    b_valid: np.ndarray,
-    has_b_valid: bool,
-    out: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Parallel fused sign(a) * |a|^b preserving Polars null vs IEEE NaN."""
-    n_cols, n_rows = a.shape
-    n_bytes = (n_rows + 7) >> 3
-    full_bytes = n_rows >> 3
-    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
-    null_counts = np.empty(n_cols, dtype=np.int64)
-
-    for j in prange(n_cols):
-        aj = a[j]
-        bj = b[j]
-        oj = out[j]
-        nc = 0
-        for byte_idx in range(n_bytes):
-            base = byte_idx << 3
-            end_i = base + 8 if byte_idx < full_bytes else n_rows
-            vmask = np.uint8(0)
-            for k in range(end_i - base):
-                i = base + k
-                va = a_valid[j, i] if has_a_valid else True
-                vb = b_valid[j, i] if has_b_valid else True
-                if va and vb:
-                    vmask |= np.uint8(1 << k)
-                    oj[i] = _signed_pow_ieee(aj[i], bj[i])
-                else:
-                    nc += 1
-                    oj[i] = 0.0
-            valid[j, byte_idx] = vmask
-        null_counts[j] = nc
-
-    return valid, null_counts
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def elementwise_signed_power_scalar_exp_f64_nonull(
-    a: np.ndarray,
-    y: float,
-    out: np.ndarray,
-) -> None:
-    """Parallel fused sign(a) * |a|^y for DataFrame base and scalar exponent without nulls."""
-    n_cols, n_rows = a.shape
-    if y == 0.5:
-        for j in prange(n_cols):
-            aj = a[j]
-            oj = out[j]
-            for i in range(n_rows):
-                x = aj[i]
-                if x > 0.0:
-                    oj[i] = np.sqrt(x)
-                elif x < 0.0:
-                    oj[i] = -np.sqrt(-x)
-                else:
-                    oj[i] = x
-    elif y == 2.0:
-        for j in prange(n_cols):
-            aj = a[j]
-            oj = out[j]
-            for i in range(n_rows):
-                x = aj[i]
-                oj[i] = x * abs(x)
-    elif y == 1.0:
-        for j in prange(n_cols):
-            aj = a[j]
-            oj = out[j]
-            for i in range(n_rows):
-                oj[i] = aj[i]
-    elif y == 0.0:
-        for j in prange(n_cols):
-            aj = a[j]
-            oj = out[j]
-            for i in range(n_rows):
-                x = aj[i]
-                if x > 0.0:
-                    oj[i] = 1.0
-                elif x < 0.0:
-                    oj[i] = -1.0
-                else:
-                    oj[i] = x
-    elif y == -1.0:
-        for j in prange(n_cols):
-            aj = a[j]
-            oj = out[j]
-            for i in range(n_rows):
-                x = aj[i]
-                if x > 0.0 or x < 0.0:
-                    oj[i] = 1.0 / x
-                else:
-                    oj[i] = np.nan
-    else:
-        for j in prange(n_cols):
-            aj = a[j]
-            oj = out[j]
-            for i in range(n_rows):
-                oj[i] = _signed_pow_ieee(aj[i], y)
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def elementwise_signed_power_scalar_exp_f64_with_nulls(
-    a: np.ndarray,
-    a_valid: np.ndarray,
-    y: float,
-    out: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Parallel fused sign(a) * |a|^y for DataFrame base and scalar exponent preserving nulls."""
-    n_cols, n_rows = a.shape
-    n_bytes = (n_rows + 7) >> 3
-    full_bytes = n_rows >> 3
-    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
-    null_counts = np.empty(n_cols, dtype=np.int64)
-
-    for j in prange(n_cols):
-        aj = a[j]
-        avj = a_valid[j]
-        oj = out[j]
-        nc = 0
-        for byte_idx in range(n_bytes):
-            base = byte_idx << 3
-            end_i = base + 8 if byte_idx < full_bytes else n_rows
-            vmask = np.uint8(0)
-            for k in range(end_i - base):
-                i = base + k
-                if avj[i]:
-                    vmask |= np.uint8(1 << k)
-                    oj[i] = _signed_pow_ieee(aj[i], y)
-                else:
-                    nc += 1
-                    oj[i] = 0.0
-            valid[j, byte_idx] = vmask
-        null_counts[j] = nc
-
-    return valid, null_counts
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def elementwise_signed_power_scalar_base_f64_nonull(
-    sx: float,
-    ax: float,
-    b: np.ndarray,
-    out: np.ndarray,
-) -> None:
-    """Parallel fused sign(x) * |x|^b for scalar base and DataFrame exponent without nulls."""
-    n_cols, n_rows = b.shape
-    for j in prange(n_cols):
-        bj = b[j]
-        oj = out[j]
-        for i in range(n_rows):
-            oj[i] = sx * _pow_ieee(ax, bj[i])
-
-
-@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
-def elementwise_signed_power_scalar_base_f64_with_nulls(
-    sx: float,
-    ax: float,
-    b: np.ndarray,
-    b_valid: np.ndarray,
-    out: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Parallel fused sign(x) * |x|^b for scalar base and DataFrame exponent preserving nulls."""
-    n_cols, n_rows = b.shape
-    n_bytes = (n_rows + 7) >> 3
-    full_bytes = n_rows >> 3
-    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
-    null_counts = np.empty(n_cols, dtype=np.int64)
-
-    for j in prange(n_cols):
-        bj = b[j]
-        bvj = b_valid[j]
-        oj = out[j]
-        nc = 0
-        for byte_idx in range(n_bytes):
-            base = byte_idx << 3
-            end_i = base + 8 if byte_idx < full_bytes else n_rows
-            vmask = np.uint8(0)
-            for k in range(end_i - base):
-                i = base + k
-                if bvj[i]:
-                    vmask |= np.uint8(1 << k)
-                    oj[i] = sx * _pow_ieee(ax, bj[i])
-                else:
-                    nc += 1
-                    oj[i] = 0.0
-            valid[j, byte_idx] = vmask
-        null_counts[j] = nc
+                valid[j, byte_idx] = vmask
+            null_counts[j] = nc
 
     return valid, null_counts
