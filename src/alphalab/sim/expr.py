@@ -16,7 +16,7 @@ import textwrap
 from collections.abc import Iterable
 
 from alphalab.dsl import AlphaParseError, operators
-from alphalab.dsl.parser import SafeEvaluator, _BINARY_OPS, _BUILTINS, _UNARY_OPS
+from alphalab.dsl.parser import SafeEvaluator, _BINARY_OPS, _BUILTINS, _UNARY_OPS, _validate_ast_limits
 
 BRAIN_TO_LOCAL = {
     "ts_std_dev": "ts_std", "and": "and_", "or": "or_", "not": "not_",
@@ -516,11 +516,16 @@ def check_expression(
     Static only: wrong argument counts or types show only when the expression is evaluated.
     """
     try:
+        tree = _tree(expr)
         depth = tree_depth(expr)
     except AlphaParseError as e:
         return [str(e)]
     if depth > MAX_DEPTH:
         return [f"nested {depth} levels deep (at most {MAX_DEPTH})"]
+    try:
+        _validate_ast_limits(tree, max_depth=MAX_DEPTH)
+    except AlphaParseError as e:
+        return [str(e)]
     syntax = non_brain_syntax(expr)
     problems = []
     if syntax:

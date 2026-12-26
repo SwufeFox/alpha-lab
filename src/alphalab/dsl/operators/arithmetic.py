@@ -45,28 +45,32 @@ def _check_scalar_int(value: int) -> int:
     return value
 
 
-def _check_scalar_result(value: int | float) -> int | float:
-    """Validate that a scalar value is bounded and finite, preserving int/bool types."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return _check_scalar_int(value)
-    if not math.isfinite(value):
-        raise OverflowError("Scalar arithmetic result is not finite")
-    return value
-
-
 def _bounded_scalar_binop(
     op: Callable[[Any, Any], Any],
     left: int | float,
     right: int | float,
 ) -> int | float:
-    """Execute a scalar binary arithmetic op with pre- and post-magnitude checks."""
+    """Execute a scalar binary arithmetic op with pre- and post-magnitude checks.
+
+    Rejects oversized Python ints and finite-input float64 overflows, while preserving IEEE semantics
+    when a caller explicitly passes NaN or +/-inf.
+    """
     if isinstance(left, int) and not isinstance(left, bool):
         _check_scalar_int(left)
     if isinstance(right, int) and not isinstance(right, bool):
         _check_scalar_int(right)
-    return _check_scalar_result(op(left, right))
+    inputs_finite = (
+        (isinstance(left, int) or math.isfinite(left))
+        and (isinstance(right, int) or math.isfinite(right))
+    )
+    result = op(left, right)
+    if isinstance(result, bool):
+        return result
+    if isinstance(result, int):
+        return _check_scalar_int(result)
+    if inputs_finite and not math.isfinite(result):
+        raise OverflowError("Scalar arithmetic result is not finite")
+    return result
 
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
@@ -183,7 +187,8 @@ def multiply(*args: pl.DataFrame | float | int, filter: bool = False) -> pl.Data
 
     for arg in args:
         if isinstance(arg, (int, float)):
-            _check_scalar_result(arg)
+            if isinstance(arg, int) and not isinstance(arg, bool):
+                _check_scalar_int(arg)
             if df_result is None:
                 pending_scalar = (
                     arg

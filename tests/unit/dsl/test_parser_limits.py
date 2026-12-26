@@ -233,3 +233,31 @@ class TestAstNodeAndStatementLimits:
         with pytest.raises(AlphaParseError):
             _simulation_expression(expr)
 
+
+
+def test_multiply_preserves_nan_and_inf_float_scalars() -> None:
+    """Explicit NaN/inf float scalars follow IEEE arithmetic instead of raising OverflowError."""
+    import math
+    from alphalab.dsl.operators.arithmetic import multiply
+
+    df = pl.DataFrame({"Date": [1, 2], "A": [2.0, -3.0]})
+    out_nan = multiply(df, float("nan"))
+    assert all(math.isnan(v) for v in out_nan["A"].to_list())
+
+    out_inf = multiply(df, float("inf"))
+    assert out_inf["A"].to_list() == [float("inf"), float("-inf")]
+
+    assert math.isnan(multiply(2.0, float("nan")))
+
+
+def test_check_expression_enforces_ast_node_and_statement_limits() -> None:
+    from alphalab.dsl.parser import MAX_AST_NODES, MAX_AST_STATEMENTS
+    from alphalab.sim.expr import check_expression
+
+    too_many_stmts = "; ".join(f"x{i} = close" for i in range(MAX_AST_STATEMENTS + 1)) + "; x0"
+    problems = check_expression(too_many_stmts, fields=["close"], operators=["rank"])
+    assert problems and "statements" in problems[0]
+
+    too_many_nodes = "add(" + ", ".join(["close"] * (MAX_AST_NODES // 2 + 50)) + ")"
+    problems_n = check_expression(too_many_nodes, fields=["close"], operators=["add"])
+    assert problems_n and "AST nodes" in problems_n[0]
