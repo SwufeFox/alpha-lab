@@ -147,3 +147,39 @@ class TestUniverse:
 
         assert c._universe_cache == {}
         assert c._universe_sid_cache == {}
+
+    def test_universe_cache_invalidates_on_file_rebuild_and_clear_cache(
+        self, test_data_dir: Path, client: AlphaLabClient
+    ) -> None:
+        """Rewriting the universe parquet file invalidates both symbol and sid caches."""
+        import os
+
+        uni_path = test_data_dir / "data" / "meta" / "universe" / "top3000.parquet"
+        assert client.universe("top3000") == ["AAPL", "MSFT", "GOOGL", "META"]
+        sid_before = client._resolve_sid_to_symbol(None, "top3000", date(2024, 1, 2))
+        assert sid_before is not None and "AAPL" in sid_before.values()
+
+        pl.DataFrame({"symbol": ["AAPL", "MSFT"]}).write_parquet(uni_path)
+        st = uni_path.stat()
+        os.utime(uni_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        assert client.universe("top3000") == ["AAPL", "MSFT"]
+        sid_after = client._resolve_sid_to_symbol(None, "top3000", date(2024, 1, 2))
+        assert sid_after is not None and set(sid_after.values()) <= {"AAPL", "MSFT"}
+
+        client.clear_cache()
+        assert len(client._universe_cache) == 0
+        assert len(client._universe_sid_cache) == 0
+
+    def test_universe_sid_cache_is_bounded_lru(self, client: AlphaLabClient) -> None:
+        """_universe_sid_cache evicts least-recently-used (universe, as_of) entries."""
+        from datetime import timedelta
+        from alphalab.api.client import _UNIVERSE_SID_CACHE_MAX
+
+        base = date(2024, 1, 1)
+        for i in range(_UNIVERSE_SID_CACHE_MAX + 5):
+            client._resolve_sid_to_symbol(None, "top3000", base + timedelta(days=i))
+
+        assert len(client._universe_sid_cache) == _UNIVERSE_SID_CACHE_MAX
+        assert ("top3000", base) not in client._universe_sid_cache
+        assert ("top3000", base + timedelta(days=_UNIVERSE_SID_CACHE_MAX + 4)) in client._universe_sid_cache

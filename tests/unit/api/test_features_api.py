@@ -2,7 +2,9 @@
 
 import pytest
 import polars as pl
+from collections import OrderedDict
 from datetime import date
+import threading
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
 
@@ -58,8 +60,9 @@ class TestFeaturesAPI:
         client._security_master = mock_sm
         client._calendar_master = Mock()
         client._max_concurrency = 10
+        client._cache_lock = threading.Lock()
         client._universe_cache = {}
-        client._universe_sid_cache = {}
+        client._universe_sid_cache = OrderedDict()
 
         return client
 
@@ -402,8 +405,9 @@ class TestFeaturesAPI:
         )
         client._security_master = mock_sm
         client._calendar_master = Mock()
+        client._cache_lock = threading.Lock()
         client._universe_cache = {}
-        client._universe_sid_cache = {}
+        client._universe_sid_cache = OrderedDict()
 
         date_st = st.dates(min_value=date(2024, 1, 1), max_value=date(2024, 1, 15))
 
@@ -506,8 +510,9 @@ class TestQueryAPI:
         client._security_master = mock_sm
         client._calendar_master = Mock()
         client._max_concurrency = 10
+        client._cache_lock = threading.Lock()
         client._universe_cache = {}
-        client._universe_sid_cache = {}
+        client._universe_sid_cache = OrderedDict()
 
         return client
 
