@@ -936,3 +936,24 @@ class TestUniverseManagerTop3000LocalPath:
         assert results == [["AAA"], ["AAA"]]
         assert manager.alpaca_fetcher.recent_daily_ticks.call_count == 2
 
+
+
+def test_rank_top_3000_tie_order_and_null_alpaca_mean() -> None:
+    import logging
+    import polars as pl
+    from unittest.mock import Mock
+    from alphalab.data.universe.manager import UniverseManager
+
+    um = UniverseManager.__new__(UniverseManager)
+    um.logger = Mock(spec=logging.Logger)
+    um.alpaca_fetcher = Mock()
+    um.alpaca_fetcher.recent_daily_ticks.return_value = {
+        "NULLS": pl.DataFrame({"close": [None], "volume": [None]}, schema={"close": pl.Float64, "volume": pl.Float64}),
+        "TIE_B": pl.DataFrame({"close": [50.0], "volume": [100.0]}),
+        "TIE_A": pl.DataFrame({"close": [50.0], "volume": [100.0]}),
+    }
+
+    adv_map = um._calculate_adv_from_alpaca("2025-01-31", ["NULLS", "TIE_B", "TIE_A"])
+    assert "NULLS" not in adv_map
+    assert um._rank_top_3000(adv_map, ordered_symbols=["TIE_B", "TIE_A"]) == ["TIE_B", "TIE_A"]
+    assert um._rank_top_3000(adv_map, ordered_symbols=["TIE_A", "TIE_B"]) == ["TIE_A", "TIE_B"]

@@ -301,8 +301,14 @@ class UniverseManager:
         adv_map: Dict[str, float] = {}
         for symbol, df in recent_data.items():
             if len(df) > 0:
-                adv_map[symbol] = (df['close'] * df['volume']).mean()
+                adv = (df['close'] * df['volume']).mean()
+                if adv is not None:
+                    adv_map[symbol] = adv
         return adv_map
+
+    def supports_local_batch(self) -> bool:
+        """Return True when local ticks and security_master are available for multi-month batching."""
+        return hasattr(self, 'security_master') and self._verify_ticks_exist()
 
     def _rank_top_3000(
         self,
@@ -314,13 +320,13 @@ class UniverseManager:
             liquidity_data = [
                 {'symbol': sym, 'avg_dollar_vol': adv_map[sym]}
                 for sym in dict.fromkeys(ordered_symbols)
-                if sym in adv_map and adv_map[sym] > 0
+                if sym in adv_map and adv_map[sym] is not None and adv_map[sym] > 0
             ]
         else:
             liquidity_data = [
                 {'symbol': sym, 'avg_dollar_vol': adv}
                 for sym, adv in adv_map.items()
-                if adv > 0
+                if adv is not None and adv > 0
             ]
 
         if len(liquidity_data) == 0:
@@ -330,7 +336,7 @@ class UniverseManager:
         liquidity_df = (
             pl.DataFrame(liquidity_data)
             .filter(pl.col('avg_dollar_vol') > 1000)
-            .sort('avg_dollar_vol', descending=True)
+            .sort('avg_dollar_vol', descending=True, maintain_order=True)
             .head(3000)
         )
 
@@ -366,8 +372,7 @@ class UniverseManager:
         if not requests:
             return []
 
-        use_local = hasattr(self, 'security_master') and self._verify_ticks_exist()
-        if not use_local:
+        if not self.supports_local_batch():
             return [
                 self._rank_top_3000(self._calculate_adv_from_alpaca(day, symbols))
                 for day, symbols, _source in requests
@@ -406,12 +411,13 @@ class UniverseManager:
 
         # Group (req_idx, symbol) by security_id so each ticks.parquet is scanned once
         sid_tasks: Dict[int, List[Tuple[int, str]]] = {}
-        for req_idx, (day, symbols, _source) in enumerate(requests):
+        for req_idx, (_day, symbols, _source) in enumerate(requests):
             if window_idx_bounds_by_req[req_idx] is None:
                 continue
+            end_date_str = end_dates[req_idx].strftime("%Y-%m-%d")
             for sym in symbols:
                 try:
-                    sid = self.security_master.get_security_id(sym, day)
+                    sid = self.security_master.get_security_id(sym, end_date_str)
                 except ValueError:
                     continue
                 sid_tasks.setdefault(sid, []).append((req_idx, sym))

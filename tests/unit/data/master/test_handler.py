@@ -313,3 +313,54 @@ class TestTop3000Handler:
         assert [c.kwargs["month"] for c in pub_calls] == [1, 2]
         assert all(c.kwargs["symbols"] == ["AAPL"] for c in pub_calls)
 
+
+
+def test_upload_range_alpaca_fallback_publishes_incrementally_before_later_error(tmp_path):
+    """When local ticks are absent, each month publishes immediately instead of buffering all months."""
+    import polars as pl
+    from alphalab.data.universe.manager import UniverseManager
+
+    um = UniverseManager.__new__(UniverseManager)
+    um.logger = Mock(spec=logging.Logger)
+    um.security_master = Mock()
+    um.alpaca_fetcher = Mock()
+
+    calls = 0
+
+    def fetch_side_effect(symbols, end_day):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("rate limit")
+        return {"AAPL": pl.DataFrame({"close": [200.0], "volume": [1000.0]})}
+
+    um.alpaca_fetcher.recent_daily_ticks.side_effect = fetch_side_effect
+    um.load_symbols_for_year = Mock(return_value=["AAPL"])
+
+    calendar = Mock()
+    calendar.load_trading_days.side_effect = lambda y, m: [f"{y}-{m:02d}-28"] if m in (1, 2) else []
+    validator = Mock()
+    validator.top_3000_exists.return_value = False
+    publishers = Mock()
+    publishers.publish_top_3000.return_value = {"status": "success"}
+
+    handler = Top3000Handler(
+        data_publishers=publishers,
+        data_collectors=Mock(),
+        universe_manager=um,
+        validator=validator,
+        calendar=calendar,
+        logger=Mock(spec=logging.Logger),
+        alpaca_start_year=2025,
+    )
+
+    with patch.dict("os.environ", {"LOCAL_STORAGE_PATH": str(tmp_path)}):
+        with patch("alphalab.data.master.handler.dt") as mock_dt:
+            mock_dt.date.today.return_value = dt.date(2025, 12, 31)
+            mock_dt.datetime = dt.datetime
+            with pytest.raises(RuntimeError, match="rate limit"):
+                handler.upload_year(2025)
+
+    # Month 1 was already published before month 2 failed
+    assert publishers.publish_top_3000.call_count == 1
+    assert publishers.publish_top_3000.call_args.kwargs["month"] == 1

@@ -55,14 +55,33 @@ class Top3000Handler(BaseHandler):
         """Upload top 3000 symbols for all months in a single year."""
         return self.upload_range(year, year, overwrite, auto_resolve)
 
-    def _supports_batch(self) -> bool:
-        """Return True if universe_manager provides get_top_3000_batch."""
-        um = self.universe_manager
-        if callable(getattr(type(um), "get_top_3000_batch", None)):
-            return True
-        return "get_top_3000_batch" in getattr(um, "__dict__", {}) and callable(
-            um.__dict__["get_top_3000_batch"]
+    def _use_local_batch(self) -> bool:
+        """Use multi-month local batching only when the universe manager reports local ticks are available."""
+        check = getattr(self.universe_manager, "supports_local_batch", None)
+        return callable(check) and check() is True
+
+    def _publish_month(
+        self,
+        year: int,
+        month: int,
+        as_of: str,
+        top_3000: List[str],
+        source: str,
+    ) -> None:
+        result = self.publishers.publish_top_3000(
+            year=year,
+            month=month,
+            as_of=as_of,
+            symbols=top_3000,
+            source=source,
         )
+        if result['status'] == 'success':
+            self.stats['success'] += 1
+        elif result['status'] == 'skipped':
+            self.stats['skipped'] += 1
+        else:
+            self.stats['failed'] += 1
+            self.logger.error(f"Failed {year}-{month:02d}: {result.get('error')}")
 
     def upload_range(
         self,
@@ -133,7 +152,7 @@ class Top3000Handler(BaseHandler):
                 pending.append((year, month, as_of, symbols, source))
 
             if pending:
-                if self._supports_batch():
+                if self._use_local_batch():
                     batch_requests = [
                         (as_of, symbols, source)
                         for _, _, as_of, symbols, source in pending
@@ -143,34 +162,19 @@ class Top3000Handler(BaseHandler):
                         calendar=self.calendar,
                         auto_resolve=auto_resolve,
                     )
+                    for (year, month, as_of, _symbols, source), top_3000 in zip(
+                        pending, top_3000_list
+                    ):
+                        self._publish_month(year, month, as_of, top_3000, source)
+                        progress.advance(task)
                 else:
-                    top_3000_list = [
-                        self.universe_manager.get_top_3000(
+                    # Publish each month immediately so Alpaca fallback / non-batch runs preserve crash recovery.
+                    for year, month, as_of, symbols, source in pending:
+                        top_3000 = self.universe_manager.get_top_3000(
                             as_of, symbols, source, auto_resolve=auto_resolve
                         )
-                        for _, _, as_of, symbols, source in pending
-                    ]
-
-                for (year, month, as_of, _symbols, source), top_3000 in zip(
-                    pending, top_3000_list
-                ):
-                    result = self.publishers.publish_top_3000(
-                        year=year,
-                        month=month,
-                        as_of=as_of,
-                        symbols=top_3000,
-                        source=source
-                    )
-
-                    if result['status'] == 'success':
-                        self.stats['success'] += 1
-                    elif result['status'] == 'skipped':
-                        self.stats['skipped'] += 1
-                    else:
-                        self.stats['failed'] += 1
-                        self.logger.error(f"Failed {year}-{month:02d}: {result.get('error')}")
-
-                    progress.advance(task)
+                        self._publish_month(year, month, as_of, top_3000, source)
+                        progress.advance(task)
         elapsed = time.time() - start_time
         print(
             f"Downloading top3000... done "
