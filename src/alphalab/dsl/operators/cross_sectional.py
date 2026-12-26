@@ -8,6 +8,8 @@ All operators work row-wise across symbols at each date:
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Literal
 
 import numpy as np
@@ -16,6 +18,7 @@ from numba import njit
 
 from alphalab.dsl.operators._numba_kernels import (
     bucket_rows,
+    clean_inf_and_mask_f64,
     normalize_rows,
     quantile_transform_2d,
     scale_asymmetric_rows,
@@ -34,9 +37,42 @@ def _get_value_cols(df: pl.DataFrame) -> list[str]:
     return df.columns[1:]
 
 
+_ACTIVE_MEMBER_MASK: ContextVar[tuple[pl.DataFrame, np.ndarray] | None] = ContextVar(
+    "_ACTIVE_MEMBER_MASK", default=None,
+)
+
+
+@contextmanager
+def _member_mask_scope(target: pl.DataFrame, mask: np.ndarray):
+    """Scope a read-only 2D boolean universe mask to the next ``finite_values(target, ...)`` call."""
+    token = _ACTIVE_MEMBER_MASK.set((target, mask))
+    try:
+        yield
+        if target.height > 0 and target.width > 1 and _ACTIVE_MEMBER_MASK.get() is not None:
+            raise RuntimeError("operator exited _member_mask_scope without consuming the universe mask")
+    finally:
+        _ACTIVE_MEMBER_MASK.reset(token)
+
+
+def _clean_inf_and_mask(values: np.ndarray, mask: np.ndarray) -> None:
+    """In-place replace +-inf and non-member cells with NaN without allocating temporary masks."""
+    if values.size >= 16_384 and values.flags.c_contiguous and mask.flags.c_contiguous:
+        clean_inf_and_mask_f64(values, mask)
+    else:
+        values[np.isinf(values)] = np.nan
+        values[~mask] = np.nan
+
+
 def finite_values(df: pl.DataFrame, cols: list[str], *, order: Literal["fortran", "c"] = "c") -> np.ndarray:
     """Writable float64 matrix with null and +-inf treated as NaN."""
     values = df.select(pl.col(cols)).to_numpy(order=order, writable=True).astype(np.float64, copy=False)
+    active = _ACTIVE_MEMBER_MASK.get()
+    if active is not None:
+        target, mask = active
+        if df is target and values.shape == mask.shape:
+            _clean_inf_and_mask(values, mask)
+            _ACTIVE_MEMBER_MASK.set(None)
+            return values
     values[np.isinf(values)] = np.nan
     return values
 

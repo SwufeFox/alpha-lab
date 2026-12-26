@@ -123,7 +123,7 @@ class _FrameCache:
             self.frames.move_to_end(key)
             return found[0]
         frame = make()
-        size = frame.estimated_size()
+        size = frame.nbytes if isinstance(frame, np.ndarray) else frame.estimated_size()
         if self.max_bytes > 0 and size <= self.max_bytes and (self.max_entries is None or self.max_entries > 0):
             while self.frames and (
                 self.bytes + size > self.max_bytes
@@ -301,6 +301,7 @@ class FeatureStore:
         self._arrays = _LRU(_WINDOW_CACHE)  # aligned features and corporate-action multipliers
         self._frames = _FrameCache(frame_cache_bytes)  # ("f", field, start, end, adjust) -> DataFrame
         self._masks = _FrameCache(mask_cache_bytes)  # (universe, start, end) -> Boolean DataFrame
+        self._mask_arrays = _FrameCache(mask_cache_bytes, max_entries=_DERIVED_CACHE)  # (universe, start, end) -> bool ndarray
         self._inputs = _FrameCache(input_cache_bytes)  # prepared (shifted/masked) input DataFrames
         self._meta = _LRU(32)  # (start, end) -> (sessions, sec_ids)
         self._derived = _LRU(_DERIVED_CACHE)  # what the simulator computes once per window (``derived``)
@@ -328,6 +329,7 @@ class FeatureStore:
             self._frames.set_max_bytes(frame_bytes)
         if mask_bytes is not None:
             self._masks.set_max_bytes(mask_bytes)
+            self._mask_arrays.set_max_bytes(mask_bytes)
         if input_bytes is not None:
             self._inputs.set_max_bytes(input_bytes)
 
@@ -462,7 +464,7 @@ class FeatureStore:
             if reset_calendar:
                 view._pinned_calendar = None
             for cache in (view._uyears, view._urules, view._meta, view._arrays, view._frames,
-                          view._masks, view._inputs, view._derived):
+                          view._masks, view._mask_arrays, view._inputs, view._derived):
                 cache.clear()
 
     def _check_pin(self, rel: str, path: Path) -> None:
@@ -802,10 +804,9 @@ class FeatureStore:
             raise KeyError(f"unknown field {field!r}")
         if self.kind(field, start, end) == "VECTOR":
             raise TypeError(f"{field!r} is a VECTOR field: use load_vector (or wrap it in vec_avg / vec_sum)")
-        arr, dtype = self._array(field, start, end, keep=not self.lean if keep is None else keep, order="C")
-        if dtype != pl.Float64:
-            frame = self._frame(arr, start, end, dtype)
-            arr = frame.select(pl.exclude("date").cast(pl.Float64)).to_numpy()
+        arr, _ = self._array(field, start, end, keep=not self.lean if keep is None else keep, order="C")
+        if arr.dtype != np.float64:
+            arr = arr.astype(np.float64, copy=False)
         if last_row:
             arr = arr[-1:]
         if cols is not None:
@@ -1254,6 +1255,47 @@ class FeatureStore:
             known = f"its source covers through {cover}" if cover else f"there is no {meta.name} with a coverage_end"
             raise ValueError(f"universe {key} has no membership for a window whose last session is {end}: {known}")
 
+    def _resolve_universe(self, name: str, start: date, end: date, rule=None) -> tuple[str, list[int], bool]:
+        key = name.upper()
+        if key not in UNIVERSES:
+            raise KeyError(f"unknown universe {name!r}; valid: {', '.join(UNIVERSES)}")
+        years = self.session_years(start, end)
+        if key not in self._memory:
+            self._check_universe_inputs(key, years)
+        fallback = key not in self._memory and key not in RANKED_UNIVERSES
+        if fallback:
+            if len(days := self._sessions(start, end)):
+                self._check_coverage(key, days[-1].item())
+        elif key not in self._memory and rule is not None:
+            self._check_rule(key, years, rule)
+        return key, years, fallback
+
+    def _build_universe_mask(self, key: str, start: date, end: date, years: list[int], fallback: bool) -> np.ndarray:
+        sessions, cols = self._window(start, end)
+        mask = np.zeros((len(sessions), len(cols)), dtype=bool, order="C")
+        keep = not self.lean
+        for y in years:
+            u = self._uyear_or_previous(key, y, keep) if fallback else self._uyear(key, y, keep)
+            if u is None:
+                continue
+            ri, rok = _positions(u[0], sessions)
+            ci, cok = _positions(u[1], cols)
+            ok = rok & cok
+            mask[ri[ok], ci[ok]] = True
+        mask.setflags(write=False)
+        return mask
+
+    def universe_mask(self, name: str, start: date, end: date, rule=None) -> np.ndarray:
+        """Read-only 2D boolean membership mask of universe ``name`` on the window (sessions x columns).
+
+        Enforces the same universe validation, rule, and coverage checks as ``universe()``.
+        """
+        key, years, fallback = self._resolve_universe(name, start, end, rule=rule)
+        return self._mask_arrays.lookup(
+            (key, start, end),
+            lambda: self._build_universe_mask(key, start, end, years, fallback),
+        )
+
     def universe(self, name: str, start: date, end: date, rule=None) -> pl.DataFrame:
         """Boolean membership mask of universe ``name`` on the window (frame layout as ``load``).
 
@@ -1269,31 +1311,13 @@ class FeatureStore:
         The columns include securities in TOP3000 on at least one session of the window. A TOPSP500 member that
         never appears in TOP3000 during the window is omitted from the mask.
         """
-        key = name.upper()
-        if key not in UNIVERSES:
-            raise KeyError(f"unknown universe {name!r}; valid: {', '.join(UNIVERSES)}")
-        years = self.session_years(start, end)
-        if key not in self._memory:
-            self._check_universe_inputs(key, years)
-        fallback = key not in self._memory and key not in RANKED_UNIVERSES
-        if fallback:
-            if len(days := self._sessions(start, end)):
-                self._check_coverage(key, days[-1].item())
-        elif key not in self._memory and rule is not None:
-            self._check_rule(key, years, rule)
+        key, years, fallback = self._resolve_universe(name, start, end, rule=rule)
 
         def make():
-            sessions, cols = self._window(start, end)
-            mask = np.zeros((len(sessions), len(cols)), dtype=bool, order="F")
-            keep = not self.lean
-            for y in years:
-                u = self._uyear_or_previous(key, y, keep) if fallback else self._uyear(key, y, keep)
-                if u is None:
-                    continue
-                ri, rok = _positions(u[0], sessions)
-                ci, cok = _positions(u[1], cols)
-                ok = rok & cok
-                mask[ri[ok], ci[ok]] = True
+            mask = self._mask_arrays.lookup(
+                (key, start, end),
+                lambda: self._build_universe_mask(key, start, end, years, fallback),
+            )
             return self._frame(mask, start, end, pl.Boolean)
 
         return self._masks.lookup((key, start, end), make)
