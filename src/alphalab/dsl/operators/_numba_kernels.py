@@ -4507,3 +4507,189 @@ def elementwise_extreme_scalar_f64(
         null_counts[j] = nc
 
     return valid, null_counts
+
+
+@njit(cache=True, inline="always")
+def _resync_zscore_ring(
+    win: np.ndarray,
+    vj: np.ndarray,
+    has_nulls: bool,
+    mask: int,
+    start: int,
+    end: int,
+) -> tuple[float, float, float]:
+    """Exact two-pass centered mean, sum of squared deviations, and sample std (ddof=1) from ring buffer."""
+    cnt = 0
+    s = 0.0
+    for k in range(start, end):
+        if (not has_nulls) or vj[k]:
+            s += win[k & mask]
+            cnt += 1
+    mean = s / cnt
+    ss = 0.0
+    max_adx = 0.0
+    for k in range(start, end):
+        if (not has_nulls) or vj[k]:
+            dx = win[k & mask] - mean
+            adx = abs(dx)
+            if adx > max_adx:
+                max_adx = adx
+            ss += dx * dx
+    if np.isfinite(ss):
+        return mean, ss, np.sqrt(ss / (cnt - 1))
+    if max_adx == 0.0 or not np.isfinite(max_adx):
+        return mean, np.nan, np.nan
+    inv_scale = 1.0 / max_adx
+    ss_scaled = 0.0
+    for k in range(start, end):
+        if (not has_nulls) or vj[k]:
+            ds = (win[k & mask] - mean) * inv_scale
+            ss_scaled += ds * ds
+    return mean, np.inf, max_adx * np.sqrt(ss_scaled / (cnt - 1))
+
+
+@njit(parallel=True, cache=True, nogil=True, error_model="numpy")
+def rolling_zscore_f64(
+    values: np.ndarray,
+    in_valid: np.ndarray,
+    has_nulls: bool,
+    d: int,
+    n_threads: int,
+    out: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Single-pass parallel rolling z-score (ddof=1, min_samples=2) safe for in-place out == values.
+
+    Uses a single pre-allocated per-worker ring buffer (zero per-column heap allocations inside
+    ``prange``), emits canonical Arrow validity bitmaps (trailing padding bits past ``n_rows`` are
+    always 0), and preserves exact IEEE 754 / Polars division semantics on underflow.
+    """
+    n_cols, n_rows = values.shape
+    n_bytes = (n_rows + 7) >> 3
+    full_bytes = n_rows >> 3
+    valid = np.empty((n_cols, n_bytes), dtype=np.uint8)
+    null_counts = np.zeros(n_cols, dtype=np.int64)
+    if n_rows == 0 or n_cols == 0:
+        return valid, null_counts
+
+    d_eff = d if d < n_rows else n_rows
+    cap = _next_pow2(d_eff)
+    mask = cap - 1
+    resync_interval = max(d * 4, 64)
+    n_chunks = n_threads if n_threads < n_cols else n_cols
+    if n_chunks < 1:
+        n_chunks = 1
+    scratch = np.empty((n_chunks, cap), dtype=np.float64)
+
+    for tid in prange(n_chunks):
+        win = scratch[tid]
+        j_start = (tid * n_cols) // n_chunks
+        j_end = ((tid + 1) * n_cols) // n_chunks
+        for j in range(j_start, j_end):
+            xj = values[j]
+            oj = out[j]
+            vj = in_valid[j] if has_nulls else in_valid[0]
+            nc = 0
+            cnt = 0
+            nonfinite = 0
+            shift = 0.0
+            has_shift = False
+            sum_dx = 0.0
+            sum_dx2 = 0.0
+            peak_dx2 = 0.0
+            need_resync = False
+            steps = 0
+
+            for byte_idx in range(n_bytes):
+                base = byte_idx << 3
+                end_i = base + 8 if byte_idx < full_bytes else n_rows
+                vmask = np.uint8(0)
+
+                for k in range(end_i - base):
+                    i = base + k
+                    start = i - d + 1 if i >= d else 0
+
+                    if i >= d and ((not has_nulls) or vj[i - d]):
+                        cnt -= 1
+                        v_old = win[(i - d) & mask]
+                        if np.isfinite(v_old):
+                            dx_old = v_old - shift
+                            sum_dx -= dx_old
+                            sum_dx2 -= dx_old * dx_old
+                        else:
+                            nonfinite -= 1
+                            if nonfinite == 0:
+                                need_resync = True
+                        if cnt == 0:
+                            has_shift = False
+                            sum_dx = 0.0
+                            sum_dx2 = 0.0
+                            peak_dx2 = 0.0
+                            need_resync = False
+
+                    if has_nulls and not vj[i]:
+                        nc += 1
+                        oj[i] = 0.0
+                        continue
+
+                    cnt += 1
+                    v = xj[i]
+                    win[i & mask] = v
+                    if np.isfinite(v):
+                        if not has_shift:
+                            shift = v
+                            has_shift = True
+                            sum_dx = 0.0
+                            sum_dx2 = 0.0
+                            peak_dx2 = 0.0
+                        else:
+                            dx = v - shift
+                            sum_dx += dx
+                            sum_dx2 += dx * dx
+                            if sum_dx2 > peak_dx2:
+                                peak_dx2 = sum_dx2
+                    else:
+                        nonfinite += 1
+                        need_resync = True
+
+                    if cnt < 2:
+                        nc += 1
+                        oj[i] = 0.0
+                    else:
+                        vmask |= np.uint8(1 << k)
+                        if nonfinite > 0:
+                            oj[i] = np.nan
+                        else:
+                            steps += 1
+                            if need_resync or steps >= resync_interval or not np.isfinite(sum_dx2):
+                                mean, ss, std = _resync_zscore_ring(win, vj, has_nulls, mask, start, i + 1)
+                                shift = mean
+                                has_shift = True
+                                sum_dx = 0.0
+                                sum_dx2 = ss
+                                peak_dx2 = ss
+                                need_resync = False
+                                steps = 0
+                                oj[i] = (v - mean) / std
+                            elif peak_dx2 == 0.0 and sum_dx == 0.0 and v == shift:
+                                oj[i] = np.nan
+                            else:
+                                mean_dx = sum_dx / cnt
+                                ss = sum_dx2 - sum_dx * mean_dx
+                                if peak_dx2 == 0.0 or ss <= 1e-4 * peak_dx2:
+                                    mean, ss, std = _resync_zscore_ring(win, vj, has_nulls, mask, start, i + 1)
+                                    shift = mean
+                                    has_shift = True
+                                    sum_dx = 0.0
+                                    sum_dx2 = ss
+                                    peak_dx2 = ss
+                                    steps = 0
+                                    oj[i] = (v - mean) / std
+                                else:
+                                    mean = shift + mean_dx
+                                    std = np.sqrt(ss / (cnt - 1))
+                                    oj[i] = (v - mean) / std
+
+                valid[j, byte_idx] = vmask
+            null_counts[j] = nc
+
+    return valid, null_counts

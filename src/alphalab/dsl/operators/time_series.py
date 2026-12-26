@@ -12,7 +12,7 @@ import polars as pl
 import polars.selectors as cs
 
 from alphalab.dsl.operators import _numba_kernels as kernels
-from alphalab.dsl.operators._elementwise import reconstruct_float64
+from alphalab.dsl.operators._elementwise import reconstruct_float64, rolling_zscore
 from alphalab.dsl.operators._numba_kernels import _INT32_MAX
 from alphalab.dsl.validation import validate_int_param
 
@@ -210,6 +210,9 @@ def ts_count_nans(x: pl.DataFrame, d: int) -> pl.DataFrame:
 
 def ts_zscore(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Rolling z-score: (x - rolling_mean) / rolling_std (partial windows, min 2 for std)."""
+    fast = rolling_zscore(x, d)
+    if fast is not None:
+        return fast
     date_col = x.columns[0]
     vals = pl.exclude(date_col)
     return x.select(

@@ -864,3 +864,42 @@ def multi_extreme(args: tuple[Any, ...], *, largest: bool) -> pl.DataFrame:
         valid, nc = kernels.elementwise_extreme_scalar_f64(a, last, out, largest, False)
 
     return reconstruct_float64(date_series, value_cols, out, valid, nc)
+
+
+def rolling_zscore(df: pl.DataFrame, d: int) -> pl.DataFrame | None:
+    """Single-pass rolling z-score ``(x - rolling_mean) / rolling_std`` (ddof=1, min_samples=2).
+
+    Returns ``None`` when ``d < 2`` or when any value column would not produce ``pl.Float64``
+    in Polars (e.g. ``Float32`` or non-numeric columns) so the caller can fall back to Polars.
+    """
+    if isinstance(d, bool) or not isinstance(d, int) or d < 2:
+        return None
+    date_col = df.columns[0]
+    value_cols = df.columns[1:]
+    if not value_cols:
+        return df.select(date_col)
+
+    all_f64 = True
+    for dt in df.dtypes[1:]:
+        if not (dt == pl.Float64 or dt.is_integer()):
+            return None
+        if dt != pl.Float64:
+            all_f64 = False
+
+    date_series = df[date_col]
+    if df.height == 0:
+        return _empty_frame(date_series, value_cols, pl.Float64)
+
+    a, owns_a, a_valid = extract_float64_with_validity(
+        df, value_cols, aligned=True, all_float64=all_f64,
+    )
+    out = _writable_output_buffer(a, owns_a)
+    valid, nc = kernels.rolling_zscore_f64(
+        a,
+        _DUMMY_BOOL if a_valid is None else a_valid,
+        a_valid is not None,
+        d,
+        kernels.get_num_threads(),
+        out,
+    )
+    return reconstruct_float64(date_series, value_cols, out, valid, nc)
