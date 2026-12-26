@@ -475,6 +475,7 @@ class _InputsTracker:
 
     inputs: tuple[PoolView | None, str] | None = None
     seq: int = 0
+    verified_preloaded: tuple[PoolView, tuple[Others, Others]] | None = None
 
 
 def _check_run_inputs(state: RunState, tracker: _InputsTracker | None = None) -> tuple[PoolView | None, str] | None:
@@ -527,7 +528,8 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
         raise ValueError("preloaded correlation index requires both pool and view")
     cfg = load_config() if cfg is None else cfg
     fixed = _check_run_inputs(state, _inputs_tracker)
-    preloaded = pool_inputs is not None or _corr_index is not None
+    caller_pool_inputs = pool_inputs is not None
+    preloaded = caller_pool_inputs or _corr_index is not None
     if view is not None:
         if pool is None:
             raise ValueError("a pool view needs its pool")
@@ -559,11 +561,20 @@ def screen_generation(state: RunState, generation: Generation, snapshot: SearchS
                 pool_inputs = view.inputs(pool)
             except PoolMismatch as e:
                 raise IncompatibleCheckpoint(f"run {run_id} was screened against other pool data: {e}") from e
-    if view is not None and pool_inputs is not None:
-        try:
-            _check_preloaded(view, pool_inputs)
-        except PoolMismatch as e:
-            raise IncompatibleCheckpoint(f"run {run_id} was given mismatched preloaded pool inputs: {e}") from e
+    if caller_pool_inputs and view is not None and pool_inputs is not None:
+        already_verified = (
+            _inputs_tracker is not None
+            and _inputs_tracker.verified_preloaded is not None
+            and _inputs_tracker.verified_preloaded[0] == view
+            and _inputs_tracker.verified_preloaded[1] is pool_inputs
+        )
+        if not already_verified:
+            try:
+                _check_preloaded(view, pool_inputs)
+            except PoolMismatch as e:
+                raise IncompatibleCheckpoint(f"run {run_id} was given mismatched preloaded pool inputs: {e}") from e
+            if _inputs_tracker is not None:
+                _inputs_tracker.verified_preloaded = (view, pool_inputs)
     corr_index: PoolCorrIndex | None = _corr_index
     if view is not None and pool is not None and corr_index is None:
         against_inputs, submitted_inputs = view.inputs(pool) if pool_inputs is None else pool_inputs

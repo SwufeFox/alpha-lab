@@ -1086,3 +1086,75 @@ def test_accepts_signal_cache_checks_outer_wrapper_signature(snap):
     assert _accepts_signal_cache(StrictWrapper(snap)) is False
 
 
+def test_screen_generation_hashes_pool_digest_once_with_inputs_tracker_and_catches_changes(snap, tmp_path, monkeypatch):
+    from alphalab.brain.pool.admission import PoolCorrIndex
+    from alphalab.search import screening as screening_mod
+    from alphalab.search.screening import _InputsTracker
+
+    monkeypatch.setattr(SearchSnapshot, "simulate", _fake_simulate())
+    pool = Pool(tmp_path / "pool")
+    add_member(pool, _series(_pnl(2.0, 41)), status="pooled")
+    add_member(pool, _series(_pnl(2.2, 42)), status="submitted")
+
+    view = PoolView.of(pool)
+    pool_inputs = view.inputs(pool)
+    shared_index = PoolCorrIndex({**pool_inputs[0], **pool_inputs[1]})
+
+    digest_calls = [0]
+    orig_digest = screening_mod._digest
+
+    def spy_digest(against, submitted):
+        digest_calls[0] += 1
+        return orig_digest(against, submitted)
+
+    monkeypatch.setattr(screening_mod, "_digest", spy_digest)
+
+    tracker = _InputsTracker()
+    state = _run(snap, tmp_path / "tracked")
+    g1 = _snap_gen(snap, limit=2)
+    g2 = _snap_gen(snap, limit=4)
+
+    out1 = screen_generation(state, g1, snap, pool, cfg=CFG, view=view,
+                             pool_inputs=pool_inputs, _corr_index=shared_index,
+                             _inputs_tracker=tracker)
+    assert len(out1.results) == 2
+    assert digest_calls[0] == 1
+
+    # Second call with same tracker, view, and pool_inputs skips _check_preloaded
+    out2 = screen_generation(state, g2, snap, pool, cfg=CFG, view=view,
+                             pool_inputs=pool_inputs, _corr_index=shared_index,
+                             _inputs_tracker=tracker)
+    assert len(out2.results) == 4
+    assert digest_calls[0] == 1
+
+    # Different pool_inputs object with mismatched data still triggers _check_preloaded
+    tampered_against = {k: (pnl, sharpe + 1.0) for k, (pnl, sharpe) in pool_inputs[0].items()}
+    tampered_inputs = (tampered_against, pool_inputs[1])
+    with pytest.raises(IncompatibleCheckpoint, match="mismatched preloaded pool inputs"):
+        screen_generation(state, g2, snap, pool, cfg=CFG, view=view,
+                          pool_inputs=tampered_inputs, _corr_index=shared_index,
+                          _inputs_tracker=tracker)
+    assert digest_calls[0] == 2
+
+    # Different view with same tracker on the screened run still raises IncompatibleCheckpoint
+    other_view = PoolView(view.statuses, view.against, view.submitted, "deadbeef")
+    with pytest.raises(IncompatibleCheckpoint, match="another pool view"):
+        screen_generation(state, g1, snap, pool, cfg=CFG, view=other_view,
+                          pool_inputs=pool_inputs, _corr_index=shared_index,
+                          _inputs_tracker=tracker)
+
+    # Fresh tracker with verified_preloaded=(view, pool_inputs) still re-checks when view changes
+    view_tracker = _InputsTracker(verified_preloaded=(view, pool_inputs))
+    with pytest.raises(IncompatibleCheckpoint, match="mismatched preloaded pool inputs"):
+        screen_generation(_run(snap, tmp_path / "other-view"), g1, snap, pool, cfg=CFG, view=other_view,
+                          pool_inputs=pool_inputs, _corr_index=shared_index,
+                          _inputs_tracker=view_tracker)
+    assert digest_calls[0] == 3
+
+    # Direct call without pool_inputs hashes once during PoolView._load (no redundant _check_preloaded)
+    digest_calls[0] = 0
+    screen_generation(_run(snap, tmp_path / "direct"), g1, snap, pool, cfg=CFG)
+    assert digest_calls[0] == 1
+
+
+
