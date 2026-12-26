@@ -174,22 +174,27 @@ def ts_product(x: pl.DataFrame, d: int) -> pl.DataFrame:
 def ts_count_nans(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Count missing values (Polars null and floating-point NaN) in rolling window of d periods."""
     date_col = x.columns[0]
-    if all(dt.is_float() for dt in x.dtypes[1:]):
+    value_dtypes = x.dtypes[1:]
+    if all(dt.is_float() for dt in value_dtypes):
         vals = pl.exclude(date_col)
         return x.select(
             pl.first(),
-            (vals.is_null() | vals.is_nan())
-            .cast(pl.Int64)
-            .rolling_sum(window_size=d, min_samples=1),
+            (vals.is_null() | vals.is_nan()).cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
         )
-    float_cols = cs.float() - cs.by_name(date_col)
-    other_cols = cs.exclude(date_col) - cs.float()
-    return x.with_columns(
-        (float_cols.is_null() | float_cols.is_nan())
-        .cast(pl.Int64)
-        .rolling_sum(window_size=d, min_samples=1),
-        other_cols.is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
+    if not any(dt.is_float() for dt in value_dtypes):
+        vals = pl.exclude(date_col)
+        return x.select(
+            pl.first(),
+            vals.is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
+        )
+    floats = cs.float() - cs.by_name(date_col)
+    others = cs.exclude(date_col) - cs.float()
+    res = x.select(
+        pl.first(),
+        (floats.is_null() | floats.is_nan()).cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
+        others.is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
     )
+    return pl.DataFrame({c: res.get_column(c) for c in x.columns})
 
 
 def ts_zscore(x: pl.DataFrame, d: int) -> pl.DataFrame:
