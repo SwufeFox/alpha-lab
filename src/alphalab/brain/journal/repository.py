@@ -176,11 +176,26 @@ class AlphaRepository:
         )
         return [self._version_from_row(row, include_pnl=False) for row in rows]
 
-    def latest_version(self, alpha_id: str) -> Version | None:
+    def latest_version(self, alpha_id: str, include_pnl: bool = True) -> Version | None:
+        if include_pnl:
+            row = self._conn.execute(
+                "SELECT * FROM versions WHERE alpha_id = ? ORDER BY version_num DESC LIMIT 1",
+                (alpha_id,),
+            ).fetchone()
+            return None if row is None else self._version_from_row(row)
         row = self._conn.execute(
-            "SELECT * FROM versions WHERE alpha_id = ? ORDER BY version_num DESC LIMIT 1", (alpha_id,),
+            """
+            SELECT id, alpha_id, version_num, expression,
+                   sharpe, turnover, fitness, returns, drawdown,
+                   created_at, universe, start_date, end_date
+            FROM versions
+            WHERE alpha_id = ?
+            ORDER BY version_num DESC
+            LIMIT 1
+            """,
+            (alpha_id,),
         ).fetchone()
-        return None if row is None else self._version_from_row(row)
+        return None if row is None else self._version_from_row(row, include_pnl=False)
 
     def get_version(self, version_id: str) -> Version | None:
         """Get version by id."""
@@ -349,14 +364,19 @@ class AlphaRepository:
             for r in rows
         ]
 
+    def _delete_alpha_rows(self, alpha_id: str) -> bool:
+        self._conn.execute(
+            """DELETE FROM correlations
+               WHERE new_alpha_id IN (SELECT id FROM versions WHERE alpha_id = ?)
+                  OR exist_alpha_id IN (SELECT id FROM versions WHERE alpha_id = ?)""",
+            (alpha_id, alpha_id),
+        )
+        self._conn.execute("DELETE FROM versions WHERE alpha_id = ?", (alpha_id,))
+        return self._conn.execute("DELETE FROM alphas WHERE id = ?", (alpha_id,)).rowcount != 0
+
     def delete_alpha(self, alpha_id: str) -> bool:
         """Delete alpha, versions and correlations as one operation."""
+        if self._conn.in_transaction:
+            return self._delete_alpha_rows(alpha_id)
         with self.writing():
-            self._conn.execute(
-                """DELETE FROM correlations
-                   WHERE new_alpha_id IN (SELECT id FROM versions WHERE alpha_id = ?)
-                      OR exist_alpha_id IN (SELECT id FROM versions WHERE alpha_id = ?)""",
-                (alpha_id, alpha_id),
-            )
-            self._conn.execute("DELETE FROM versions WHERE alpha_id = ?", (alpha_id,))
-            return self._conn.execute("DELETE FROM alphas WHERE id = ?", (alpha_id,)).rowcount != 0
+            return self._delete_alpha_rows(alpha_id)

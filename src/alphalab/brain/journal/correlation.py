@@ -126,6 +126,107 @@ class SubmittedCorrelationIndex:
             matrix=matrix,
         )
 
+    def without_alpha(self, alpha_id: str) -> SubmittedCorrelationIndex:
+        """Return a new index with all rows for alpha_id removed."""
+        if alpha_id not in self._alpha_ids:
+            return self
+
+        keep_indices = [i for i, aid in enumerate(self._alpha_ids) if aid != alpha_id]
+        if not keep_indices:
+            return type(self)(
+                version_ids=(),
+                alpha_ids=(),
+                sharpes=np.empty(0, dtype=np.float64),
+                dates=(),
+                matrix=np.empty((0, 0), dtype=np.float64),
+            )
+
+        new_version_ids = tuple(self._version_ids[i] for i in keep_indices)
+        new_alpha_ids = tuple(self._alpha_ids[i] for i in keep_indices)
+        new_sharpes = self._sharpes[keep_indices].copy()
+        sub_matrix = self._matrix[keep_indices]
+
+        if self._all_finite:
+            new_dates = self._dates
+            new_matrix = sub_matrix.copy()
+        else:
+            col_mask = np.isfinite(sub_matrix).any(axis=0)
+            if bool(col_mask.all()):
+                new_dates = self._dates
+                new_matrix = sub_matrix.copy()
+            else:
+                new_dates = tuple(d for d, keep in zip(self._dates, col_mask) if keep)
+                new_matrix = sub_matrix[:, col_mask].copy()
+
+        return type(self)(
+            version_ids=new_version_ids,
+            alpha_ids=new_alpha_ids,
+            sharpes=new_sharpes,
+            dates=new_dates,
+            matrix=new_matrix,
+        )
+
+    def with_version(self, version: Version | SubmittedPnl) -> SubmittedCorrelationIndex:
+        """Return a new index with version inserted or replacing any prior rows for version.alpha_id."""
+        if not version.pnl_data or version.sharpe is None or not isfinite(version.sharpe):
+            return self.without_alpha(version.alpha_id)
+
+        base = self.without_alpha(version.alpha_id)
+        if not base._version_ids:
+            return type(self).from_versions([version])
+
+        # Iterate in order so duplicate date strings preserve last-entry-wins semantics.
+        new_points: dict[str, float] = {}
+        for point in version.pnl_data:
+            raw_ret = point["ret"]
+            if raw_ret is None:
+                new_points[point["date"]] = float("nan")
+            else:
+                val = float(raw_ret)
+                new_points[point["date"]] = val if isfinite(val) else float("nan")
+
+        n_rows = len(base._version_ids)
+        base_date_to_col = base._date_to_col
+
+        if new_points.keys() <= base_date_to_col.keys():
+            new_dates = base._dates
+            n_cols = len(new_dates)
+            matrix = np.empty((n_rows + 1, n_cols), dtype=np.float64)
+            matrix[:n_rows] = base._matrix
+            new_row = matrix[n_rows]
+            new_row.fill(np.nan)
+            for d, val in new_points.items():
+                new_row[base_date_to_col[d]] = val
+        else:
+            new_dates = tuple(sorted(base_date_to_col.keys() | new_points.keys()))
+            new_date_to_col = {d: i for i, d in enumerate(new_dates)}
+            n_cols = len(new_dates)
+            matrix = np.full((n_rows + 1, n_cols), np.nan, dtype=np.float64)
+            if base._dates:
+                old_cols = np.fromiter(
+                    (new_date_to_col[d] for d in base._dates),
+                    dtype=np.intp,
+                    count=len(base._dates),
+                )
+                matrix[:n_rows, old_cols] = base._matrix
+            new_row = matrix[n_rows]
+            for d, val in new_points.items():
+                new_row[new_date_to_col[d]] = val
+
+        new_version_ids = (*base._version_ids, version.id)
+        new_alpha_ids = (*base._alpha_ids, version.alpha_id)
+        new_sharpes = np.empty(n_rows + 1, dtype=np.float64)
+        new_sharpes[:n_rows] = base._sharpes
+        new_sharpes[n_rows] = float(version.sharpe)
+
+        return type(self)(
+            version_ids=new_version_ids,
+            alpha_ids=new_alpha_ids,
+            sharpes=new_sharpes,
+            dates=new_dates,
+            matrix=matrix,
+        )
+
     def check(
         self,
         new_pnl: pl.Series,

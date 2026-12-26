@@ -1353,4 +1353,249 @@ def test_group_backfill_high_cardinality_returns_422_and_categorical_returns_200
         assert rowwise.status_code == 200, rowwise.text
 
 
+def test_correlation_cache_single_flight_coalesces_concurrent_cold_misses(tmp_path, monkeypatch):
+    from threading import Event
+    import alphalab.dashboard.app as app_module
+
+    db_path = tmp_path / "single_flight.db"
+    with closing(AlphaRepository(db_path)) as repo:
+        repo.create_alpha(Alpha(id="a", name="A", status="submitted"))
+        repo.create_version(Version(
+            "a-v1", "a", 1, "close", sharpe=1.2,
+            pnl_data=[{"date": "2024-01-02", "ret": 0.01}, {"date": "2024-01-03", "ret": -0.02}],
+        ))
+
+    snapshot_calls = 0
+    entered = Event()
+    release = Event()
+    orig_snapshot = AlphaRepository.get_submitted_snapshot
+
+    def gated_snapshot(self, cached_fingerprint=None):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        entered.set()
+        assert release.wait(timeout=5.0), "timed out waiting to release single-flight leader"
+        return orig_snapshot(self, cached_fingerprint)
+
+    waiters_joined = 0
+    waiters_lock = threading.Lock()
+    all_waiters_ready = Event()
+    n_threads = 4
+
+    class _SignallingEvent(Event):
+        def wait(self, timeout=None):
+            nonlocal waiters_joined
+            with waiters_lock:
+                waiters_joined += 1
+                if waiters_joined >= n_threads - 1:
+                    all_waiters_ready.set()
+            return super().wait(timeout)
+
+    class _SignallingFlight(app_module._CorrelationFlight):
+        __slots__ = ()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.done = _SignallingEvent()
+
+    monkeypatch.setattr(AlphaRepository, "get_submitted_snapshot", gated_snapshot)
+    monkeypatch.setattr(app_module, "_CorrelationFlight", _SignallingFlight)
+
+    cache = app_module.SubmittedCorrelationCache()
+
+    def worker():
+        with closing(AlphaRepository(db_path, initialize=False)) as r:
+            return cache.get(r)
+
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        leader_future = pool.submit(worker)
+        assert entered.wait(timeout=5.0)
+        waiter_futures = [pool.submit(worker) for _ in range(n_threads - 1)]
+        assert all_waiters_ready.wait(timeout=5.0), "waiters did not join the in-flight rebuild"
+        release.set()
+
+        results = [leader_future.result(timeout=5.0)] + [f.result(timeout=5.0) for f in waiter_futures]
+
+    assert snapshot_calls == 1
+    assert all(idx is results[0] for idx in results)
+    assert results[0]._alpha_ids == ("a",)
+
+
+def test_correlation_cache_single_flight_error_propagates_and_recovers(tmp_path, monkeypatch):
+    from threading import Event
+    import alphalab.dashboard.app as app_module
+
+    db_path = tmp_path / "single_flight_err.db"
+    with closing(AlphaRepository(db_path)) as repo:
+        repo.create_alpha(Alpha(id="a", name="A", status="submitted"))
+        repo.create_version(Version(
+            "a-v1", "a", 1, "close", sharpe=1.2,
+            pnl_data=[{"date": "2024-01-02", "ret": 0.01}, {"date": "2024-01-03", "ret": -0.02}],
+        ))
+
+    snapshot_calls = 0
+    entered = Event()
+    release = Event()
+    waiter_joined = Event()
+    orig_snapshot = AlphaRepository.get_submitted_snapshot
+
+    def failing_once_snapshot(self, cached_fingerprint=None):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        if snapshot_calls == 1:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            raise RuntimeError("snapshot failure")
+        return orig_snapshot(self, cached_fingerprint)
+
+    class _SignallingEvent(Event):
+        def wait(self, timeout=None):
+            waiter_joined.set()
+            return super().wait(timeout)
+
+    class _SignallingFlight(app_module._CorrelationFlight):
+        __slots__ = ()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.done = _SignallingEvent()
+
+    monkeypatch.setattr(AlphaRepository, "get_submitted_snapshot", failing_once_snapshot)
+    monkeypatch.setattr(app_module, "_CorrelationFlight", _SignallingFlight)
+
+    cache = app_module.SubmittedCorrelationCache()
+
+    def worker():
+        with closing(AlphaRepository(db_path, initialize=False)) as r:
+            return cache.get(r)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(worker)
+        assert entered.wait(timeout=5.0)
+        f2 = pool.submit(worker)
+        assert waiter_joined.wait(timeout=5.0)
+        release.set()
+
+        with pytest.raises(RuntimeError, match="snapshot failure"):
+            f1.result(timeout=5.0)
+        with pytest.raises(RuntimeError, match="snapshot failure"):
+            f2.result(timeout=5.0)
+
+    assert snapshot_calls == 1
+    assert cache._inflight is None
+
+    # Subsequent retry recovers cleanly
+    recovered = worker()
+    assert snapshot_calls == 2
+    assert recovered._alpha_ids == ("a",)
+
+
+def test_dashboard_incremental_cache_avoids_rebuild_on_submit_delete_and_rebuilds_on_external_write(
+    client, storage, monkeypatch,
+):
+    # Warm cache on empty journal
+    assert client.post("/api/evaluate", json=QUERY).json()["correlations"] == []
+
+    snapshot_calls = 0
+    orig_snapshot = AlphaRepository.get_submitted_snapshot
+
+    def counting_snapshot(self, cached_fingerprint=None):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return orig_snapshot(self, cached_fingerprint)
+
+    monkeypatch.setattr(AlphaRepository, "get_submitted_snapshot", counting_snapshot)
+
+    # 1. Submit first alpha -> incremental update, zero full snapshot rebuilds
+    first = make_alpha(client, "First")
+    first_path = f"/api/alphas/{first['id']}"
+    first_ver = client.post(f"{first_path}/versions", json=QUERY).json()
+    assert client.post(f"{first_path}/submit").status_code == 200
+
+    after_first = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert snapshot_calls == 0
+    assert [item["id"] for item in after_first] == [first_ver["id"]]
+    assert after_first[0]["correlation"] == pytest.approx(1.0)
+
+    # 2. Submit second (uncorrelated/negative) alpha -> incremental update, zero full snapshot rebuilds
+    second = make_alpha(client, "Second")
+    second_path = f"/api/alphas/{second['id']}"
+    second_ver = client.post(f"{second_path}/versions", json={**QUERY, "expression": "-close"}).json()
+    assert client.post(f"{second_path}/submit").status_code == 200
+
+    after_second = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert snapshot_calls == 0
+    assert {item["id"] for item in after_second} == {first_ver["id"], second_ver["id"]}
+
+    # 3. Delete first alpha -> incremental update, zero full snapshot rebuilds
+    assert client.delete(first_path).status_code == 204
+    after_delete = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert snapshot_calls == 0
+    assert [item["id"] for item in after_delete] == [second_ver["id"]]
+
+    # 4. Direct external SQLite write on a separate connection -> cache detects rev mismatch and rebuilds once
+    pnl = client.post("/api/evaluate", json=QUERY).json()["pnl"]
+    ext_pnl = [{"date": pt["date"], "ret": pt["pnl"]} for pt in pnl]
+    with closing(sqlite3.connect(storage / "alphas" / "alphas.db")) as ext_conn:
+        ext_conn.execute(
+            "INSERT INTO alphas (id, name, status, submitted_version_id) VALUES (?, ?, 'submitted', ?)",
+            ("ext", "External", "ext-v1"),
+        )
+        ext_conn.execute(
+            "INSERT INTO versions (id, alpha_id, version_num, expression, sharpe, pnl_data) VALUES (?, ?, 1, 'close', ?, ?)",
+            ("ext-v1", "ext", 2.0, json.dumps(ext_pnl)),
+        )
+        ext_conn.commit()
+
+    after_external = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert snapshot_calls == 1
+    assert {item["id"] for item in after_external} == {second_ver["id"], "ext-v1"}
+
+    # Subsequent evaluate hits the rebuilt warm cache
+    again = client.post("/api/evaluate", json=QUERY).json()["correlations"]
+    assert snapshot_calls == 1
+    assert again == after_external
+
+
+def test_submit_skips_pnl_json_deserialization_on_latest_version_lookups(client, storage, monkeypatch):
+    from types import SimpleNamespace
+    import alphalab.brain.journal.repository as repo_module
+
+    # Create and submit an alpha so its latest version already has stored pnl_data JSON in SQLite
+    alpha = make_alpha(client, "Submitted")
+    path = f"/api/alphas/{alpha['id']}"
+    assert client.post(f"{path}/versions", json=QUERY).status_code == 201
+    assert client.post(f"{path}/submit").status_code == 200
+
+    # Instrument json.loads and latest_version
+    pnl_loads_calls = 0
+    orig_json = repo_module.json
+
+    def tracking_loads(raw, *args, **kwargs):
+        nonlocal pnl_loads_calls
+        if isinstance(raw, str) and '"ret"' in raw:
+            pnl_loads_calls += 1
+        return orig_json.loads(raw, *args, **kwargs)
+
+    latest_version_calls: list[tuple[str, bool]] = []
+    orig_latest_version = AlphaRepository.latest_version
+
+    def spying_latest_version(self, alpha_id, include_pnl=True):
+        latest_version_calls.append((alpha_id, include_pnl))
+        return orig_latest_version(self, alpha_id, include_pnl=include_pnl)
+
+    monkeypatch.setattr(
+        repo_module,
+        "json",
+        SimpleNamespace(loads=tracking_loads, dumps=orig_json.dumps),
+    )
+    monkeypatch.setattr(AlphaRepository, "latest_version", spying_latest_version)
+
+    # Re-submitting reads latest_version twice on a row that has stored pnl_data JSON
+    resubmit = client.post(f"{path}/submit")
+    assert resubmit.status_code == 200, resubmit.text
+    assert pnl_loads_calls == 0
+    assert latest_version_calls == [(alpha["id"], False), (alpha["id"], False)]
+
+
 
