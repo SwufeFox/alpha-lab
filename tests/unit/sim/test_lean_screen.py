@@ -211,6 +211,8 @@ WIDE = (8193, 9001, 16385)  # rows wider than numpy's 8192-element buffer: a lon
 @example(n=257, k=9001, seed=7, lag=1, first=256, vwap=True)  # review of PR #99: a one-row last block
 @example(n=513, k=16385, seed=1, lag=0, first=0, vwap=False)
 @example(n=257, k=3, seed=1, lag=0, first=0, vwap=False)
+@example(n=2, k=9001, seed=0, lag=0, first=0, vwap=True)  # n - return_lag == 1 with lagged_vwap=True
+@example(n=258, k=9001, seed=0, lag=1, first=0, vwap=True)  # stop - a == 1 in second block with fill_lag=1
 def test_book_blocks_are_the_whole_matrix_formulas(n, k, seed, lag, first, vwap):
     if k in WIDE and n > 2 * E._BOOK_ROWS + 5:  # keep the wide cases small: two blocks and a remainder
         n = E._BOOK_ROWS + n % 6
