@@ -95,7 +95,8 @@ def _old_simulate(expr, settings, store, conv, universe_override=None, read_unti
         ext_days, ext_pnl = np.append(ext_days, nxt), np.append(ext_pnl, extra)
     w = w[keep]
     return {"dates": sess[keep], "weights": w, "pnl": pnl[keep], "ext_days": ext_days, "ext_pnl": ext_pnl,
-            "traded": traded[keep], "long": (w > 0).sum(axis=1), "short": (w < 0).sum(axis=1), "cols": cols}
+            "traded": traded[keep], "long": (w > 0).sum(axis=1), "short": (w < 0).sum(axis=1),
+            "max_abs_weight": float(np.abs(w).max(initial=0.0)), "cols": cols}
 
 
 def _same_run(new, old, weights=True) -> bool:
@@ -104,7 +105,8 @@ def _same_run(new, old, weights=True) -> bool:
           and np.array_equal(new.pnl_extended["date"].to_numpy(), old["ext_days"])
           and _same(new.pnl_extended["pnl"].to_numpy(), old["ext_pnl"])
           and np.array_equal(new.long_count.to_numpy(), old["long"])
-          and np.array_equal(new.short_count.to_numpy(), old["short"]))
+          and np.array_equal(new.short_count.to_numpy(), old["short"])
+          and new.max_abs_weight == old["max_abs_weight"])
     if weights:
         return ok and new.weights.columns[1:] == old["cols"] and _same(new.weights.drop("date").to_numpy(),
                                                                          old["weights"])
