@@ -195,6 +195,44 @@ def test_trade_when_matches_reference(kind: str, exit_spec) -> None:
     _assert_frames_equal(actual, expected)
 
 
+@pytest.mark.parametrize("trade_kind", ["bool", "bool_null", "f64"])
+@pytest.mark.parametrize("exit_spec", [-1, 1, "bool", "bool_null", "f64"])
+def test_trade_when_boolean_triggers_match_reference(trade_kind: str, exit_spec) -> None:
+    alpha = _build_panel("random")
+    n_rows, n_cols = alpha.height, alpha.width - 1
+    cols = alpha.columns[1:]
+    rng = np.random.default_rng(9001)
+
+    def _make_trigger(kind: str) -> pl.DataFrame:
+        if kind == "f64":
+            data = rng.standard_normal((n_rows, n_cols))
+            data[rng.random((n_rows, n_cols)) < 0.2] = np.nan
+            return pl.DataFrame(data, schema=cols, orient="row").insert_column(0, alpha["Date"])
+        raw = rng.random((n_rows, n_cols)) > 0.7
+        if kind == "bool":
+            return pl.DataFrame(raw, schema=cols, orient="row").insert_column(0, alpha["Date"])
+        # bool_null: inject Polars nulls
+        null_mask = rng.random((n_rows, n_cols)) < 0.2
+        series_map = {
+            c: pl.Series(
+                c,
+                [None if null_mask[r, j] else bool(raw[r, j]) for r in range(n_rows)],
+                dtype=pl.Boolean,
+            )
+            for j, c in enumerate(cols)
+        }
+        return pl.DataFrame({"Date": alpha["Date"], **series_map})
+
+    trigger_trade = _make_trigger(trade_kind)
+    trigger_exit: pl.DataFrame | int | float = (
+        _make_trigger(exit_spec) if isinstance(exit_spec, str) else exit_spec
+    )
+
+    actual = trade_when(trigger_trade, alpha, trigger_exit)
+    expected = _ref_trade_when(trigger_trade, alpha, trigger_exit)
+    _assert_frames_equal(actual, expected)
+
+
 @pytest.mark.parametrize("kind", ["random", "constant", "all_nan", "mixed_null_nan", "ties_and_extremes"])
 def test_densify_matches_reference(kind: str) -> None:
     df = _build_panel(kind)

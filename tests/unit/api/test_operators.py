@@ -1120,6 +1120,63 @@ class TestLogicalOperators:
         assert result["AAPL"].to_list() == [0.0, 0.0, 7.0]
         assert result["MSFT"].to_list() == [0.0, 7.0, 0.0]
 
+    def test_if_else_all_bool_condition_nulls_and_branch_dtypes(self) -> None:
+        """All-Boolean conditions (with/without nulls) preserve semantics and output dtypes across branches."""
+        dates = pl.date_range(date(2024, 1, 1), date(2024, 1, 4), eager=True)
+        cond_no_null = pl.DataFrame({
+            "Date": dates,
+            "AAPL": [True, False, True, False],
+            "MSFT": [False, True, False, True],
+        })
+        cond_with_null = pl.DataFrame({
+            "Date": dates,
+            "AAPL": pl.Series([True, False, None, True], dtype=pl.Boolean),
+            "MSFT": pl.Series([None, True, False, None], dtype=pl.Boolean),
+        })
+
+        # Float64 scalar branches (exercises fresh float64 out allocation, never bool cond reuse)
+        res_f64_scalar = if_else(cond_with_null, 2.5, -1.5)
+        assert res_f64_scalar.schema == {"Date": pl.Date, "AAPL": pl.Float64, "MSFT": pl.Float64}
+        assert res_f64_scalar["AAPL"].to_list() == [2.5, -1.5, -1.5, 2.5]
+        assert res_f64_scalar["MSFT"].to_list() == [-1.5, 2.5, -1.5, -1.5]
+
+        # Float64 DataFrame and aliased DataFrame branches
+        f64_then = pl.DataFrame({"Date": dates, "AAPL": [10.0, 20.0, 30.0, 40.0], "MSFT": [1.0, 2.0, 3.0, 4.0]})
+        f64_else = pl.DataFrame({"Date": dates, "AAPL": [-1.0, -2.0, -3.0, -4.0], "MSFT": [-10.0, -20.0, -30.0, -40.0]})
+        res_f64_df = if_else(cond_no_null, f64_then, f64_else)
+        assert res_f64_df.schema == {"Date": pl.Date, "AAPL": pl.Float64, "MSFT": pl.Float64}
+        assert res_f64_df["AAPL"].to_list() == [10.0, -2.0, 30.0, -4.0]
+        assert res_f64_df["MSFT"].to_list() == [-10.0, 2.0, -30.0, 4.0]
+
+        res_f64_aliased = if_else(cond_with_null, f64_then, f64_then)
+        assert res_f64_aliased.schema == {"Date": pl.Date, "AAPL": pl.Float64, "MSFT": pl.Float64}
+        assert res_f64_aliased["AAPL"].to_list() == [10.0, 20.0, 30.0, 40.0]
+
+        # Int64 DataFrame and scalar branches
+        i64_then = pl.DataFrame({"Date": dates, "AAPL": [10, None, 30, 40], "MSFT": [1, 2, 3, 4]})
+        i64_else = pl.DataFrame({"Date": dates, "AAPL": [100, 200, 300, 400], "MSFT": [None, 20, 30, 40]})
+        res_i64 = if_else(cond_with_null, i64_then, i64_else)
+        assert res_i64.schema == {"Date": pl.Date, "AAPL": pl.Int64, "MSFT": pl.Int64}
+        assert res_i64["AAPL"].to_list() == [10, 200, 300, 40]
+        assert res_i64["MSFT"].to_list() == [None, 2, 30, 40]
+
+        res_i64_scalar = if_else(cond_with_null, i64_then, 0)
+        assert res_i64_scalar.schema == {"Date": pl.Date, "AAPL": pl.Int64, "MSFT": pl.Int64}
+        assert res_i64_scalar["AAPL"].to_list() == [10, 0, 0, 40]
+
+        # Boolean DataFrame and scalar branches
+        b_then = pl.DataFrame({"Date": dates, "AAPL": [True, True, False, None], "MSFT": [False, True, True, False]})
+        b_else = pl.DataFrame({"Date": dates, "AAPL": [False, True, False, True], "MSFT": [True, False, None, True]})
+        res_bool = if_else(cond_with_null, b_then, b_else)
+        assert res_bool.schema == {"Date": pl.Date, "AAPL": pl.Boolean, "MSFT": pl.Boolean}
+        assert res_bool["AAPL"].to_list() == [True, True, False, None]
+        assert res_bool["MSFT"].to_list() == [True, True, None, True]
+
+        res_bool_scalar = if_else(cond_with_null, True, False)
+        assert res_bool_scalar.schema == {"Date": pl.Date, "AAPL": pl.Boolean, "MSFT": pl.Boolean}
+        assert res_bool_scalar["AAPL"].to_list() == [True, False, False, True]
+        assert res_bool_scalar["MSFT"].to_list() == [False, True, False, False]
+
     def test_is_nan_null(self) -> None:
         """Test is_nan with null values."""
         df = pl.DataFrame({
@@ -2374,6 +2431,119 @@ class TestTradeWhen:
         assert result["A"][0] == 10.0
         assert result["B"][1] == 200.0
 
+    def test_boolean_triggers_with_and_without_nulls(self, dates: list[date]) -> None:
+        """All-Boolean trigger_trade and trigger_exit (with and without nulls) match >0 semantics."""
+        import math
+        from alphalab.dsl.operators import trade_when
+
+        alpha = pl.DataFrame({
+            "Date": dates,
+            "A": [10.0, 20.0, 30.0, 40.0, 50.0],
+            "B": [1.0, 2.0, 3.0, 4.0, 5.0],
+        })
+        trigger = pl.DataFrame({
+            "Date": dates,
+            "A": [True, False, False, True, False],
+            "B": [False, True, False, False, True],
+        })
+        exit_df = pl.DataFrame({
+            "Date": dates,
+            "A": [False, False, True, False, False],
+            "B": [False, False, False, True, False],
+        })
+        res = trade_when(trigger, alpha, exit_df)
+        assert res["A"][0] == 10.0
+        assert res["A"][1] == 10.0
+        assert math.isnan(res["A"][2])
+        assert res["A"][3] == 40.0
+        assert res["A"][4] == 40.0
+        assert math.isnan(res["B"][0])
+        assert res["B"][1] == 2.0
+        assert res["B"][2] == 2.0
+        assert math.isnan(res["B"][3])
+        assert res["B"][4] == 5.0
+
+        # Nulls in Boolean triggers act as False (neither enter nor exit)
+        trigger_null = pl.DataFrame({
+            "Date": dates,
+            "A": pl.Series([True, None, False, True, None], dtype=pl.Boolean),
+            "B": pl.Series([None, True, None, False, True], dtype=pl.Boolean),
+        })
+        exit_null = pl.DataFrame({
+            "Date": dates,
+            "A": pl.Series([None, False, True, None, False], dtype=pl.Boolean),
+            "B": pl.Series([False, None, None, True, None], dtype=pl.Boolean),
+        })
+        res_null = trade_when(trigger_null, alpha, exit_null)
+        assert res_null["A"][0] == 10.0
+        assert res_null["A"][1] == 10.0
+        assert math.isnan(res_null["A"][2])
+        assert res_null["A"][3] == 40.0
+        assert res_null["A"][4] == 40.0
+        assert math.isnan(res_null["B"][0])
+        assert res_null["B"][1] == 2.0
+        assert res_null["B"][2] == 2.0
+        assert math.isnan(res_null["B"][3])
+        assert res_null["B"][4] == 5.0
+
+    def test_boolean_trigger_with_scalar_exit_and_mixed_triggers(self, dates: list[date]) -> None:
+        """Boolean trigger works with scalar exits and mixed Boolean/Float64 triggers."""
+        import math
+        from alphalab.dsl.operators import trade_when
+
+        alpha = pl.DataFrame({
+            "Date": dates,
+            "A": [10.0, 20.0, 30.0, 40.0, 50.0],
+            "B": [1.0, 2.0, 3.0, 4.0, 5.0],
+        })
+        bool_t = pl.DataFrame({
+            "Date": dates,
+            "A": pl.Series([True, False, None, True, False], dtype=pl.Boolean),
+            "B": pl.Series([None, True, False, False, True], dtype=pl.Boolean),
+        })
+        res_never = trade_when(bool_t, alpha, -1)
+        assert res_never["A"].to_list() == [10.0, 10.0, 10.0, 40.0, 40.0]
+        assert math.isnan(res_never["B"][0])
+        assert res_never["B"][1:].to_list() == [2.0, 2.0, 2.0, 5.0]
+
+        res_always = trade_when(bool_t, alpha, 1)
+        assert all(math.isnan(v) for v in res_always["A"].to_list())
+        assert all(math.isnan(v) for v in res_always["B"].to_list())
+
+        # Mixed: Boolean entry + Float64 exit (with reordered columns)
+        f64_exit = pl.DataFrame({
+            "Date": dates,
+            "B": [0.0, 0.0, 1.0, 0.0, 0.0],
+            "A": [0.0, 1.0, 0.0, 0.0, 0.0],
+        })
+        res_bf = trade_when(bool_t, alpha, f64_exit)
+        assert res_bf["A"][0] == 10.0
+        assert math.isnan(res_bf["A"][1])
+        assert math.isnan(res_bf["A"][2])
+        assert res_bf["A"][3] == 40.0
+        assert res_bf["B"][1] == 2.0
+        assert math.isnan(res_bf["B"][2])
+        assert res_bf["B"][4] == 5.0
+
+        # Mixed: Float64 entry + Boolean exit (with reordered columns)
+        f64_t = pl.DataFrame({
+            "Date": dates,
+            "A": [1.0, 0.0, 0.0, 1.0, 0.0],
+            "B": [0.0, 1.0, 0.0, 0.0, 1.0],
+        })
+        bool_exit = pl.DataFrame({
+            "Date": dates,
+            "B": pl.Series([False, None, True, False, False], dtype=pl.Boolean),
+            "A": pl.Series([None, True, False, False, False], dtype=pl.Boolean),
+        })
+        res_fb = trade_when(f64_t, alpha, bool_exit)
+        assert res_fb["A"][0] == 10.0
+        assert math.isnan(res_fb["A"][1])
+        assert res_fb["A"][3] == 40.0
+        assert res_fb["B"][1] == 2.0
+        assert math.isnan(res_fb["B"][2])
+        assert res_fb["B"][4] == 5.0
+
 
 # =============================================================================
 # ADDITIONAL COVERAGE TESTS
@@ -2898,3 +3068,25 @@ class TestLagAndWindowBounds:
         check_non_positive_d()
         check_valid_d()
 
+
+
+def test_if_else_aliased_boolean_cond_and_then_branch() -> None:
+    """When cond and then_ alias the same Boolean DataFrame, bool extraction must not corrupt then_ or output dtype."""
+    from alphalab.dsl.operators.logical import if_else
+
+    cond = pl.DataFrame(
+        {
+            "Date": pl.date_range(date(2024, 1, 1), date(2024, 1, 4), eager=True),
+            "A": [True, False, None, True],
+            "B": [False, True, False, None],
+        }
+    )
+    out = if_else(cond, cond, 1.0)
+    assert out.schema["A"] == pl.Float64
+    assert out.schema["B"] == pl.Float64
+    assert out["A"].to_list() == [1.0, 1.0, 1.0, 1.0]
+    assert out["B"].to_list() == [1.0, 1.0, 1.0, 1.0]
+    # Also test distinct false branch to distinguish True (1.0) from False/null (2.5)
+    out2 = if_else(cond, cond, 2.5)
+    assert out2["A"].to_list() == [1.0, 2.5, 2.5, 1.0]
+    assert out2["B"].to_list() == [2.5, 1.0, 2.5, 2.5]
