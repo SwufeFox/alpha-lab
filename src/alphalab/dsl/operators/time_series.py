@@ -13,6 +13,16 @@ import polars as pl
 from alphalab.dsl.operators import _numba_kernels as kernels
 from alphalab.dsl.validation import validate_int_param
 
+_INDEXED_RANK_THRESHOLD = 128
+_INT32_MAX = (1 << 31) - 1
+
+
+def _select_rank_kernel(height: int, d: int) -> Callable:
+    """Select the indexed Fenwick kernel for medium/long windows within int32 height bounds."""
+    if min(height, d) >= _INDEXED_RANK_THRESHOLD and height <= _INT32_MAX:
+        return kernels.indexed_rank_columns
+    return kernels.rank_columns
+
 
 def _get_value_cols(df: pl.DataFrame) -> list[str]:
     """Get value columns (all except first which is date)."""
@@ -450,7 +460,7 @@ def ts_rank(x: pl.DataFrame, d: int, constant: float = 0) -> pl.DataFrame:
         Wide DataFrame with rolling rank values in [constant, 1+constant]
     """
     d_int = validate_int_param(d, min_value=1, type_error="rolling window must be positive")
-    kernel = kernels.indexed_rank_columns if min(x.height, d_int) >= 256 else kernels.rank_columns
+    kernel = _select_rank_kernel(x.height, d_int)
     return _rolling_frame(x, kernel, d_int, float(constant), kernels.RANK)
 
 
@@ -484,7 +494,7 @@ def ts_quantile(x: pl.DataFrame, d: int, driver: str = "gaussian") -> pl.DataFra
         kind = kernels.UNIFORM_QUANTILE
     else:
         raise ValueError(f"Unknown driver: {driver!r}. Expected 'gaussian' or 'uniform'.")
-    kernel = kernels.indexed_rank_columns if min(x.height, d_int) >= 256 else kernels.rank_columns
+    kernel = _select_rank_kernel(x.height, d_int)
     return _rolling_frame(x, kernel, d_int, 0.0, kind)
 
 

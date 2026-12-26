@@ -594,12 +594,16 @@ def test_ts_rank_multiple_columns():
         assert result[col][4] == pytest.approx(1.0, rel=1e-9)
 
 
-def test_long_rank_expires_values_and_excludes_tied_or_missing_values():
-    from alphalab.dsl.operators.time_series import ts_rank
+@pytest.mark.parametrize("window", [128, 252, 256])
+def test_long_rank_expires_values_and_excludes_tied_or_missing_values(window: int):
+    import numpy as np
+    from alphalab.dsl.operators import _numba_kernels as kernels
+    from alphalab.dsl.operators.time_series import ts_quantile, ts_rank
 
-    values = [float("-inf"), 0., None, 1., 1., float("nan"), float("inf")] * 51
-    window = 256
+    # Includes -inf, ties, None, NaN, +inf, and single-valid-value windows
+    values = [float("nan"), 42.0] + [float("-inf"), 0.0, None, 1.0, 1.0, float("nan"), float("inf")] * 51
     df = pl.DataFrame({"Date": range(len(values)), "A": values})
+
     expected = []
     for i, current in enumerate(values):
         history = [v for v in values[max(0, i - window + 1):i + 1] if not is_missing(v)]
@@ -607,7 +611,68 @@ def test_long_rank_expires_values_and_excludes_tied_or_missing_values():
             expected.append(float("nan"))
         else:
             expected.append(0.5 if len(history) == 1 else sum(v < current for v in history) / (len(history) - 1))
-    assert ts_rank(df, window)["A"].to_list() == pytest.approx(expected, nan_ok=True)
+
+    rank_df = ts_rank(df, window)
+    assert rank_df["A"].to_list() == pytest.approx(expected, nan_ok=True)
+
+    # Exact parity between rank_columns and indexed_rank_columns across rank and quantile modes
+    arr = df.select("A").to_numpy(order="fortran").astype(np.float64, copy=False).T
+    for constant, kind in [
+        (0.0, kernels.RANK),
+        (0.25, kernels.RANK),
+        (0.0, kernels.GAUSSIAN_QUANTILE),
+        (0.0, kernels.UNIFORM_QUANTILE),
+    ]:
+        linear = kernels.rank_columns(arr, window, constant, kind)
+        indexed = kernels.indexed_rank_columns(arr, window, constant, kind)
+        np.testing.assert_array_equal(indexed, linear)
+
+    # End-to-end ts_rank (with constant) and ts_quantile parity against rank_columns
+    np.testing.assert_array_equal(
+        ts_rank(df, window, constant=0.25)["A"].to_numpy(),
+        kernels.rank_columns(arr, window, 0.25, kernels.RANK)[0],
+    )
+    np.testing.assert_array_equal(
+        ts_quantile(df, window, driver="gaussian")["A"].to_numpy(),
+        kernels.rank_columns(arr, window, 0.0, kernels.GAUSSIAN_QUANTILE)[0],
+    )
+    np.testing.assert_array_equal(
+        ts_quantile(df, window, driver="uniform")["A"].to_numpy(),
+        kernels.rank_columns(arr, window, 0.0, kernels.UNIFORM_QUANTILE)[0],
+    )
+
+
+def test_select_rank_kernel_threshold_and_int32_guard():
+    import numpy as np
+    from alphalab.dsl.operators import _numba_kernels as kernels
+    from alphalab.dsl.operators.time_series import (
+        _INDEXED_RANK_THRESHOLD,
+        _INT32_MAX,
+        _select_rank_kernel,
+        ts_quantile,
+        ts_rank,
+    )
+
+    assert _select_rank_kernel(2500, _INDEXED_RANK_THRESHOLD - 1) is kernels.rank_columns
+    assert _select_rank_kernel(_INDEXED_RANK_THRESHOLD - 1, 2500) is kernels.rank_columns
+    assert _select_rank_kernel(2500, _INDEXED_RANK_THRESHOLD) is kernels.indexed_rank_columns
+    assert _select_rank_kernel(2500, 252) is kernels.indexed_rank_columns
+    assert _select_rank_kernel(_INT32_MAX, 252) is kernels.indexed_rank_columns
+    assert _select_rank_kernel(_INT32_MAX + 1, 252) is kernels.rank_columns
+
+    # Window larger than height stays exact on both kernels
+    values = [float("-inf"), 1.0, float("nan"), 1.0, 2.0, float("inf")] * 25
+    df = pl.DataFrame({"Date": range(len(values)), "A": values})
+    arr = df.select("A").to_numpy(order="fortran").astype(np.float64, copy=False).T
+    large_d = len(values) + 50
+    np.testing.assert_array_equal(
+        ts_rank(df, large_d)["A"].to_numpy(),
+        kernels.rank_columns(arr, large_d, 0.0, kernels.RANK)[0],
+    )
+    np.testing.assert_array_equal(
+        ts_quantile(df, large_d, driver="gaussian")["A"].to_numpy(),
+        kernels.rank_columns(arr, large_d, 0.0, kernels.GAUSSIAN_QUANTILE)[0],
+    )
 
 
 def test_ts_quantile_gaussian_correctness():
