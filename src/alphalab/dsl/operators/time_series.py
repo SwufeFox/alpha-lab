@@ -12,6 +12,7 @@ import polars as pl
 import polars.selectors as cs
 
 from alphalab.dsl.operators import _numba_kernels as kernels
+from alphalab.dsl.operators._elementwise import reconstruct_float64
 from alphalab.dsl.validation import validate_int_param
 
 
@@ -377,7 +378,7 @@ def ts_decay_linear(x: pl.DataFrame, d: int, dense: bool = False) -> pl.DataFram
     if floats:
         if x.height == 0 or d > x.height:
             float_df = pl.DataFrame(
-                [pl.Series(c, [None] * x.height, dtype=schema[c]) for c in floats]
+                [x[date_col], *(pl.Series(c, [None] * x.height, dtype=schema[c]) for c in floats)]
             )
         else:
             float_input = x.select(floats)
@@ -393,35 +394,15 @@ def ts_decay_linear(x: pl.DataFrame, d: int, dense: bool = False) -> pl.DataFram
             else:
                 null_mask = np.empty((0, 0), dtype=np.bool_)
 
-            result, valid = kernels.dense_decay_columns(values, null_mask, d)
-            float_df = pl.DataFrame(result.T, schema=floats, orient="row")
+            result, valid_bits, null_counts = kernels.dense_decay_columns(values, null_mask, d)
+            float_df = reconstruct_float64(x[date_col], floats, result, valid_bits, null_counts)
             f32_cols = [c for c in floats if schema[c] == pl.Float32]
-
-            if has_nulls:
-                mask_prefix = "__valid_"
-                while any(c.startswith(mask_prefix) for c in floats):
-                    mask_prefix += "_"
-                mask_names = [f"{mask_prefix}{i}" for i in range(len(floats))]
-                valid_df = pl.DataFrame(valid.T, schema=mask_names, orient="row")
-                float_df = pl.concat([float_df, valid_df], how="horizontal").select(
-                    (
-                        pl.when(pl.col(m)).then(pl.col(c)).cast(pl.Float32)
-                        if schema[c] == pl.Float32
-                        else pl.when(pl.col(m)).then(pl.col(c))
-                    ).alias(c)
-                    for c, m in zip(floats, mask_names, strict=True)
-                )
-            else:
-                if d > 1:
-                    float_df = float_df.select(
-                        pl.when(pl.int_range(pl.len()) >= d - 1).then(pl.all())
-                    )
-                if f32_cols:
-                    float_df = float_df.with_columns(pl.col(f32_cols).cast(pl.Float32))
+            if f32_cols:
+                float_df = float_df.with_columns(pl.col(f32_cols).cast(pl.Float32))
 
     if not non_floats:
         assert float_df is not None
-        return float_df.insert_column(0, x[date_col])
+        return float_df
 
     if x.height == 0 or d > x.height:
         non_float_df = pl.DataFrame(

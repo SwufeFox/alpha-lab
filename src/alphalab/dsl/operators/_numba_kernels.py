@@ -684,18 +684,21 @@ def rolling_decay_linear_dense(
     x: np.ndarray,
     is_null: np.ndarray,
     result: np.ndarray,
-    valid: np.ndarray,
+    valid_bits: np.ndarray,
     d: int,
-) -> None:
-    """O(n) rolling linear decay distinguishing Polars null, IEEE NaN, and inf."""
+) -> int:
+    """O(n) rolling linear decay distinguishing Polars null, IEEE NaN, and inf.
+
+    Writes an Arrow LSB-first validity bitmap into zero-initialized ``valid_bits``
+    and returns the number of null rows in ``[0, len(x))``.
+    """
     n = len(x)
     if n < d:
         result[:] = np.nan
-        valid[:] = False
-        return
+        return n
 
     result[:d - 1] = np.nan
-    valid[:d - 1] = False
+    out_nulls = d - 1
 
     weight_sum = d * (d + 1) / 2.0
     has_nulls = len(is_null) > 0
@@ -725,25 +728,26 @@ def rolling_decay_linear_dense(
 
     had_nonfinite = False
     steps_since_resync = 0
+    idx0 = d - 1
     if null_count > 0:
-        valid[d - 1] = False
-        result[d - 1] = np.nan
+        out_nulls += 1
+        result[idx0] = np.nan
         had_nonfinite = True
     elif nan_count > 0:
-        valid[d - 1] = True
-        result[d - 1] = np.nan
+        valid_bits[idx0 >> 3] |= np.uint8(1 << (idx0 & 7))
+        result[idx0] = np.nan
         had_nonfinite = True
     elif inf_count > 0:
-        valid[d - 1] = True
+        valid_bits[idx0 >> 3] |= np.uint8(1 << (idx0 & 7))
         total = 0.0
         for j in range(d):
             total += (j + 1) * x[j]
-        result[d - 1] = total / weight_sum
+        result[idx0] = total / weight_sum
         had_nonfinite = True
     else:
         wsum, sx, max_abs = _resync_decay_sums(x, 0, d)
-        valid[d - 1] = True
-        result[d - 1] = wsum / weight_sum
+        valid_bits[idx0 >> 3] |= np.uint8(1 << (idx0 & 7))
+        result[idx0] = wsum / weight_sum
 
     for i in range(d, n):
         old_idx = i - d
@@ -791,15 +795,15 @@ def rolling_decay_linear_dense(
             sx += new_x
 
         if null_count > 0:
-            valid[i] = False
+            out_nulls += 1
             result[i] = np.nan
             had_nonfinite = True
         elif nan_count > 0:
-            valid[i] = True
+            valid_bits[i >> 3] |= np.uint8(1 << (i & 7))
             result[i] = np.nan
             had_nonfinite = True
         elif inf_count > 0:
-            valid[i] = True
+            valid_bits[i >> 3] |= np.uint8(1 << (i & 7))
             total = 0.0
             start = i - d + 1
             for j in range(d):
@@ -812,8 +816,10 @@ def rolling_decay_linear_dense(
                 wsum, sx, max_abs = _resync_decay_sums(x, i - d + 1, d)
                 had_nonfinite = False
                 steps_since_resync = 0
-            valid[i] = True
+            valid_bits[i >> 3] |= np.uint8(1 << (i & 7))
             result[i] = wsum / weight_sum
+
+    return out_nulls
 
 
 @njit(cache=True)
@@ -1112,18 +1118,21 @@ def dense_decay_columns(
     values: np.ndarray,
     null_mask: np.ndarray,
     d: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     n_cols, n_rows = values.shape
     result = np.empty((n_cols, n_rows), dtype=np.float64)
-    valid = np.empty((n_cols, n_rows), dtype=np.bool_)
+    valid_bits = np.zeros((n_cols, (n_rows + 7) >> 3), dtype=np.uint8)
+    null_counts = np.empty(n_cols, dtype=np.int64)
     has_nulls = null_mask.shape[0] > 0
     empty_mask = np.empty(0, dtype=np.bool_)
 
     for c in prange(n_cols):
         col_null = null_mask[c] if has_nulls else empty_mask
-        rolling_decay_linear_dense(values[c], col_null, result[c], valid[c], d)
+        null_counts[c] = rolling_decay_linear_dense(
+            values[c], col_null, result[c], valid_bits[c], d
+        )
 
-    return result, valid
+    return result, valid_bits, null_counts
 
 
 @njit(cache=True, parallel=True, nogil=True)

@@ -1419,3 +1419,122 @@ def test_rolling_frame_huge_d_and_quantile_driver_validation():
         ts_quantile(df, "bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Unknown driver"):
         ts_quantile(df, 3, driver="invalid")
+
+
+@pytest.mark.parametrize("n_rows", [1, 7, 8, 9, 15, 16, 17, 23, 24, 25])
+def test_dense_decay_arrow_bitmap_byte_boundaries(n_rows: int):
+    """Validity bitmap packing and null counts are exact across 8-bit byte boundaries."""
+    from alphalab.dsl.operators.time_series import ts_decay_linear
+
+    clean_vals = [float(i + 1) * 0.5 for i in range(n_rows)]
+    null_vals: list[float | None] = [
+        None if i in (0, 7, 8, 15, 16, n_rows - 1) and i % 3 == 0 else float(i + 1)
+        for i in range(n_rows)
+    ]
+    nan_null_vals: list[float | None] = []
+    for i in range(n_rows):
+        if i % 7 == 2:
+            nan_null_vals.append(None)
+        elif i % 7 == 5:
+            nan_null_vals.append(float("nan"))
+        else:
+            nan_null_vals.append(float(i - 3))
+
+    df = pl.DataFrame({
+        "Date": list(range(n_rows)),
+        "clean": pl.Series("clean", clean_vals, dtype=pl.Float64),
+        "with_nulls": pl.Series("with_nulls", null_vals, dtype=pl.Float64),
+        "nan_and_null": pl.Series("nan_and_null", nan_null_vals, dtype=pl.Float64),
+        "f32": pl.Series("f32", null_vals, dtype=pl.Float32),
+    })
+
+    for d in (1, 3, 8):
+        result = ts_decay_linear(df, d, dense=True)
+        assert result.columns == df.columns
+        assert result.schema == df.schema
+        assert result["Date"].to_list() == list(range(n_rows))
+
+        expected_clean = _reference_dense_decay(clean_vals, d)
+        expected_nulls = _reference_dense_decay(null_vals, d)
+        expected_nan_null = _reference_dense_decay(nan_null_vals, d)
+
+        assert result["clean"].null_count() == sum(v is None for v in expected_clean)
+        assert result["with_nulls"].null_count() == sum(v is None for v in expected_nulls)
+        assert result["nan_and_null"].null_count() == sum(v is None for v in expected_nan_null)
+        assert result["f32"].null_count() == sum(v is None for v in expected_nulls)
+
+        _assert_dense_series_matches(result["clean"].to_list(), expected_clean)
+        _assert_dense_series_matches(result["with_nulls"].to_list(), expected_nulls)
+        _assert_dense_series_matches(result["nan_and_null"].to_list(), expected_nan_null)
+        _assert_dense_series_matches(
+            result["f32"].to_list(), expected_nulls, rel=1e-6, abs_tol=1e-6
+        )
+
+
+def test_dense_decay_d1_zero_nulls_and_float_only_guards():
+    """d=1 with zero nulls attaches no validity buffer; empty and d>height keep single date column."""
+    from alphalab.dsl.operators.time_series import ts_decay_linear
+
+    # Float-only frame with d=1 and zero nulls (including IEEE NaN, which is not a Polars null)
+    df = pl.DataFrame({
+        "Date": list(range(10)),
+        "F64": pl.Series("F64", [1.0, float("nan"), 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], dtype=pl.Float64),
+        "F32": pl.Series("F32", [float(i) for i in range(10)], dtype=pl.Float32),
+    })
+
+    res_d1 = ts_decay_linear(df, 1, dense=True)
+    assert res_d1.columns == df.columns
+    assert res_d1.schema == df.schema
+    assert res_d1["F64"].null_count() == 0
+    assert res_d1["F32"].null_count() == 0
+    assert res_d1["F64"][0] == 1.0
+    assert res_d1["F64"][1] is not None and math.isnan(res_d1["F64"][1])
+    assert res_d1["F32"].to_list() == [float(i) for i in range(10)]
+
+    # Float-only frame with empty height and d > height (non_floats is empty)
+    empty_df = df.head(0)
+    res_empty = ts_decay_linear(empty_df, 3, dense=True)
+    assert res_empty.columns == empty_df.columns
+    assert res_empty.schema == empty_df.schema
+    assert res_empty.height == 0
+
+    res_large = ts_decay_linear(df, 20, dense=True)
+    assert res_large.columns == df.columns
+    assert res_large.schema == df.schema
+    assert res_large["F64"].to_list() == [None] * 10
+    assert res_large["F32"].to_list() == [None] * 10
+
+
+def test_dense_decay_mixed_float_and_int_columns_order_and_null_vs_nan():
+    """Mixed Float32, Float64, and Int64 frames preserve column order, dtypes, and null vs NaN."""
+    from alphalab.dsl.operators.time_series import ts_decay_linear
+
+    f32_vals: list[float | None] = [1.0, 2.0, None, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    f64_vals: list[float | None] = [1.0, float("nan"), 3.0, 4.0, None, 6.0, 7.0, float("inf"), 9.0]
+    int_vals: list[int | None] = [10, 20, 30, None, 50, 60, 70, 80, 90]
+
+    df = pl.DataFrame({
+        "Date": list(range(9)),
+        "I0": pl.Series("I0", int_vals, dtype=pl.Int64),
+        "F32": pl.Series("F32", f32_vals, dtype=pl.Float32),
+        "F64": pl.Series("F64", f64_vals, dtype=pl.Float64),
+        "I1": pl.Series("I1", list(range(9)), dtype=pl.Int64),
+    })
+
+    result = ts_decay_linear(df, 3, dense=True)
+    assert result.columns == ["Date", "I0", "F32", "F64", "I1"]
+    assert result.schema == df.schema
+
+    # Polars null vs IEEE NaN distinction on F64:
+    # row 0, 1: incomplete window -> Polars null (None)
+    # row 2, 3: window contains NaN (no null) -> IEEE NaN (not None)
+    # row 4, 5, 6: window contains None -> Polars null (None)
+    # row 7, 8: window contains inf -> +inf
+    _assert_dense_series_matches(result["F64"].to_list(), _reference_dense_decay(f64_vals, 3))
+    _assert_dense_series_matches(
+        result["F32"].to_list(), _reference_dense_decay(f32_vals, 3), rel=1e-6, abs_tol=1e-6
+    )
+    assert result["F64"].null_count() == 5  # rows 0, 1, 4, 5, 6
+    assert result["I0"][2] == int((1 * 10 + 2 * 20 + 3 * 30) / 6)
+    assert result["I0"][3] is None
+    assert result["I1"][2] == int((1 * 0 + 2 * 1 + 3 * 2) / 6)
