@@ -63,6 +63,7 @@ from numba import njit, prange
 
 from alphalab.dsl import Alpha, Scalar, operators
 from alphalab.dsl.operators._numba_kernels import factorize_float64_bits
+from alphalab.dsl.operators.cross_sectional import _clean_inf_and_mask, _member_mask_scope
 from alphalab.dsl.parser import _evaluate
 from alphalab.sim.expr import prepare, variable_names, vector_misuse
 from alphalab.sim.settings import Conventions, SimSettings
@@ -87,17 +88,26 @@ MASKED_OPERATORS = frozenset({
 })
 
 
-def _member_ops(member: pl.DataFrame) -> SimpleNamespace:
+def _member_ops(member: pl.DataFrame | np.ndarray) -> SimpleNamespace:
     """The DSL operator namespace with ``MASKED_OPERATORS`` seeing only each row's universe members.
 
     Built once per evaluation with stable function objects: the DSL evaluator registers the namespace's callables
     to know which calls take DataFrames.
     """
+    if isinstance(member, pl.DataFrame):
+        if member.width > 1:
+            mask = member.select(pl.exclude(member.columns[0])).to_numpy(order="c").astype(bool, copy=False)
+        else:
+            mask = np.empty((member.height, 0), dtype=bool)
+    else:
+        mask = member
+    expected_shape = (mask.shape[0], mask.shape[1] + 1)
 
     def masked(f):
         def g(x, *args, **kwargs):
-            if isinstance(x, pl.DataFrame) and x.height == member.height:
-                x = _mask(x, member)
+            if isinstance(x, pl.DataFrame) and x.shape == expected_shape:
+                with _member_mask_scope(x, mask):
+                    return f(x, *args, **kwargs)
             return f(x, *args, **kwargs)
 
         return g
@@ -657,9 +667,10 @@ def _signal(
     rows, delay = len(store.sessions(lo, hi)), settings.delay
     cols = store.columns(lo, hi)
     member = store.universe(universe, lo, hi, rule=conv.universe_rule)
+    member_mask = store.universe_mask(universe, lo, hi, rule=conv.universe_rule)
     pasteurize = settings.pasteurization == "ON" and conv.pasteurize_inputs
     mask_inputs = pasteurize and conv.pasteurize_scope == "inputs"
-    ops = _member_ops(member) if pasteurize and conv.pasteurize_scope == "operators" else operators
+    ops = _member_ops(member_mask) if pasteurize and conv.pasteurize_scope == "operators" else operators
 
     known = store.fields()
     if "_vwap_all" in known:
@@ -705,8 +716,7 @@ def _signal(
     if inspect_output is not None:
         inspect_output("Expression output", out, member)
     a = _matrix(out, cols)
-    a[~np.isfinite(a)] = np.nan
-    a[~member[cols].to_numpy()] = np.nan  # positions only in universe members, whatever pasteurization
+    _clean_inf_and_mask(a, member_mask)  # +-inf and non-members -> NaN, whatever pasteurization
     return cols, a
 
 

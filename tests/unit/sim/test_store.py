@@ -1592,4 +1592,105 @@ def test_parallel_years_raises_earliest_failing_year_deterministically(tmp_path,
         store3._array("close", days[0], days[-1])
 
 
+def test_universe_mask_caches_validates_and_invalidates(tmp_path):
+    """FeatureStore.universe_mask returns a cached, read-only C-contiguous bool array matching universe(),
+    enforces the same rule/coverage checks, and is invalidated by _forget() and sync()."""
+    from alphalab.build.universe import UniverseRule
+
+    write_calendar(tmp_path, D)
+    _universe(tmp_path, "top3000", [(d, s) for d in D for s in (1, 2, 3)], rule=UniverseRule())
+    _universe(tmp_path, "top1000", [(D[0], 1), (D[1], 2), (D[2], 1), (D[3], 3)], rule=UniverseRule())
+    # TOPSP500 with coverage_end before D[3] to verify coverage enforcement
+    _universe(tmp_path, "topsp500", [(D[0], 1), (D[1], 1)], rule=None)
+    (tmp_path / "universe" / "topsp500" / f"year={D[1].year}.meta.json").write_text(
+        json.dumps({"coverage_end": D[1].isoformat()})
+    )
+
+    store = FeatureStore(tmp_path)
+    view = store.with_universes({})
+
+    # Rule mismatch raises ValueError just like universe()
+    wrong_rule = UniverseRule(lookback=60)
+    with pytest.raises(ValueError, match="was built with rule"):
+        store.universe_mask("TOP1000", D[0], D[3], rule=wrong_rule)
+
+    # Coverage mismatch raises ValueError just like universe()
+    with pytest.raises(ValueError, match="has no membership"):
+        store.universe_mask("TOPSP500", D[0], D[3])
+
+    # Unknown universe raises KeyError
+    with pytest.raises(KeyError, match="unknown universe"):
+        store.universe_mask("NOPE", D[0], D[3])
+
+    # Cached, read-only, C-contiguous boolean array matching universe() DataFrame
+    m1 = store.universe_mask("TOP1000", D[0], D[3], rule=UniverseRule())
+    m2 = store.universe_mask("TOP1000", D[0], D[3], rule=UniverseRule())
+    assert m1 is m2
+    assert m1.dtype == np.bool_
+    assert m1.flags.c_contiguous is True
+    assert m1.flags.writeable is False
+    with pytest.raises(ValueError):
+        m1[0, 0] = False
+
+    df = store.universe("TOP1000", D[0], D[3], rule=UniverseRule())
+    assert np.array_equal(m1, df.drop("date").to_numpy())
+
+    # Populating view's mask cache and clearing via _forget() clears both store and view
+    vm1 = view.universe_mask("TOP1000", D[0], D[3], rule=UniverseRule())
+    assert ("TOP1000", D[0], D[3]) in store._mask_arrays
+    assert ("TOP1000", D[0], D[3]) in view._mask_arrays
+    store._forget()
+    assert len(store._mask_arrays) == 0
+    assert len(view._mask_arrays) == 0
+
+    # After _forget(), a new array is built; sync() also invalidates it
+    m3 = store.universe_mask("TOP1000", D[0], D[3], rule=UniverseRule())
+    assert m3 is not m1 and np.array_equal(m3, m1)
+    assert vm1 is not m3
+    store.sync()
+    assert len(store._mask_arrays) == 0
+
+
+@pytest.mark.parametrize(
+    ("field_name", "dtype", "rows"),
+    [
+        ("f32", pl.Float32, [[1.5, None, -2.25], [None, 4.0, 0.0], [3.5, 5.25, None], [0.5, -1.0, 2.0]]),
+        ("i64", pl.Int64, [[10, None, 30], [None, 20, 0], [40, 50, None], [60, -5, 70]]),
+        ("i32", pl.Int32, [[1, 2, None], [3, None, 4], [None, 5, 6], [7, 8, 9]]),
+        ("bcol", pl.Boolean, [[True, False, None], [None, True, False], [False, None, True], [True, True, False]]),
+    ],
+)
+def test_raw_numeric_non_float64_skips_frame_and_preserves_nans(tmp_path, monkeypatch, field_name, dtype, rows):
+    """FeatureStore._raw_numeric converts non-Float64 fields directly in NumPy without calling _frame,
+    preserving NaN values, read-only flags, and exact equivalence with load()."""
+    from tests.unit.sim.conftest import put_matrix
+
+    write_calendar(tmp_path, D)
+    _universe(tmp_path, "top3000", [(d, s) for d in D for s in (1, 2, 3)])
+    put_matrix(tmp_path, field_name, D, rows, (1, 2, 3), dtype)
+
+    store = FeatureStore(tmp_path)
+    expected = store.load(field_name, D[0], D[3]).drop("date").cast(pl.Float64).to_numpy()
+
+    def fail_frame(*args, **kwargs):
+        raise AssertionError("_raw_numeric must not call _frame")
+
+    monkeypatch.setattr(store, "_frame", fail_frame)
+
+    got = store._raw_numeric(field_name, D[0], D[3])
+    assert got.dtype == np.float64
+    assert got.flags.writeable is False
+    assert np.array_equal(got, expected, equal_nan=True)
+
+    # Also verify direct NumPy cast path when _array returns a non-float64 array
+    arr_f32 = expected.astype(np.float32)
+    arr_f32.setflags(write=False)
+    monkeypatch.setattr(store, "_array", lambda *a, **k: (arr_f32, pl.Float32))
+    casted = store._raw_numeric(field_name, D[0], D[3])
+    assert casted.dtype == np.float64
+    assert casted.flags.writeable is False
+    assert np.array_equal(casted, arr_f32.astype(np.float64), equal_nan=True)
+
+
+
 

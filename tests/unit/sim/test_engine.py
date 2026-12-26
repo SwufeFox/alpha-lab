@@ -1204,3 +1204,228 @@ def test_inspected_runs_share_prepared_inputs_and_match_plain_runs(make):
     plain = simulate("rank(sig)", S(), store, CONV)
     assert first.pnl.equals(plain.pnl)
     assert second.dates == first.dates
+
+
+def test_operators_scope_fused_masking_avoids_mask_rebuilds_and_matches_reference(make, monkeypatch):
+    """Under pasteurize_scope='operators', every operator in MASKED_OPERATORS produces bit-identical output
+    to explicit _mask() preprocessing while performing zero _mask() DataFrame rebuilds and zero
+    member[cols].to_numpy() conversions in _signal."""
+    import alphalab.sim.engine as eng
+    from alphalab.dsl import operators
+    from alphalab.dsl.parser import _evaluate
+
+    uni = {
+        "top3000": [(d, s) for d in D for s in (1, 2, 3, 4)],
+        "top1000": [
+            (D[0], 1), (D[0], 2), (D[0], 3),
+            (D[1], 1), (D[1], 3), (D[1], 4),
+            (D[2], 2), (D[2], 3), (D[2], 4),
+            (D[3], 1), (D[3], 2), (D[3], 4),
+            (D[4], 1), (D[4], 2), (D[4], 3),
+            (D[5], 2), (D[5], 3), (D[5], 4),
+        ],
+    }
+    store = make(
+        {
+            "close": [
+                [10.0, 20.0, 30.0, 400.0],
+                [15.0, 999.0, 25.0, 35.0],
+                [888.0, 12.0, 22.0, 32.0],
+                [18.0, 28.0, 777.0, 38.0],
+                [14.0, 24.0, 34.0, 666.0],
+                [555.0, 16.0, 26.0, 36.0],
+            ],
+            "vol": [
+                [1.0, 2.0, 3.0, 50.0],
+                [2.0, 80.0, 1.0, 4.0],
+                [90.0, 3.0, 2.0, 1.0],
+                [4.0, 1.0, 70.0, 2.0],
+                [1.0, 5.0, 2.0, 60.0],
+                [40.0, 2.0, 3.0, 1.0],
+            ],
+            "sector": [[1, 1, 2, 2]] * 6,
+        },
+        universe=uni,
+    )
+
+    member_df = store.universe("TOP1000", D[0], D[5])
+    member_mask = store.universe_mask("TOP1000", D[0], D[5])
+    close_df = store.load("close", D[0], D[5])
+    vol_df = store.load("vol", D[0], D[5])
+    sector_df = store.load("sector", D[0], D[5])
+    masked_close = eng._mask(close_df, member_df)
+
+    expressions = [
+        "rank(close)",
+        "zscore(close)",
+        "scale(close)",
+        "normalize(close)",
+        "quantile(close)",
+        "winsorize(close, 1.5)",
+        'bucket(rank(close), "0,1,0.5")',
+        "group_neutralize(close, sector)",
+        "group_zscore(close, sector)",
+        "group_scale(close, sector)",
+        "group_rank(close, sector)",
+        "group_mean(close, vol, sector)",
+        "group_mean(close, close, sector)",
+        "group_backfill(close, sector, 2)",
+        "rank(zscore(close))",
+        "group_neutralize(rank(close), sector)",
+    ]
+
+    # Reference namespace using explicit _mask() on first argument
+    def ref_masked(f):
+        def g(x, *args, **kwargs):
+            if isinstance(x, pl.DataFrame) and x.height == member_df.height:
+                x = eng._mask(x, member_df)
+            return f(x, *args, **kwargs)
+        return g
+
+    ref_ns = {n: getattr(operators, n) for n in operators.__all__}
+    from types import SimpleNamespace
+    ref_ops = SimpleNamespace(**{n: ref_masked(f) if n in eng.MASKED_OPERATORS else f for n, f in ref_ns.items()})
+
+    fused_ops = eng._member_ops(member_mask)
+    variables = {"close": close_df, "vol": vol_df, "sector": sector_df}
+
+    for expr in expressions:
+        want = _evaluate(expr, variables, ops=ref_ops).data
+        got = _evaluate(expr, variables, ops=fused_ops).data
+        assert got.columns == want.columns
+        assert np.array_equal(got.drop("date").to_numpy(), want.drop("date").to_numpy(), equal_nan=True), expr
+
+    # Verify group_mean(close, vol, sector) did NOT mask vol (secondary argument)
+    # and group_mean(close, close, sector) did NOT mask weight even when weight is x
+    gm_fused = fused_ops.group_mean(close_df, vol_df, sector_df)
+    gm_ref = operators.group_mean(masked_close, vol_df, sector_df)
+    assert np.array_equal(gm_fused.drop("date").to_numpy(), gm_ref.drop("date").to_numpy(), equal_nan=True)
+    gm_same_fused = fused_ops.group_mean(close_df, close_df, sector_df)
+    gm_same_ref = operators.group_mean(masked_close, close_df, sector_df)
+    assert np.array_equal(gm_same_fused.drop("date").to_numpy(), gm_same_ref.drop("date").to_numpy(), equal_nan=True)
+
+    # Verify zero _mask() calls during simulate() under pasteurize_scope="operators"
+    def fail_mask(*args, **kwargs):
+        raise AssertionError("_mask must not be called under pasteurize_scope='operators'")
+
+    monkeypatch.setattr(eng, "_mask", fail_mask)
+    conv_ops = replace(CONV, pasteurize_scope="operators")
+    sim_settings = S(universe="TOP1000", delay=0)
+    for expr in ("rank(zscore(close))", "group_mean(close, vol, sector)", "group_neutralize(rank(close), sector)"):
+        res = simulate(expr, sim_settings, store, conv_ops)
+        assert res.pnl.height > 0
+
+    # Verify zero member[cols].to_numpy() calls inside _signal
+    orig_universe = store.universe
+
+    class _NoToNumpyFrame:
+        def __init__(self, inner: pl.DataFrame):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __getitem__(self, key):
+            sub = self._inner[key]
+            if isinstance(sub, pl.DataFrame):
+                return _NoToNumpyFrame(sub)
+            return sub
+
+        def to_numpy(self, *args, **kwargs):
+            raise AssertionError("_signal must not call member[cols].to_numpy()")
+
+    monkeypatch.setattr(store, "universe", lambda *a, **k: _NoToNumpyFrame(orig_universe(*a, **k)))
+    cols, sig = eng._signal("rank(zscore(close))", sim_settings, store, conv_ops, "TOP1000", D[0], D[5])
+    assert cols == ["1", "2", "3", "4"]
+    assert np.isnan(sig[~member_mask]).all()
+
+
+def test_vector_inputs_preserved_under_pasteurize_scope_inputs_with_shift(tmp_path):
+    """pasteurize_scope='inputs' preserves _mask behavior for pl.List VECTOR fields and delay shifts."""
+    from alphalab.sim.engine import _signal
+    from tests.unit.sim.conftest import put_universe
+
+    write_calendar(tmp_path, D)
+    put_universe(tmp_path, "top3000", [(d, s) for d in D for s in (1, 2)])
+    put_universe(
+        tmp_path,
+        "top1000",
+        [(D[0], 1), (D[1], 1), (D[2], 1), (D[2], 2), (D[3], 1), (D[4], 1), (D[5], 1)],
+    )
+    put_matrix(tmp_path, "returns", D, [[0.01, -0.01]] * 6, (1, 2))
+    # VECTOR field with pl.List(pl.Float64)
+    vec_df = pl.DataFrame({
+        "date": D,
+        "1": pl.Series([[10.0, 20.0], [20.0, 40.0], [30.0, 60.0], [40.0, 80.0], [50.0, 100.0], [60.0, 120.0]],
+                       dtype=pl.List(pl.Float64)),
+        "2": pl.Series([[100.0], [200.0], [300.0], [400.0], [500.0], [600.0]], dtype=pl.List(pl.Float64)),
+    })
+    d = tmp_path / "features" / "vfeat"
+    d.mkdir(parents=True)
+    vec_df.filter(pl.col("date") < date(2021, 1, 1)).write_parquet(d / "year=2020.parquet")
+    vec_df.filter(pl.col("date") >= date(2021, 1, 1)).write_parquet(d / "year=2021.parquet")
+
+    store = FeatureStore(tmp_path)
+    conv_in = replace(CONV, pasteurize_scope="inputs")
+    cols, sig = _signal("vec_avg(vfeat)", S(universe="TOP1000", delay=1), store, conv_in, "TOP1000", D[0], D[5])
+    assert cols == ["1", "2"]
+    # Delay=1 shifts row t-1 -> t, then masks to TOP1000 on destination row t.
+    # Row 0: shifted null -> NaN. Row 2: sec 2 is member of TOP1000, gets row 1's [200.0] -> 200.0.
+    # Row 3: sec 2 is NOT member of TOP1000 -> NaN.
+    assert np.isnan(sig[0, 0]) and np.isnan(sig[0, 1])
+    assert sig[1, 0] == pytest.approx(15.0) and np.isnan(sig[1, 1])
+    assert sig[2, 0] == pytest.approx(30.0) and sig[2, 1] == pytest.approx(200.0)
+    assert sig[3, 0] == pytest.approx(45.0) and np.isnan(sig[3, 1])
+
+
+def test_member_mask_scope_is_thread_safe_and_reentrant_after_errors(make):
+    """Concurrent threads evaluating masked operators with different universe masks stay isolated,
+    and exceptions inside a masked operator do not leak an active mask to subsequent standalone calls."""
+    from concurrent.futures import ThreadPoolExecutor
+    from alphalab.dsl import operators
+    from alphalab.dsl.operators.cross_sectional import _ACTIVE_MEMBER_MASK
+    from alphalab.sim.engine import _member_ops
+
+    uni = {
+        "top3000": [(d, s) for d in D for s in (1, 2, 3, 4)],
+        "top1000": [(d, s) for d in D for s in (1, 2)],
+        "top500": [(d, s) for d in D for s in (3, 4)],
+    }
+    store = make(
+        {"close": [[1.0, 2.0, 100.0, 200.0]] * 6},
+        universe=uni,
+    )
+    close_df = store.load("close", D[0], D[5])
+    mask_a = store.universe_mask("TOP1000", D[0], D[5])
+    mask_b = store.universe_mask("TOP500", D[0], D[5])
+
+    ops_a = _member_ops(mask_a)
+    ops_b = _member_ops(mask_b)
+
+    # Trigger an error inside a masked operator and ensure scope cleans up
+    with pytest.raises(ValueError, match="Unknown driver"):
+        ops_a.quantile(close_df, driver="invalid")
+    assert _ACTIVE_MEMBER_MASK.get() is None
+
+    # Standalone direct call remains completely unmasked
+    standalone = operators.rank(close_df).drop("date").to_numpy()
+    assert not np.isnan(standalone).any()
+
+    # Run concurrent masked rank calls with opposing masks
+    def run_masked(ops_ns, expected_mask):
+        for _ in range(20):
+            out = ops_ns.rank(close_df).drop("date").to_numpy()
+            assert np.isnan(out[~expected_mask]).all()
+            assert np.isfinite(out[expected_mask]).all()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(run_masked, ops_a, mask_a),
+            pool.submit(run_masked, ops_b, mask_b),
+            pool.submit(run_masked, ops_a, mask_a),
+            pool.submit(run_masked, ops_b, mask_b),
+        ]
+        for fut in futs:
+            fut.result()
+    assert _ACTIVE_MEMBER_MASK.get() is None
+
