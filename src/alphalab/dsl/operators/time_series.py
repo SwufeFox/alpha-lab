@@ -9,6 +9,7 @@ from collections.abc import Callable
 
 import numpy as np
 import polars as pl
+import polars.selectors as cs
 
 from alphalab.dsl.operators import _numba_kernels as kernels
 from alphalab.dsl.validation import validate_int_param
@@ -173,29 +174,27 @@ def ts_product(x: pl.DataFrame, d: int) -> pl.DataFrame:
 def ts_count_nans(x: pl.DataFrame, d: int) -> pl.DataFrame:
     """Count missing values (Polars null and floating-point NaN) in rolling window of d periods."""
     date_col = x.columns[0]
-    value_dtypes = [x.schema[c] for c in x.columns[1:]]
+    value_dtypes = x.dtypes[1:]
+    if all(dt.is_float() for dt in value_dtypes):
+        vals = pl.exclude(date_col)
+        return x.select(
+            pl.first(),
+            (vals.is_null() | vals.is_nan()).cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
+        )
     if not any(dt.is_float() for dt in value_dtypes):
+        vals = pl.exclude(date_col)
         return x.select(
             pl.first(),
-            pl.exclude(date_col).is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
+            vals.is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
         )
-    if all(dt.is_numeric() or dt == pl.Null for dt in value_dtypes):
-        return x.select(
-            pl.first(),
-            pl.exclude(date_col).fill_nan(None).is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
-        )
-    exprs = [
-        (
-            (pl.col(c).is_null() | pl.col(c).is_nan())
-            if x.schema[c].is_float()
-            else pl.col(c).is_null()
-        )
-        .cast(pl.Int64)
-        .rolling_sum(window_size=d, min_samples=1)
-        .alias(c)
-        for c in x.columns[1:]
-    ]
-    return x.select(pl.first(), *exprs)
+    floats = cs.float() - cs.by_name(date_col)
+    others = cs.exclude(date_col) - cs.float()
+    res = x.select(
+        pl.first(),
+        (floats.is_null() | floats.is_nan()).cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
+        others.is_null().cast(pl.Int64).rolling_sum(window_size=d, min_samples=1),
+    )
+    return pl.DataFrame({c: res.get_column(c) for c in x.columns})
 
 
 def ts_zscore(x: pl.DataFrame, d: int) -> pl.DataFrame:
