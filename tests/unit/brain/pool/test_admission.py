@@ -708,3 +708,34 @@ def test_pool_corr_index_cached_skips_recentering_and_matches_uncached(monkeypat
     for got, ref in zip(cached_results, uncached_results):
         assert got == ref
 
+
+def test_pool_corr_index_exclude_matches_rebuild_bit_exact():
+    from hypothesis import given, settings, strategies as st
+
+    days = _days(300, date(2020, 1, 1))
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        n_members=st.integers(min_value=2, max_value=12),
+        excl_ratio=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(n_members: int, excl_ratio: float, seed: int) -> None:
+        rng = np.random.default_rng(seed)
+        others = {
+            f"P{i:06d}": (pl.DataFrame({"date": days, "pnl": rng.normal(size=300)}), 2.0)
+            for i in range(n_members)
+        }
+        cand = pl.DataFrame({"date": days, "pnl": rng.normal(size=300)})
+        excl_idx = min(n_members - 1, int(excl_ratio * n_members))
+        target = f"P{excl_idx:06d}"
+        without = {k: v for k, v in others.items() if k != target}
+
+        idx = PoolCorrIndex(others)
+        rebuilt = PoolCorrIndex(without)
+        assert idx.corrs(cand, exclude=target) == rebuilt.corrs(cand)
+        assert idx.check(cand, 2.0, exclude=target) == rebuilt.check(cand, 2.0)
+
+    _check()
+
+

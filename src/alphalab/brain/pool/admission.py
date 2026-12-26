@@ -46,7 +46,10 @@ def _corrs_against_unit(unit_rows: np.ndarray, zero_var: np.ndarray, x: np.ndarr
     x_norm = math.sqrt(x_ss)
     if x_norm == 0.0 or not math.isfinite(x_norm):
         return np.zeros(unit_rows.shape[0], dtype=np.float64)
-    corrs_arr = np.clip(unit_rows @ (dx / x_norm), -1.0, 1.0)
+    # Use einsum instead of matmul so per-row accumulation order is independent
+    # of row count (BLAS dgemv row-blocking can shift results by 1 ULP between
+    # M rows and M-1 rows when excluding a member without copying).
+    corrs_arr = np.clip(np.einsum("ij,j->i", unit_rows, dx / x_norm), -1.0, 1.0)
     if bool(zero_var.any()):
         corrs_arr[zero_var] = 0.0
     return corrs_arr
